@@ -1,0 +1,15 @@
+instrumentarium
+Copyright (c) 2026 Corey Spohn, released under the MIT License (see LICENSE).
+
+Third-party notices
+===================
+
+Roman Preflight PROPER prescription
+-----------------------------------
+The Roman Coronagraph models in instrumentarium/roman.py and roman_full.py
+follow the public version of the Roman Preflight PROPER prescription
+(roman_preflight_proper, John Krist; Copyright 2019-2026 California Institute of
+Technology). That prescription is distributed publicly by the Roman Coronagraph
+team. No prescription source files or data files are included in instrumentarium;
+the models take the prescription's masks, maps and DM data as inputs supplied by
+the user.

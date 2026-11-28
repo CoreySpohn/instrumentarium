@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: instrumentarium
+abstract: "instrumentarium is an open-source JAX library of NIRCam and Roman Coronagraph optical-path models, built on physicaloptix, for the Habitable Worlds Observatory direct imaging simulation suite."
+authors:
+  - family-names: Spohn
+    given-names: Corey
+    orcid: "https://orcid.org/0000-0002-3138-0240"
+    affiliation: "University of Maryland, Baltimore County; NASA Goddard Space Flight Center; CRESST II"
+repository-code: "https://github.com/CoreySpohn/instrumentarium"
+license: MIT

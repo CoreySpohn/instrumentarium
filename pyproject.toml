@@ -1,0 +1,130 @@
+[build-system]
+requires = ['hatchling>=1.27.0', "hatch-fancy-pypi-readme>=25.1.0", "hatch-vcs>=0.4.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "instrumentarium"
+description = "NIRCam and Roman Coronagraph optical-path models for the HWO direct imaging simulation suite"
+authors = [{ name = "Corey Spohn", email = "corey.a.spohn@nasa.gov" }]
+dynamic = ['readme', 'version']
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+# astropy (FITS) is a direct import of the NIRCam prescription-bundle reader.
+dependencies = [
+    "astropy>=6.1",
+    "equinox>=0.13.2",
+    "hwoutils[jax]>=3.1.0",
+    "jax>=0.8.1",
+    "jaxlib>=0.8.1",
+    "jaxtyping>=0.3.3",
+    "numpy>=2.0",
+    "optixstuff>=8.0.0",
+    "physicaloptix>=5.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pre-commit>=3.7.0"]
+docs = [
+    "sphinx>=8.2.3",
+    "myst-nb>=1.2.0",
+    "sphinx-book-theme>=1.1.4",
+    "sphinx-autoapi>=3.6.0",
+    "sphinx_autodoc_typehints>=3.0.1",
+    "ipython>=8.24.0",
+    "matplotlib>=3.11.0",
+]
+test = [
+    "ineedvalidation>=1.1.0",
+    "pytest>=7.3.2",
+    "hypothesis>=6.79.1",
+    # The optional budget plugin uses psutil for portable memory measurements.
+    "psutil>=5.9.4",
+    "pytest-xdist>=2.5",
+    "pytest-testmon>=2.0.7",
+    "pytest-markdown-docs>=0.5.0",
+    "pytest-timeout>=1.3.1",
+    "pytest-fail-slow>=0.1.0",
+    "scipy>=1.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/CoreySpohn/instrumentarium"
+Issues = "https://github.com/CoreySpohn/instrumentarium/issues"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/instrumentarium/_version.py"
+
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+[tool.ruff.lint]
+select = ["B", "D", "E", "F", "I", "UP", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["instrumentarium"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.pytest.ini_options]
+addopts = "-p hwoutils.testing.precision"
+default_precision = "float32"
+precision_guard_enforce = true
+
+# record_property warns under the default xunit2 family.
+junit_family = "xunit1"
+filterwarnings = [
+    "error",
+    # JAX 0.8.1 dot_general reverse mode projects complex cotangents to real inputs.
+    "ignore:Casting complex values to real discards the imaginary part:numpy.exceptions.ComplexWarning:jax[.]_src[.]lax[.]lax$:5518",
+]
+# The default run includes the slow tier in the selected precision lane; the quick tier
+# uses `-m "not slow"`. `-n auto` is deliberately NOT set: the instrument models hold
+# large arrays and one worker per core exhausts memory long before parallelism pays.
+markers = [
+    "medium: tests with a 30-second default time budget",
+    "slow: rebuilds a full instrument train (tens of seconds up)",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/instrumentarium"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/docs", "/tests", "/.github"]
+
+[tool.testbudget]
+library = "instrumentarium"
+mode = "report"
+unit_s = 5
+medium_s = 30
+slow_s = 300
+
+[tool.deptry]
+known_first_party = ["instrumentarium"]
+optional_dependencies_dev_groups = ["dev", "docs", "test"]
+
+[tool.deptry.per_rule_ignores]
+# JAX loads its compiled backend; keep the explicit minimum version constraint.
+DEP002 = ["jaxlib"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["src/instrumentarium"]

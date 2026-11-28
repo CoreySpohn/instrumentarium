@@ -1,0 +1,411 @@
+# Instrument builders
+
+`instrumentarium` holds narrow builders that assemble a physicaloptix
+{class}`~physicaloptix.OpticalPath` for one real instrument from an exported
+optical prescription. There is no generic instrument registry: each builder
+reproduces the plane sequence of one reference calculation, so the two codes
+can be compared plane by plane. There are two: JWST NIRCam imaging and
+round-mask coronagraphy, built to match STPSF, and the compact Roman
+Coronagraph train, built to match the Roman preflight PROPER compact
+prescription.
+
+## The NIRCam path
+
+{func}`~instrumentarium.build_nircam` takes a
+{class}`~instrumentarium.NIRCamConfig` (wavelength, source
+position, stage toggles and sampling) and a
+{class}`~instrumentarium.NIRCamInputs` (the prescription arrays),
+and returns the path and its entrance-plane source field.
+
+| Stage | Plane | What it applies | When |
+|-------|-------|-----------------|------|
+| `entrance_pupil` | pupil | pupil amplitude transmission | always |
+| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask | `ote_opd=True` |
+| `inversion` | pupil | reflection in y (`CoordinateInversion`) | always |
+| `focal_mask` | pupil to pupil | pupil, focal-plane mask, Lyot-plane pupil | `focal_mask=True` |
+| `lyot_stop` | pupil | Lyot-stop amplitude transmission | `lyot_stop=True` |
+| `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | `si_wfe=True` |
+| `science_focal` | focal | MFT to `detector_npix * oversample` samples per side | always |
+
+The OTE OPD acts before the focal mask and the SI wavefront error after the
+Lyot stop. They are separate optics: folding them into one entrance screen
+changes the coronagraphic image, because the occulter redistributes only the
+light that reaches the mask plane with the OTE error. Every stage can be
+tapped by name in `OpticalPath.propagate`, and
+{func}`~instrumentarium.mask_plane_field` forms the field just after
+the mask from the `inversion` tap.
+
+Requires a user-supplied NIRCam prescription bundle.
+
+```python notest
+import json
+from pathlib import Path
+
+import jax
+from dataclasses import replace
+
+jax.config.update("jax_enable_x64", True)
+
+from instrumentarium import NIRCamConfig, NIRCamInputs, build_nircam
+from physicaloptix.sources import integrate_detector_pixels
+
+bundle = Path("path/to/bundle")
+resolved = json.loads((bundle / "manifest.json").read_text())["configuration"]
+inputs = NIRCamInputs.from_bundle(bundle)
+config = NIRCamConfig(
+    wavelength_nm=resolved["wavelength_nm"],
+    pixel_scale_arcsec=resolved["pixelscale_arcsec"],
+    detector_npix=resolved["fov_pixels"],
+    oversample=resolved["detector_oversample"],
+    source_position_arcsec=(1.0, 0.5),
+    focal_mask=True,
+    lyot_stop=True,
+)
+path, field = build_nircam(config, inputs)
+out, _ = path.propagate(field)
+energy = replace(out.intensity().integrated(), quantity="stellar_flux_fraction")
+pixels = integrate_detector_pixels(energy, config.oversample)
+```
+
+## Frames and the y inversion
+
+- The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,
+  rows are y).
+- The `inversion` stage reflects the field in y, as STPSF does after the
+  telescope. The mask plane, the exit pupil (Lyot stop, SI wavefront error)
+  and the detector are therefore in the entrance frame with y reversed. Lyot
+  and SI arrays are given in that exit frame, as STPSF applies them.
+- Source positions are in the detector-oriented output frame (x right, y up),
+  like STPSF's `source_offset_x` / `source_offset_y`. The tilt is applied at
+  the entrance pupil with its y component reflected, so the image lands at
+  `+position`. The focal mask is centered at its own `center_arcsec` in the
+  same frame, independent of the source.
+- The output grid (x along array axis 1) is STPSF's undistorted `OVERSAMP`
+  frame, and intensities agree with it sample by sample, including the parity
+  of x-asymmetric wavefronts. As sky angles, x is along -V2 and y along +V3:
+  the V2/V3 axes with the parity of the SIAF ideal frame (`VIdlParity = -1`).
+  STPSF reaches the science ("sci", DMS) frame from it with a rotation by the
+  aperture's `V3IdlYAngle` and the SIAF distortion (`add_distortion=True`),
+  with no reflection. For the NIRCam apertures the ideal and sci axes share
+  their parity, so a science-frame image maps onto this grid without a flip.
+  The raw detector ("det") frame is a different frame: for NRCA5 its x axis
+  is reversed relative to sci (`DetSciParity = -1`).
+
+This stage is the one explicit exception to the library's rule that no plane
+in a chain is parity-flipped; see the physicaloptix conventions page.
+
+## OPD sign mapping
+
+`NIRCamInputs` holds OPDs in this library's convention: nanometers of
+accumulated optical path (a positive OPD is a delayed wavefront), phasor
+$\exp(+2\pi i\,\mathrm{OPD}/\lambda)$ and forward kernel
+$\exp(-2\pi i\,u x)$. STPSF (POPPY) writes OPDs in the Wyant-Creath sense, a
+positive OPD being an advanced wavefront, with forward kernel
+$\exp(+2\pi i\,u x)$ and the same phasor. The same physical surface error
+therefore has opposite OPD signs in the two codes, and the same physical field
+is represented by complex-conjugate amplitudes; intensities agree sample by
+sample. The bundle readers convert each OPD once, at the import boundary:
+
+$$
+\mathrm{OPD}_\mathrm{nm} = -10^{9}\,\mathrm{OPD}_\mathrm{m}.
+$$
+
+Real amplitude transmissions (pupil, mask, Lyot stop, SI support) are
+conjugation-invariant and are used as given.
+
+## Normalization
+
+The source field is scaled so the field just after the entrance pupil carries
+unit energy, the normalization STPSF applies with `normalize='first'`. No
+later renormalization happens, so `out.intensity().integrated().data` is the
+fraction of entrance-pupil energy per output sample, and finite-field, mask
+and Lyot losses are kept.
+
+## The focal-plane mask
+
+{class}`~physicaloptix.elements.BandLimitedRoundMask` is the round
+band-limited occulter (MASK210R, MASK335R, MASK430R): amplitude transmission
+$t(r) = 1 - (2 J_1(s)/s)^2$ with $s = \sigma r$ truncated at the second zero
+of $J_1$, followed by rectangular override regions (the ND squares, the opaque
+holder edge and the glass edge). It is evaluated analytically at each
+wavelength.
+
+The mask stage ({class}`physicaloptix.elements.FocalPlaneMask`, generic and
+re-exported by the NIRCam module) carries the pupil field $E$ to a mask-plane window with the MFT
+pair $F$ / $B$ and returns $E + B[(M - 1) F E]$ to the Lyot plane (a Babinet
+form). The NIRCam masks are not compactly supported (the holder and glass
+edges run across any window), so the default window is the pupil raster's full
+Nyquist band, on which $B F$ is the identity and the result equals the direct
+propagation $B[M F E]$. Narrower windows (`mask_extent_lod`) are for
+convergence studies only.
+
+On the full band the window is the complete conjugate grid of the pupil raster,
+so $F$ and $B$ are zero-padded FFTs of `npup * mask_oversample` samples with
+exact phase ramps for the half-sample centering
+({class}`physicaloptix.transforms.FullBandFraunhofer`). The FFT form reproduces
+the dense MFT to roundoff and avoids its `(npup * mask_oversample, npup)` kernel
+matrices, which dominate time and memory at large `npup`. The
+`NIRCamConfig.mask_transform` field selects it: `"auto"` (default) uses the FFT
+on the full band and the MFT on a narrower window, `"mft"` forces the MFT, and
+`"fft"` raises where it does not apply (a narrower window, or a non-integer
+`mask_oversample`).
+
+## The prescription bundle
+
+`NIRCamInputs.from_bundle(path)` reads a self-describing directory:
+
+| File | Content |
+|------|---------|
+| `manifest.json` | bundle name, each file's name and SHA-256, the analytic focal-mask record, and the band node sets |
+| `pupil_amplitude.fits` | pupil amplitude transmission (required) |
+| `ote_opd.fits` | OTE OPD in meters, entrance frame |
+| `lyot_stop.fits` | Lyot-stop amplitude transmission, exit frame |
+| `si_wfe_opd.fits` | SI OPD in meters, exit frame, at header `WAVELEN`; extension `SUPPORT` holds its amplitude support; extensions `OPD_<FILTER>_N<n>` hold per-node cubes |
+| `focal_mask.fits` | the mask as STPSF sampled it, checked against the analytic record |
+
+Pupil-grid files carry `BUNIT`, `PIXSCALE` in m/pix, `NPIX`, the optical axis
+at `CENTERX = CENTERY = (NPIX - 1) / 2` and `PHASECNV` (the STPSF phasor).
+Every file is checked against its manifest hash before use, and a unit, grid,
+convention or checksum mismatch raises. The full layout is in the
+`from_bundle` docstrings.
+
+## Band integration
+
+{class}`~instrumentarium.NIRCamBand` holds wavelength nodes, their
+relative photon weights and, optionally, an SI OPD per node (the SI wavefront
+error depends on wavelength). `NIRCamBand.from_bundle(path, nlambda)` reads one
+node set. {func}`~instrumentarium.nircam_band_image` builds and
+propagates every node independently (its own $\lambda/D$ scale, OPD phase,
+source tilt, mask sampling and SI OPD) onto the single angular output grid set
+by the pixel scale, and sums the energy images with weights normalized to unit
+sum. The result stays a fraction of entrance-pupil energy; the weights do not
+set absolute throughput.
+
+## Detector pixels
+
+{func}`~physicaloptix.sources.integrate_detector_pixels` integrates an
+oversampled energy image over detector pixels once, by summing the
+`oversample x oversample` samples inside each pixel: the composite midpoint
+rule, and STPSF's `DET_SAMP` rule. Its error falls as `oversample**-2`; no
+further pixel kernel may be applied afterwards. It returns a block sum of
+energies, whereas {func}`physicaloptix.ifs.pixel_integrate` returns the window
+mean of an intensity: on aligned windows the first is `oversample**2` times
+the second.
+
+## Validation
+
+Data-free tests pin the conventions (signed tilt and OPD anchors on even and
+odd grids, the y inversion, the unity-mask identity, band nodes propagated
+independently, second-order pixel convergence). The cross-code comparison
+with STPSF references is the instrument benchmark in `tests/benchmark/`,
+described with its environment variables and gate on the
+[validation](validation.md) page.
+
+## The Roman compact train
+
+{class}`~instrumentarium.RomanCompact` is the monochromatic compact
+model of the Roman Coronagraph: the same plane sequence as the compact
+prescription distributed with the Roman preflight PROPER models, on the
+prescription's own grids. It holds the arrays read from that prescription
+(entrance pupil, shaped-pupil mask, focal-plane mask, Lyot stop, and optional
+DM surface maps) and the grid sizes that go with them;
+`RomanCompact.propagate` returns every stage as an array.
+
+| Stage | Plane | What it applies |
+|-------|-------|-----------------|
+| `entrance` | pupil | pupil amplitude normalized to unit total intensity, source tilt |
+| `dm1` | pupil | DM1 surface as twice-surface phase |
+| `dm2` | pupil | Fresnel relay to DM2, DM2 surface |
+| `back_to_dm1` | pupil | Fresnel relay back to DM1, trimmed to `n_big` |
+| `pupil_mask` | pupil | shaped-pupil mask (when present) |
+| `fpm` | focal | field at the focal-plane mask, before the mask |
+| `fpm_exit` | pupil | field after the mask, trimmed to `n_small` |
+| `lyot` | pupil | Lyot-stop amplitude |
+| `image` | focal | Fraunhofer transform to `output_dim` samples, transposed |
+
+Two mask forms are supported. A shaped-pupil design (`kind="spc"`) applies a
+real mask directly between a forward and a backward matrix Fourier transform,
+returning onto a grid `pupil_diam_pix` samples wide. A hybrid-Lyot design
+(`kind="hlc"`) applies its complex mask in Babinet form: the field times the
+mask's clear transmission, plus the backward transform of the forward field
+times the mask minus one over the patterned region.
+
+### Conventions
+
+Every stage array is in prescription units (the physicaloptix field times the
+plane's sample spacing, so the sum of squared magnitudes is the fraction of
+entrance energy) and in prescription orientation. Arrays are centered at the
+integer sample `n // 2`; {func}`~physicaloptix.proper.proper_trim`
+crops and pads about that center. Three differences between the two codes are
+handled inside the model rather than left to the caller:
+
+- **Half-pixel grids.** On even grids physicaloptix samples sit half a sample
+  from the prescription's. The source tilt is re-referenced by a constant
+  phase and the image by the resulting linear phase, so complex fields match,
+  not only intensities. The shaped-pupil return grid must therefore be an
+  integer number of samples with the parity of `n_big`, or the forward and
+  backward half-sample phases do not cancel; the constructor rejects any other
+  combination.
+- **Transform sign.** The prescription's transform to the mask plane uses a
+  `+i` kernel and physicaloptix uses `-i`, so masks are applied rotated by
+  180 degrees. Masks must be square with an odd side, for which the rotation
+  is exact.
+- **Output transpose.** The prescription transposes its final image, so the
+  source offset `source_x_lod` lands on output columns and `source_y_lod` on
+  output rows. Offsets are in lambda0/D at `lam0_nm` and scale as
+  `lam0_nm / wavelength_nm` at other wavelengths.
+
+DM surfaces enter as surface-height maps on the `n_small` grid. A positive
+height is a displacement of the facesheet into the DM, which delays the
+reflected wavefront by twice the height (the prescription's convention, which
+neglects the cosine of the DM's incidence angle); maps measured positive away
+from the DM must be negated first.
+
+{func}`~instrumentarium.roman.dm_surface` makes those maps from
+actuator heights the way the prescription does: the heights are placed on a grid
+sampled like the influence function, convolved with it, and projected onto the
+wavefront grid through the DM tilts with cubic-convolution interpolation
+(Keys, $a = -0.5$). The DM2 left-right flip applies to the actuator array and the
+influence function, while the tilts stay in wavefront coordinates and the
+actuator center indexes the flipped array. The map equals PROPER's `prop_dm`,
+run with PROPER's compiled cubic-convolution library, to rounding for every
+Roman DM geometry (a tilt about one axis) and equals PROPER's single-threaded
+interpolation for any tilt; this comparison is run against PROPER outside the
+test suite. PROPER's default threaded interpolation differs for a rotation about
+the optical axis or tilts about two axes: it takes every output sample's x
+weights from the first row of samples, which is exact only when the x sample
+coordinate varies along columns alone, while this function interpolates each
+sample at its own coordinate.
+
+{func}`~instrumentarium.roman.dm_strokes_from_volts` turns commanded
+voltages into the heights {func}`~instrumentarium.roman.dm_surface`
+takes, as the prescription's DM model does: voltages are quantized down to the
+driver step, {func}`~instrumentarium.roman.volts_to_stroke` converts
+them with each actuator's measured stroke table and its voltage-dependent 3 x 3
+coupling to the neighbors, and the result is referenced to zero median over the
+live actuators and negated. The quantization passes gradients straight through,
+so a Jacobian with respect to voltages is that of the unquantized conversion.
+The calibration tables are inputs (their temperature interpolation belongs to
+the caller), and the voltages are assumed to satisfy the neighbor rule already.
+The flight DM model adds three wavefront terms after each DM surface: the DM's
+static surface-figure map and its bias-proportional map (scaled by
+{func}`~instrumentarium.roman.dm_median_volts`, the median of the
+quantized voltages over live actuators), both reflected at -2x, and 50 nm of
+Noll Z6 over the beam radius. `RomanCompact` takes their sum as `dm1_wfe_m` and
+`dm2_wfe_m`; the caller resamples the maps, whose sampling and orientation come
+with the calibration data. The measured influence function is an input to
+{func}`~instrumentarium.roman.dm_surface` like any other.
+
+### Validation
+
+Data-free tests state the prescription's matrix Fourier transform and its
+final focusing step directly in NumPy and require the model's mask-plane,
+mask-exit and image fields to match them to $10^{-12}$ of their peak, for an
+asymmetric shaped-pupil mask and a patterned complex hybrid-Lyot mask. Further
+tests pin the DM map (a poke on a commensurate grid reproduces the influence
+function sample for sample, also at a scaled actuator pitch; a half-sample
+offset interpolates with the Keys weights; the left-right flip with an
+asymmetric center and influence function; cosine foreshortening under x and y
+tilts; the left-handed rotation about the axis; the Jacobian with respect to the
+heights; input validation), the voltage conversion (each actuator's own table,
+clamping at the table ends, rectangular arrays, coupling onto the neighbors with
+the array edge dropped, coupling interpolated in voltage, quantization and the
+live-actuator median, gradients through the quantization), the
+integer-centered trim, entrance normalization, energy
+conservation on an odd grid, the tilt phase and its direction on output rows
+and columns, the Fresnel round trip, the twice-surface DM phase at each DM
+plane, and the grid checks above. A cross-code comparison with the PROPER
+compact prescription itself needs the prescription package and is not part of
+the test suite; see the [validation](validation.md) page.
+
+## The Roman full train
+
+{class}`~instrumentarium.RomanFull` runs a PROPER-style optical train
+given as an ordered list of steps: propagations, thin lenses, element
+multiplications, wavefront terms, DM surfaces, and the two focal-mask blocks (see
+{mod}`instrumentarium.roman_full`). It was built to run the full Roman
+Coronagraph preflight train (telescope, relay optics, both DMs, masks and
+imaging lens) on the propagation grids of the PROPER library. The Roman step list
+and its data are not distributed with instrumentarium: a caller transcribes the
+steps from the `roman_preflight_proper` package and loads its pupil, mask, map
+and DM calibration files.
+
+Requires user-supplied Roman steps and calibration arrays.
+
+```python notest
+from instrumentarium.roman_full import RomanFull, compile_train
+
+plan = compile_train(
+    steps, lam_m=575e-9, n=1024, beam_diameter_m=2.363114, pupil_diam_pix=309.0
+)
+# build the element arrays, using plan.beams[i].dx for any array that step i
+# applies on the propagation grid
+model = RomanFull(
+    arrays=arrays,
+    program=plan.program,
+    n=1024,
+    lam_m=575e-9,
+    pupil_diam_pix=309.0,
+    final_dx_m=plan.final.dx,
+)
+fields = model(taps=("FPM", "LYOT STOP"))  # fields["end"] is the last plane
+```
+
+Propagation follows PROPER (Krist 2007). A Gaussian pilot beam travels with the
+field. A propagation whose ends both lie within one Rayleigh distance of the
+pilot waist uses the paraxial Fresnel transfer function on a fixed grid. Any
+other propagation is split at the waist: a leg inside the Rayleigh distance uses
+the transfer function, and a leg outside it uses a single-FFT Fresnel transform
+between a planar reference surface at the waist and a spherical one centered on
+it, which sets the sample spacing to $\lambda |dz| / (n\, dx)$ with $dz$ the
+leg length. A lens moves the pilot waist and applies only the part of its phase
+that the change of reference surface does not absorb. None of this reads the
+field, so `compile_train` resolves the whole schedule (every plane's sample
+spacing and every propagation's operations) in NumPy when the model is built,
+and JAX runs only FFTs, quadratic phases and element multiplications. Fields are
+held in PROPER's layout internally and returned integer-centered at `n // 2`.
+
+Arrays that depend on a plane's sample spacing are built by the caller from the
+beam `compile_train` reports for their step:
+
+- surface error maps, resampled with
+  {func}`~physicaloptix.proper.resample_map`, which reproduces
+  PROPER's cubic-convolution edge rule (the integer sample index is clamped to
+  $[2, n-2]$ and the fractional offset kept, so samples beyond a map continue its
+  edge);
+- the field stop, from
+  {func}`~physicaloptix.proper.ellipse_mask` (PROPER's
+  antialiased circle, 11 x 11 subsamples on edge pixels);
+- each DM's wavefront terms (above), with the Z6
+  ({func}`~physicaloptix.proper.noll_z6`) normalized to the radius
+  of the {class}`~physicaloptix.proper.PilotBeam` at the DM. The
+  bias-proportional term is fixed when the arrays are built, so it does not follow
+  later changes to the DM heights.
+
+{func}`~instrumentarium.roman_full.detector_image` applies the
+prescription's last steps: the residual quadratic phase of a pupil not at the
+lens front focus, the detector orientation, and a damped-sinc zoom to the
+detector sampling that conserves amplitude.
+{func}`~instrumentarium.roman_full.polarization_maps` builds the
+primary-plane amplitude and phase for a polarization condition from the
+tabulated Zernike coefficients, as scalar maps (one run per condition).
+
+The schedule is fixed per wavelength, so the model is differentiable with
+respect to array values (DM heights, maps, mask transmissions) but not with
+respect to wavelength, distances, or the region a focal mask treats as
+patterned. The model follows the global `jax_enable_x64` setting. Agreement with
+PROPER at rounding needs x64.
+
+### Validation
+
+Data-free tests pin the planner (regime selection, the sampling change through a
+focus, a relay's return to a planar reference, the `to_plane` override, the
+rejection of odd grids), the array operations (the transfer-function hop equals
+the same-grid {class}`~physicaloptix.transforms.Fresnel` hop, energy
+conservation, a planned focus reproduces the Gaussian-beam amplitude from the
+complex beam parameter, stacked fields match single ones), a DM-height
+Jacobian against central finite differences, and the helpers (the edge rule
+against values measured from PROPER's interpolation, the zoom, the mask, the Z6
+normalization). The plane-by-plane comparison with the full prescription needs
+the prescription package and is not part of the test suite. See the
+[validation](validation.md) page.

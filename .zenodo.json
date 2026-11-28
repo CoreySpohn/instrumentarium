@@ -1,0 +1,28 @@
+{
+  "upload_type": "software",
+  "creators": [
+    {
+      "orcid": "0000-0002-3138-0240",
+      "affiliation": "University of Maryland, Baltimore County; NASA Goddard Space Flight Center; CRESST II",
+      "name": "Spohn, Corey"
+    }
+  ],
+  "license": "MIT",
+  "title": "instrumentarium",
+  "description": "instrumentarium is an open-source JAX library of NIRCam and Roman Coronagraph optical-path models, built on physicaloptix, for the Habitable Worlds Observatory direct imaging simulation suite.",
+  "keywords": [
+    "coronagraph",
+    "NIRCam",
+    "Roman Coronagraph",
+    "Habitable Worlds Observatory",
+    "direct imaging",
+    "JAX"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/CoreySpohn/instrumentarium",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

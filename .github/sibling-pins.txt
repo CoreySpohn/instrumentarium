@@ -1,0 +1,4 @@
+# Unreleased sibling libraries, applied as uv overrides in the same resolve.
+# Each pins the sibling's release head; delete a pin once PyPI carries that version.
+physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@v4
+optixstuff @ git+https://github.com/CoreySpohn/optixstuff@v4
