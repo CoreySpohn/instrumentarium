@@ -56,7 +56,7 @@ suppress_warnings = ["autoapi.python_import_resolution"]
 myst_enable_extensions = ["amsmath", "dollarmath"]
 
 html_theme = "sphinx_book_theme"
-html_static_path = ["_static"]
+html_static_path = []
 master_doc = "index"
 html_title = "instrumentarium"
 
