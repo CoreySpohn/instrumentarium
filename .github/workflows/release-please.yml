@@ -21,6 +21,7 @@ jobs:
           # (PAT) and configured it as a GitHub action secret named
           # `MY_RELEASE_PLEASE_TOKEN` (this secret name is not important).
           token: ${{ secrets.MY_RELEASE_PLEASE_TOKEN }}
-          # this is a built-in strategy in release-please, see "Action Inputs"
-          # for more options
-          release-type: simple
+          # The first release is 0.1.0 and breaking changes below 1.0 bump the
+          # minor version; both live in release-please-config.json.
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
