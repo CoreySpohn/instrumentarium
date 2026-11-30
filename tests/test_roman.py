@@ -299,7 +299,7 @@ def test_dm_surface_piston_applies_twice_the_surface_as_phase():
         with_dm["dm1"][N_SMALL // 2, N_SMALL // 2]
         / plain["entrance"][N_SMALL // 2, N_SMALL // 2]
     )
-    assert ratio == pytest.approx(
+    assert complex(ratio) == pytest.approx(
         np.exp(2j * np.pi * 2 * 20e-9 / (wl * 1e-9)), rel=8 * eps(ratio.dtype), abs=0
     )
 
