@@ -37,7 +37,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from astropy.io import fits
-from conftest import as_image
+from conftest import as_image, nircam_config, nircam_inputs, propagate
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from physicaloptix.ifs import pixel_integrate as ifs_pixel_integrate
@@ -45,9 +45,7 @@ from physicaloptix.sources import integrate_detector_pixels
 
 from instrumentarium import (
     NIRCamBand,
-    NIRCamConfig,
     NIRCamInputs,
-    build_nircam,
     nircam_band_image,
 )
 from instrumentarium.nircam import _Provenance
@@ -90,32 +88,18 @@ def _asymmetric_opd_nm(npup=NPUP):
 
 
 def _inputs(*, opd_nm=None, **extra):
-    return NIRCamInputs(
-        pupil_amplitude=jnp.asarray(_asymmetric_pupil()),
-        pupil_diameter_m=DIAMETER_M,
-        ote_opd_nm=None if opd_nm is None else jnp.asarray(opd_nm),
-        **extra,
+    return nircam_inputs(
+        _asymmetric_pupil(), diameter_m=DIAMETER_M, opd_nm=opd_nm, **extra
     )
 
 
 def _config(wavelength_nm, det_npix, oversample, scale, **extra):
-    return NIRCamConfig(
-        wavelength_nm=wavelength_nm,
-        pixel_scale_arcsec=scale,
-        detector_npix=det_npix,
-        oversample=oversample,
-        **extra,
-    )
-
-
-def _propagate(config, inputs, taps=()):
-    path, field = build_nircam(config, inputs)
-    return path.propagate(field, taps=taps)
+    return nircam_config(wavelength_nm, scale, det_npix, oversample, **extra)
 
 
 def _fraction_image(config, inputs):
     """Fraction of entrance-pupil energy per output sample."""
-    out, _ = _propagate(config, inputs)
+    out, _ = propagate(config, inputs)
     return np.asarray(out.intensity().data) * out.grid.pixel_area
 
 
@@ -214,8 +198,8 @@ class TestTwoWavelengths:
         det_npix = 10
         long_cfg = _config(3600.0, det_npix, 2, self.SCALE)
         short_cfg = _config(1800.0, det_npix, 4, self.SCALE)
-        out_long, _ = _propagate(long_cfg, _inputs())
-        out_short, _ = _propagate(short_cfg, _inputs())
+        out_long, _ = propagate(long_cfg, _inputs())
+        out_short, _ = propagate(short_cfg, _inputs())
         density_long = np.asarray(out_long.intensity().data)
         density_short = np.asarray(out_short.intensity().data)
         n = density_long.shape[0]
@@ -240,7 +224,7 @@ class TestTwoWavelengths:
         phases = []
         for wavelength_nm in (1800.0, 3600.0):
             config = _config(wavelength_nm, 10, 2, self.SCALE, ote_opd=True)
-            _, taps = _propagate(config, _inputs(opd_nm=opd_nm), taps=("ote_opd",))
+            _, taps = propagate(config, _inputs(opd_nm=opd_nm), taps=("ote_opd",))
             phase = np.angle(np.asarray(taps["ote_opd"].data))[lit]
             np.testing.assert_allclose(
                 phase * wavelength_nm / (2 * np.pi),

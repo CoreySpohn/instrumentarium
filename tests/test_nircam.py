@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 import scipy.special
 from astropy.io import fits
+from conftest import nircam_config, nircam_inputs, propagate
 from hwoutils.conversions import arcsec_to_rad
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
@@ -81,35 +82,27 @@ def _asymmetric_opd_nm(npup):
 
 
 def _inputs(npup=NPUP, *, opd_nm=None, **extra):
-    return NIRCamInputs(
-        pupil_amplitude=jnp.asarray(_asymmetric_pupil(npup)),
-        pupil_diameter_m=DIAMETER_M,
-        ote_opd_nm=None if opd_nm is None else jnp.asarray(opd_nm),
-        **extra,
+    return nircam_inputs(
+        _asymmetric_pupil(npup), diameter_m=DIAMETER_M, opd_nm=opd_nm, **extra
     )
 
 
 def _config(
     det_npix, oversample, *, source=(0.0, 0.0), ote_opd=False, scale=None, **extra
 ):
-    return NIRCamConfig(
-        wavelength_nm=WAVELENGTH_NM,
-        pixel_scale_arcsec=PIXEL_SCALE_ARCSEC if scale is None else scale,
-        detector_npix=det_npix,
-        oversample=oversample,
+    return nircam_config(
+        WAVELENGTH_NM,
+        PIXEL_SCALE_ARCSEC if scale is None else scale,
+        det_npix,
+        oversample,
         source_position_arcsec=source,
         ote_opd=ote_opd,
         **extra,
     )
 
 
-def _propagate(config, inputs, taps=()):
-    path, field = build_nircam(config, inputs)
-    return path.propagate(field, taps=taps)
-
-
 def _image(config, inputs):
-    out, _ = _propagate(config, inputs)
+    out, _ = propagate(config, inputs)
     return np.asarray(out.intensity().data)
 
 
@@ -171,7 +164,7 @@ class TestConfig:
 class TestPathStructure:
     def test_named_taps_and_planes(self):
         opd = _asymmetric_opd_nm(NPUP)
-        out, taps = _propagate(
+        out, taps = propagate(
             _config(16, 2, ote_opd=True),
             _inputs(opd_nm=opd),
             taps=("entrance_pupil", "ote_opd", "inversion"),
@@ -217,7 +210,7 @@ class TestIndependentFourierSum:
         amp = _asymmetric_pupil(NPUP)
         opd = _asymmetric_opd_nm(NPUP)
         source = (0.37, -0.21)
-        out, _ = _propagate(
+        out, _ = propagate(
             _config(det_npix, oversample, source=source, ote_opd=True),
             _inputs(opd_nm=opd),
         )
@@ -233,7 +226,7 @@ class TestIndependentFourierSum:
         in faint samples.
         """
         amp = _asymmetric_pupil(NPUP)
-        out, _ = _propagate(_config(15, 1, source=(-0.2, 0.45)), _inputs())
+        out, _ = propagate(_config(15, 1, source=(-0.2, 0.45)), _inputs())
         expected = _expected_field(amp, np.zeros_like(amp), 15, 1, (-0.2, 0.45))
         diff = np.abs(np.asarray(out.data) - expected).max()
         assert diff <= float(
@@ -327,7 +320,7 @@ class TestEnergy:
             ote_opd=True,
             scale=du_lod * lod_arcsec * oversample,
         )
-        out, taps = _propagate(
+        out, taps = propagate(
             config, _inputs(npup, opd_nm=_asymmetric_opd_nm(npup)), ("entrance_pupil",)
         )
         pupil_energy = np.sum(np.abs(np.asarray(taps["entrance_pupil"].data)) ** 2)
@@ -761,7 +754,7 @@ class TestUnityMask:
         source = (0.21, -0.13)
         inputs = _masked_inputs(mask=_UniformMask(1.0), opd_nm=opd)
         common = {"source": source, "ote_opd": True, "lyot_stop": True}
-        masked, taps = _propagate(
+        masked, taps = propagate(
             _config(
                 det_npix,
                 oversample,
@@ -773,7 +766,7 @@ class TestUnityMask:
             inputs,
             taps=("inversion", "focal_mask"),
         )
-        reference, _ = _propagate(_config(det_npix, oversample, **common), inputs)
+        reference, _ = propagate(_config(det_npix, oversample, **common), inputs)
         np.testing.assert_allclose(
             np.asarray(taps["focal_mask"].data),
             np.asarray(taps["inversion"].data),
@@ -814,7 +807,7 @@ class TestKnownAttenuation:
             mask_oversample=mask_oversample,
             scale=_scale_for_pitch(1, 1.0),
         )
-        out, taps = _propagate(
+        out, taps = propagate(
             config,
             _masked_inputs(mask=_UniformMask(0.5)),
             taps=("inversion", "focal_mask"),
@@ -892,7 +885,7 @@ class TestMaskSupport:
         inputs = _masked_inputs(mask=mask)
 
         def lyot_field(extent):
-            _, taps = _propagate(
+            _, taps = propagate(
                 _config(16, 2, mask_extent_lod=extent, **common),
                 inputs,
                 taps=("inversion", "focal_mask"),
@@ -916,7 +909,7 @@ class TestMaskSupport:
         )
         # Detector samples on a complete conjugate grid (1 lambda/D, npup
         # samples): the direct-form reference is compared through them.
-        out, _ = _propagate(_config(NPUP, 1, scale=LOD_ARCSEC, **common), inputs)
+        out, _ = propagate(_config(NPUP, 1, scale=LOD_ARCSEC, **common), inputs)
         np.testing.assert_allclose(
             np.asarray(out.data),
             expected,
@@ -971,7 +964,7 @@ class TestMaskedIndependentFourierSum:
             si_wfe=True,
             mask_oversample=2,
         )
-        out, _ = _propagate(config, inputs)
+        out, _ = propagate(config, inputs)
         expected = _expected_masked_field(
             amp,
             opd,
@@ -1075,17 +1068,17 @@ class TestPrePostMaskOPD:
             "mask_oversample": 2,
             "scale": scale,
         }
-        pre, _ = _propagate(
+        pre, _ = propagate(
             _config(det_npix, oversample, ote_opd=True, **common),
             _masked_inputs(mask=mask, opd_nm=opd),
         )
-        post, _ = _propagate(
+        post, _ = propagate(
             _config(det_npix, oversample, si_wfe=True, **common),
             _masked_inputs(
                 mask=mask, si_opd_nm=opd[::-1, :], support=np.ones((NPUP, NPUP))
             ),
         )
-        none, _ = _propagate(
+        none, _ = propagate(
             _config(det_npix, oversample, **common), _masked_inputs(mask=mask)
         )
         return np.asarray(pre.data), np.asarray(post.data), np.asarray(none.data)

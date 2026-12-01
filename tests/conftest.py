@@ -10,6 +10,8 @@ from hwoutils import set_platform
 from hypothesis import settings
 from optixstuff.grids import Image, Measure, PixelGrid
 
+from instrumentarium import NIRCamConfig, NIRCamInputs, build_nircam
+
 # Released hwoutils versions may not include the optional budget plugin yet.
 pytest_plugins = []
 if importlib.util.find_spec("hwoutils.testbudget") is not None:
@@ -39,6 +41,33 @@ def as_image(data):
         Measure.integral(),
         "stellar_flux_fraction",
     )
+
+
+def nircam_inputs(pupil, *, diameter_m=6.5, opd_nm=None, **extra):
+    """``NIRCamInputs`` on ``pupil`` with an optional OTE OPD in nanometers."""
+    return NIRCamInputs(
+        pupil_amplitude=jnp.asarray(pupil),
+        pupil_diameter_m=diameter_m,
+        ote_opd_nm=None if opd_nm is None else jnp.asarray(opd_nm),
+        **extra,
+    )
+
+
+def nircam_config(wavelength_nm, pixel_scale_arcsec, det_npix, oversample, **extra):
+    """``NIRCamConfig`` from the four sampling numbers plus any other field."""
+    return NIRCamConfig(
+        wavelength_nm=wavelength_nm,
+        pixel_scale_arcsec=pixel_scale_arcsec,
+        detector_npix=det_npix,
+        oversample=oversample,
+        **extra,
+    )
+
+
+def propagate(config, inputs, taps=()):
+    """Build the NIRCam path for ``config`` and ``inputs`` and run it."""
+    path, field = build_nircam(config, inputs)
+    return path.propagate(field, taps=taps)
 
 
 # Reference-data gate and executed-case accounting for the benchmark tier.

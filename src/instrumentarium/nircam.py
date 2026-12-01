@@ -104,6 +104,7 @@ import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -150,6 +151,98 @@ def _fits():
             "reading a prescription bundle needs astropy (pip install astropy)"
         ) from err
     return fits
+
+
+class _BundleFile(NamedTuple):
+    """One verified bundle file: its manifest entry, digest and FITS content.
+
+    Attributes:
+        entry: The manifest record of the file.
+        digest: The sha256 of the file.
+        header: The primary header.
+        data: The primary array.
+        extra: The requested extensions as ``(data, header)`` by name.
+    """
+
+    entry: dict
+    digest: str
+    header: object
+    data: np.ndarray
+    extra: dict
+
+
+class _Bundle:
+    """A prescription bundle directory: the manifest and its checked files.
+
+    Args:
+        root: The bundle directory (containing ``manifest.json``).
+
+    Raises:
+        FileNotFoundError: The directory has no ``manifest.json``.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.manifest_path = self.root / "manifest.json"
+        if not self.manifest_path.exists():
+            raise FileNotFoundError(f"no manifest.json in bundle directory {self.root}")
+        self.manifest = json.loads(self.manifest_path.read_text())
+
+    def file(self, key):
+        """The path and sha256 of the listed file ``key``, after checking both.
+
+        Args:
+            key: The ``bundle_files`` entry to resolve.
+
+        Returns:
+            The file path and its hex digest.
+
+        Raises:
+            FileNotFoundError: The listed file is missing.
+            ValueError: The digest differs from the manifest value.
+        """
+        entry = self.manifest["bundle_files"][key]
+        file_path = self.root / entry["file"]
+        if not file_path.exists():
+            raise FileNotFoundError(
+                f"bundle file {entry['file']} listed in {self.manifest_path} is missing"
+            )
+        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        if digest != entry.get("sha256"):
+            raise ValueError(
+                f"{entry['file']}: sha256 {digest} does not match the "
+                f"manifest value {entry.get('sha256')}"
+            )
+        return file_path, digest
+
+    def fits(self, key, extensions=()):
+        """Open the checked file ``key``: primary array, header and extensions.
+
+        Args:
+            key: The ``bundle_files`` entry to open.
+            extensions: Names of extensions to read as ``(data, header)``.
+
+        Returns:
+            The manifest entry, digest, primary header and data, and the
+            requested extensions.
+
+        Raises:
+            ValueError: A requested extension is absent.
+        """
+        file_path, digest = self.file(key)
+        entry = self.manifest["bundle_files"][key]
+        with _fits().open(file_path) as hdul:
+            header = hdul[0].header
+            data = np.array(hdul[0].data, dtype=float)
+            extra = {}
+            for name in extensions:
+                if name not in hdul:
+                    raise ValueError(f"{entry['file']}: no {name} extension")
+                extra[name] = (
+                    np.array(hdul[name].data, dtype=float),
+                    hdul[name].header,
+                )
+        return _BundleFile(entry, digest, header, data, extra)
 
 
 class NIRCamConfig(eqx.Module):
@@ -572,12 +665,11 @@ class NIRCamInputs(eqx.Module):
             ValueError: A checksum, unit, grid, convention or the analytic
                 mask check does not match.
         """
-        fits = _fits()
-        root = Path(path)
-        manifest_path = root / "manifest.json"
-        if not manifest_path.exists():
-            raise FileNotFoundError(f"no manifest.json in bundle directory {root}")
-        manifest = json.loads(manifest_path.read_text())
+        _fits()
+        bundle = _Bundle(path)
+        root = bundle.root
+        manifest = bundle.manifest
+        manifest_path = bundle.manifest_path
         entries = manifest.get("bundle_files", {})
         if "pupil_amplitude" not in entries:
             raise ValueError(f"{manifest_path} lists no pupil_amplitude file")
@@ -585,29 +677,7 @@ class NIRCamInputs(eqx.Module):
         files = {}
 
         def read(key, *, content, bunit, pupil=True, extensions=()):
-            entry = entries[key]
-            file_path = root / entry["file"]
-            if not file_path.exists():
-                raise FileNotFoundError(
-                    f"bundle file {entry['file']} listed in {manifest_path} is missing"
-                )
-            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
-            if digest != entry.get("sha256"):
-                raise ValueError(
-                    f"{entry['file']}: sha256 {digest} does not match the "
-                    f"manifest value {entry.get('sha256')}"
-                )
-            with fits.open(file_path) as hdul:
-                header = hdul[0].header
-                data = np.array(hdul[0].data, dtype=float)
-                extra = {}
-                for name in extensions:
-                    if name not in hdul:
-                        raise ValueError(f"{entry['file']}: no {name} extension")
-                    extra[name] = (
-                        np.array(hdul[name].data, dtype=float),
-                        hdul[name].header,
-                    )
+            entry, digest, header, data, extra = bundle.fits(key, extensions)
             npix = data.shape[0]
             # STPSF focal masks place the axis on the integer center sample.
             center_y, center_x = get_center(data.shape) if pupil else (npix / 2,) * 2
@@ -1082,11 +1152,9 @@ class NIRCamBand(eqx.Module):
             ValueError: The node set is absent, or the cube does not match
                 its checksum, unit, shape or node wavelengths.
         """
-        root = Path(path)
-        manifest_path = root / "manifest.json"
-        if not manifest_path.exists():
-            raise FileNotFoundError(f"no manifest.json in bundle directory {root}")
-        manifest = json.loads(manifest_path.read_text())
+        bundle = _Bundle(path)
+        manifest = bundle.manifest
+        manifest_path = bundle.manifest_path
         configuration = manifest.get("configuration", {})
         filter_name = str(configuration.get("filter", ""))
         record = configuration.get(f"{filter_name.lower()}_nodes", {})
@@ -1109,24 +1177,10 @@ class NIRCamBand(eqx.Module):
         si_opd_nm = None
         entry = manifest.get("bundle_files", {}).get("si_wfe_opd")
         if entry is not None:
-            file_path = root / entry["file"]
-            if not file_path.exists():
-                raise FileNotFoundError(
-                    f"bundle file {entry['file']} listed in {manifest_path} is missing"
-                )
-            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
-            if digest != entry.get("sha256"):
-                raise ValueError(
-                    f"{entry['file']}: sha256 {digest} does not match the "
-                    f"manifest value {entry.get('sha256')}"
-                )
             extname = f"OPD_{filter_name.upper()}_N{nlambda}"
-            fits = _fits()
-            with fits.open(file_path) as hdul:
-                if extname not in hdul:
-                    raise ValueError(f"{entry['file']}: no {extname} extension")
-                header = hdul[extname].header
-                cube_m = np.array(hdul[extname].data, dtype=float)
+            loaded = bundle.fits("si_wfe_opd", (extname,))
+            digest = loaded.digest
+            cube_m, header = loaded.extra[extname]
             if header.get("BUNIT") != "m":
                 raise ValueError(
                     f"{entry['file']} {extname}: header BUNIT = "
