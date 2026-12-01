@@ -58,7 +58,7 @@ from instrumentarium import (
     NIRCamConfig,
     NIRCamInputs,
     build_nircam,
-    nircam_band_image,
+    build_nircam_band,
 )
 
 # Full-resolution comparisons require external reference data and a larger machine.
@@ -270,7 +270,8 @@ def test_f335m_band_case(bench, stage, source, bound, record_case):
         float(a.max()) for a in _band_reference(bench, "a-pupil", (0.0, 0.0))
     )
     config = _config(bench, stage, source)
-    po = np.asarray(nircam_band_image(config, bench["inputs"], bench["band"]).data)
+    model, point = build_nircam_band(config, bench["inputs"], bench["band"])
+    po = np.asarray(model.image(point).data)
     det = np.asarray(
         integrate_detector_pixels(
             Image(

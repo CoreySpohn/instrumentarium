@@ -35,6 +35,7 @@ from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from physicaloptix.core import PlaneKind
 from physicaloptix.elements import BandLimitedRoundMask
+from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
     NIRCamBand,
@@ -42,7 +43,6 @@ from instrumentarium import (
     NIRCamInputs,
     build_nircam,
     mask_plane_field,
-    nircam_band_image,
 )
 
 ARCSEC_TO_RAD = np.pi / (180.0 * 3600.0)

@@ -8,7 +8,7 @@ share.
 
 | Model | Entry points | Reference |
 |-------|--------------|-----------|
-| JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.build_nircam`, {func}`~instrumentarium.build_nircam_band`, {func}`~instrumentarium.nircam_band_image` | STPSF |
+| JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.build_nircam`, {func}`~instrumentarium.build_nircam_band` | STPSF |
 | Roman Coronagraph compact train | {class}`~instrumentarium.RomanCompact` | Roman preflight PROPER, compact prescription |
 | Roman Coronagraph full train | {class}`~instrumentarium.RomanFull`, {func}`~instrumentarium.compile_train` | Roman preflight PROPER |
 

@@ -7,7 +7,6 @@ from instrumentarium.nircam import (
     build_nircam,
     build_nircam_band,
     mask_plane_field,
-    nircam_band_image,
 )
 from instrumentarium.roman import RomanCompact
 from instrumentarium.roman_full import RomanFull, compile_train
@@ -22,5 +21,4 @@ __all__ = [
     "build_nircam_band",
     "compile_train",
     "mask_plane_field",
-    "nircam_band_image",
 ]

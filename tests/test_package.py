@@ -35,7 +35,6 @@ DESTINATIONS = [
     ("instrumentarium", "build_nircam_band"),
     ("instrumentarium", "compile_train"),
     ("instrumentarium", "mask_plane_field"),
-    ("instrumentarium", "nircam_band_image"),
     ("physicaloptix.elements", "BandLimitedRoundMask"),
     ("physicaloptix.elements", "CoordinateInversion"),
     ("physicaloptix.elements", "array_leaf"),
@@ -65,7 +64,11 @@ def test_every_destination_imports(module, name):
 
 
 def test_public_names_are_the_instrument_exports():
-    """The exports are the former twelve minus the two the engine now owns."""
+    """The exports are the former twelve minus the two the engine now owns.
+
+    The per-node band image is no longer exported; ``build_nircam_band`` is
+    the one band route.
+    """
     assert instrumentarium.__all__ == [
         "NIRCamBand",
         "NIRCamConfig",
@@ -76,7 +79,6 @@ def test_public_names_are_the_instrument_exports():
         "build_nircam_band",
         "compile_train",
         "mask_plane_field",
-        "nircam_band_image",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
 

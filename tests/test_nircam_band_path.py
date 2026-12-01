@@ -3,9 +3,10 @@
 Truth sources and tolerance bases:
 
 - Identity with the per-node construction. With every seam at zero, the fold
-  must reproduce ``nircam_band_image`` (the same stage arithmetic, one path
-  per node) for a configuration with the focal mask, Lyot stop, an SI OPD
-  cube and an off-axis source. The two summation orders agree to roundoff.
+  must reproduce ``nircam_band_image`` of ``test_band_oracle`` (the same stage
+  arithmetic, one path per node) for a configuration with the focal mask,
+  Lyot stop, an SI OPD cube and an off-axis source. The two summation orders
+  agree to roundoff.
 - Linearity of the node sum: the gradient of a shared leaf through the band
   equals the weight-summed gradients of the one-node bands (exact-algebra).
 - Checkpoint on and off are one computation: equal values and gradients.
@@ -28,6 +29,7 @@ from hwoutils.testing import ulps
 from physicaloptix.elements import BandLimitedRoundMask
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
+from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
     NIRCamBand,
@@ -35,7 +37,6 @@ from instrumentarium import (
     NIRCamInputs,
     build_nircam,
     build_nircam_band,
-    nircam_band_image,
 )
 
 DIAMETER_M = 6.5

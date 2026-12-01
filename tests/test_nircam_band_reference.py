@@ -22,9 +22,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.testing import PeakUlps, stored_reference
+from test_band_oracle import nircam_band_image
 from test_nircam_band_path import _band, _config, _inputs
 
-from instrumentarium import build_nircam_band, nircam_band_image
+from instrumentarium import build_nircam_band
 
 STORED = Path(__file__).parent / "data" / "nircam_band_reference.npz"
 _BOUND = PeakUlps(64)

@@ -42,11 +42,12 @@ from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from physicaloptix.ifs import pixel_integrate as ifs_pixel_integrate
 from physicaloptix.sources import integrate_detector_pixels
+from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
     NIRCamBand,
     NIRCamInputs,
-    nircam_band_image,
+    build_nircam_band,
 )
 from instrumentarium.nircam import _Provenance
 
@@ -360,10 +361,12 @@ class TestBandImage:
         ("kwargs", "match"),
         [
             ({"wavelengths_nm": (), "weights": ()}, "at least one"),
-            ({"wavelengths_nm": (3000.0,), "weights": (0.5, 0.5)}, "one weight"),
-            ({"wavelengths_nm": (0.0,), "weights": (1.0,)}, "positive"),
-            ({"wavelengths_nm": (3000.0, 3100.0), "weights": (1.0, -0.1)}, "negative"),
-            ({"wavelengths_nm": (3000.0,), "weights": (0.0,)}, "sum"),
+            ({"wavelengths_nm": (3000.0,), "weights": (0.5, 0.5)}, "must match"),
+            ({"wavelengths_nm": (0.0,), "weights": (1.0,)}, "0 < lo"),
+            (
+                {"wavelengths_nm": (3000.0, 3100.0), "weights": (1.0, -0.1)},
+                "nonnegative",
+            ),
             (
                 {
                     "wavelengths_nm": (3000.0, 3100.0),
@@ -377,6 +380,19 @@ class TestBandImage:
     def test_band_validation(self, kwargs, match):
         with pytest.raises(ValueError, match=match):
             NIRCamBand(**kwargs)
+
+    def test_quadrature_is_the_validated_node_table(self):
+        band = NIRCamBand(wavelengths_nm=(3300.0, 3000.0), weights=(2.0, 3.0))
+        rule = band.quadrature
+        assert (rule.bands[0].low_nm, rule.bands[0].high_nm) == (3000.0, 3300.0)
+        np.testing.assert_array_equal(np.asarray(rule.nodes_nm), [[3300.0, 3000.0]])
+        np.testing.assert_array_equal(np.asarray(rule.weights_nm), [[2.0, 3.0]])
+
+    def test_zero_weight_sum_is_refused_at_build(self):
+        band = NIRCamBand(wavelengths_nm=(3000.0,), weights=(0.0,))
+        config = _config(3000.0, 10, 2, 0.0624)
+        with pytest.raises(ValueError, match="positive sum"):
+            build_nircam_band(config, _inputs(), band)
 
 
 class TestPixelIntegration:

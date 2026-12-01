@@ -174,11 +174,12 @@ convention or checksum mismatch raises. The full layout is in the
 {class}`~instrumentarium.NIRCamBand` holds wavelength nodes, their
 relative photon weights and, optionally, an SI OPD per node (the SI wavefront
 error depends on wavelength). `NIRCamBand.from_bundle(path, nlambda)` reads one
-node set. {func}`~instrumentarium.nircam_band_image` builds and
-propagates every node independently (its own $\lambda/D$ scale, OPD phase,
-source tilt, mask sampling and SI OPD) onto the single angular output grid set
-by the pixel scale, and sums the energy images with weights normalized to unit
-sum. The result stays a fraction of entrance-pupil energy; the weights do not
+node set. {func}`~instrumentarium.build_nircam_band` builds one
+{class}`~physicaloptix.polychromatic.PolychromaticPath` that propagates every
+node independently (its own $\lambda/D$ scale, OPD phase, source tilt, mask
+sampling and SI OPD) onto the single angular output grid set by the pixel
+scale, and sums the energy images with weights normalized to unit sum. The
+band's nodes and weights are also available as `NIRCamBand.quadrature`. The result stays a fraction of entrance-pupil energy; the weights do not
 set absolute throughput.
 
 ## Detector pixels

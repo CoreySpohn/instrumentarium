@@ -9,6 +9,7 @@ from hwoutils.precision import PrecisionError, complex_of, float_dtype
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from physicaloptix.elements import BandLimitedRoundMask
 from physicaloptix.sources import integrate_detector_pixels
+from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
     NIRCamBand,
@@ -20,7 +21,6 @@ from instrumentarium import (
     build_nircam_band,
     compile_train,
     mask_plane_field,
-    nircam_band_image,
 )
 from instrumentarium.roman import (
     dm_median_volts,

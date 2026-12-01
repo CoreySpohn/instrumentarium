@@ -81,7 +81,7 @@ later renormalization happens, so ``out.intensity().integrated().data`` is
 the fraction of entrance-pupil energy per output sample and finite-field,
 mask and Lyot losses are kept.
 
-Band and pixels: ``nircam_band_image`` propagates each wavelength node of a
+Band and pixels: ``build_nircam_band`` propagates each wavelength node of a
 ``NIRCamBand`` independently (its own lambda/D scale, OPD phase, source tilt,
 mask sampling and SI OPD) onto the one angular output grid set by the pixel
 scale, and sums the photon-weighted energy images.
@@ -114,7 +114,8 @@ from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
 from hwoutils.precision import complex_of, like
 from hwoutils.radial import get_center
 from jaxtyping import Array
-from optixstuff.grids import Frame, Image, Measure, PixelGrid
+from optixstuff.grids import Frame, PixelGrid
+from optixstuff.spectral import Band, Quadrature
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -1049,7 +1050,7 @@ class NIRCamBand(eqx.Module):
     """Wavelength nodes and photon weights of a band, with per-node SI OPDs.
 
     The weights are relative photon weights of a stated source spectrum
-    through the filter; ``nircam_band_image`` normalizes them to unit sum, so
+    through the filter; the band path normalizes them to unit sum, so
     the band image stays a fraction of entrance-pupil energy. They do not
     establish absolute throughput.
 
@@ -1091,24 +1092,33 @@ class NIRCamBand(eqx.Module):
         self.si_opd_nm = si_opd_nm
         _init_added_fields(self, NIRCamBand, added)
 
-    def __check_init__(self):
-        """Validate node counts, wavelengths, weights and the SI cube."""
-        n_nodes = len(self.wavelengths_nm)
-        if n_nodes < 1:
+    @property
+    def quadrature(self):
+        """The nodes and weights as an ``optixstuff.spectral.Quadrature``.
+
+        One band from the shortest to the longest node, one row of nodes. The
+        weights are the relative photon weights, not integration weights in
+        nm, so the rule serves as the validated node table.
+
+        Returns:
+            The one-band ``Quadrature`` of the nodes and weights.
+
+        Raises:
+            ValueError: No nodes, a node that is not a positive finite
+                wavelength, or a weight count that differs from the node count.
+        """
+        nodes = self.wavelengths_nm
+        if not nodes:
             raise ValueError("a band needs at least one wavelength node")
-        if len(self.weights) != n_nodes:
-            raise ValueError(
-                f"need one weight per node: {n_nodes} nodes, "
-                f"{len(self.weights)} weights"
-            )
-        if not all(w > 0 for w in self.wavelengths_nm):
-            raise ValueError(
-                f"node wavelengths must be positive, got {self.wavelengths_nm}"
-            )
-        if any(w < 0 for w in self.weights):
-            raise ValueError(f"node weights must not be negative, got {self.weights}")
-        if not sum(self.weights) > 0:
-            raise ValueError("node weights must have a positive sum")
+        return Quadrature((Band(min(nodes), max(nodes)),), [nodes], [self.weights])
+
+    def __check_init__(self):
+        """Validate the node table (through ``Quadrature``) and the SI cube.
+
+        The sign and positive sum of the weights are checked where the band is
+        built into a ``PolychromaticPath``.
+        """
+        n_nodes = self.quadrature.nodes_nm.shape[1]
         if self.si_opd_nm is not None and (
             self.si_opd_nm.ndim != 3 or self.si_opd_nm.shape[0] != n_nodes
         ):
@@ -1211,72 +1221,16 @@ class NIRCamBand(eqx.Module):
         )
 
 
-def nircam_band_image(config, inputs, band):
-    """Photon-weighted band image, each node propagated independently.
-
-    Every node gets its own path from ``build_nircam``: ``config`` with the
-    node wavelength (so the lambda/D scale, the OPD phase, the source tilt
-    and the mask sampling all follow the node) and, when the band carries
-    SI OPDs, ``inputs`` with the node's SI OPD. All nodes land on the same
-    angular output grid (``detector_npix * oversample`` samples at
-    ``pixel_scale_arcsec / oversample``), and their energy images are summed
-    with the weights normalized to unit sum.
-
-    Args:
-        config: Everything but the wavelength, which each node replaces.
-        inputs: The prescription; its SI OPD is replaced per node when
-            ``band.si_opd_nm`` is given (otherwise an SI stage at a node
-            other than ``inputs.si_wavelength_nm`` fails at build).
-        band: The nodes and weights.
-
-    Returns:
-        A cell-integrated stellar_flux_fraction Image on the fixed arcsecond grid;
-        data have shape (detector_npix * oversample,) on each spatial axis.
-    """
-    total_weight = sum(band.weights)
-    total = None
-    for k, (wavelength_nm, weight) in enumerate(
-        zip(band.wavelengths_nm, band.weights, strict=True)
-    ):
-        node_config = dataclasses.replace(config, wavelength_nm=wavelength_nm)
-        node_inputs = inputs
-        if band.si_opd_nm is not None:
-            node_inputs = dataclasses.replace(
-                inputs, si_opd_nm=band.si_opd_nm[k], si_wavelength_nm=wavelength_nm
-            )
-        path, field = build_nircam(node_config, node_inputs)
-        out, _ = path.propagate(field)
-        intensity = out.intensity()
-        image = (
-            dataclasses.replace(
-                intensity, data=(weight / total_weight) * intensity.data
-            )
-            .integrated()
-            .data
-        )
-        total = image if total is None else total + image
-    grid = out.grid.to_arcsec(out.grid.frame.reference_wavelength_nm)
-    return Image(
-        total,
-        grid,
-        (),
-        Measure.integral(),
-        "stellar_flux_fraction",
-        reconstruction="band_limited",
-    )
-
-
 def build_nircam_band(config, inputs, band):
     """Build the band as one late-bound path with shared fitting seams.
 
-    ``nircam_band_image`` builds a separate path per wavelength node, so a
-    parameter that is shared across the band exists once per node. This
-    builder returns the same computation as one ``PolychromaticPath``: the
-    stages whose data depend on the wavelength (the focal mask sampled at
-    each node's lambda/D scale, the per-node SI phasor, the science output
-    grid) are ``ChromaticTable`` stages built exactly as ``build_nircam``
-    builds them for that node, and the fixed OTE OPD screen binds its
-    wavelength late. Everything else is one object read by every node.
+    The band is one ``PolychromaticPath`` over the wavelength nodes, so a
+    parameter that is shared across the band exists once. The stages whose
+    data depend on the wavelength (the focal mask sampled at each node's
+    lambda/D scale, the per-node SI phasor, the science output grid) are
+    ``ChromaticTable`` stages built exactly as ``build_nircam`` builds them
+    for that node, and the fixed OTE OPD screen binds its wavelength late.
+    Everything else is one object read by every node.
 
     Stages, in order (optional ones only when their toggle is set):
     ``entrance_pupil``, ``ote_opd``, ``ote_offset``, ``inversion``,
@@ -1295,14 +1249,14 @@ def build_nircam_band(config, inputs, band):
     Select them for fitting by stage name, for example
     ``lambda m: m.path.stage("ote_offset").opd_nm``.
 
-    With every seam at zero, ``image((source,))`` equals
-    ``nircam_band_image(config, inputs, band)``.
+    With every seam at zero, ``image((source,))`` equals the weighted sum of
+    the images of one ``build_nircam`` path per node.
 
     Args:
         config: Everything but the wavelength, which each node replaces. Its
             ``source_position_arcsec`` becomes the returned source's position.
         inputs: The prescription; its SI OPD is replaced per node when
-            ``band.si_opd_nm`` is given, as in ``nircam_band_image``.
+            ``band.si_opd_nm`` is given.
         band: The nodes and weights.
 
     Returns:
