@@ -29,7 +29,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf, canonical
+from hwoutils.leaves import as_float_leaf, canonical, is_concrete
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.precision import like, precision_of
 from jax.scipy.signal import fftconvolve
@@ -190,7 +190,7 @@ def dm_surface(
 
 
 def _check_increasing(name, values):
-    if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(values)):
+    if not is_concrete(values):
         return
     v = np.asarray(values)
     if v.ndim != 1 or not v.size or not np.all(np.diff(v) > 0):
