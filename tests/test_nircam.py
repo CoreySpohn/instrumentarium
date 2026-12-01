@@ -481,6 +481,35 @@ class TestFromBundle:
         with pytest.raises(ValueError, match="sha256"):
             NIRCamInputs.from_bundle(tmp_path)
 
+    def test_refusal_messages_are_exact(self, tmp_path):
+        amp = _asymmetric_pupil(NPUP)
+        with pytest.raises(FileNotFoundError) as info:
+            NIRCamInputs.from_bundle(tmp_path)
+        assert str(info.value) == f"no manifest.json in bundle directory {tmp_path}"
+        _write_bundle(tmp_path, amp, np.zeros_like(amp))
+        digest = _sha256(tmp_path / "ote_opd.fits")
+        manifest_path = tmp_path / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["bundle_files"]["ote_opd"]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError) as info:
+            NIRCamInputs.from_bundle(tmp_path)
+        assert str(info.value) == (
+            f"ote_opd.fits: sha256 {digest} does not match the manifest value "
+            + "0" * 64
+        )
+        (tmp_path / "ote_opd.fits").unlink()
+        with pytest.raises(FileNotFoundError) as info:
+            NIRCamInputs.from_bundle(tmp_path)
+        assert str(info.value) == (
+            f"bundle file ote_opd.fits listed in {manifest_path} is missing"
+        )
+        del manifest["bundle_files"]["pupil_amplitude"]
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError) as info:
+            NIRCamInputs.from_bundle(tmp_path)
+        assert str(info.value) == f"{manifest_path} lists no pupil_amplitude file"
+
 
 # --- Coronagraphic path: focal mask, Lyot stop, post-mask SI WFE -----------
 #

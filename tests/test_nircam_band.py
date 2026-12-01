@@ -742,3 +742,38 @@ class TestBandFromBundle:
         (tmp_path / "manifest.json").write_text(json.dumps(manifest))
         with pytest.raises(ValueError, match="sha256"):
             NIRCamBand.from_bundle(bundle, 3)
+
+    def test_refusal_messages_are_exact(self, tmp_path):
+        with pytest.raises(FileNotFoundError) as info:
+            NIRCamBand.from_bundle(tmp_path, 3)
+        assert str(info.value) == f"no manifest.json in bundle directory {tmp_path}"
+        bundle, _ = _write_band_bundle(tmp_path)
+        cube_path = tmp_path / "si_wfe_opd.fits"
+        digest = _sha256(cube_path)
+        manifest_path = tmp_path / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["bundle_files"]["si_wfe_opd"]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError) as info:
+            NIRCamBand.from_bundle(bundle, 3)
+        assert str(info.value) == (
+            f"si_wfe_opd.fits: sha256 {digest} does not match the manifest value "
+            + "0" * 64
+        )
+        cube_path.unlink()
+        with pytest.raises(FileNotFoundError) as info:
+            NIRCamBand.from_bundle(bundle, 3)
+        assert str(info.value) == (
+            f"bundle file si_wfe_opd.fits listed in {manifest_path} is missing"
+        )
+
+    def test_missing_cube_extension_fails(self, tmp_path):
+        bundle, _ = _write_band_bundle(tmp_path)
+        manifest_path = tmp_path / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        sets = manifest["configuration"]["f335m_nodes"]["sets"]
+        sets["4"] = sets["3"]
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError) as info:
+            NIRCamBand.from_bundle(bundle, 4)
+        assert str(info.value) == "si_wfe_opd.fits: no OPD_F335M_N4 extension"
