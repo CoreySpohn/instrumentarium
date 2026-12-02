@@ -1098,27 +1098,52 @@ class NIRCamBand(eqx.Module):
 
         One band from the shortest to the longest node, one row of nodes. The
         weights are the relative photon weights, not integration weights in
-        nm, so the rule serves as the validated node table.
+        nm, so the rule serves as the node table the band path reads.
 
         Returns:
-            The one-band ``Quadrature`` of the nodes and weights.
-
-        Raises:
-            ValueError: No nodes, a node that is not a positive finite
-                wavelength, or a weight count that differs from the node count.
+            The one-band ``Quadrature`` of the nodes and weights. The band
+            was validated at construction, so the rule always builds.
         """
         nodes = self.wavelengths_nm
-        if not nodes:
-            raise ValueError("a band needs at least one wavelength node")
         return Quadrature((Band(min(nodes), max(nodes)),), [nodes], [self.weights])
 
     def __check_init__(self):
-        """Validate the node table (through ``Quadrature``) and the SI cube.
+        """Validate the nodes, the weights and the SI cube.
 
-        The sign and positive sum of the weights are checked where the band is
-        built into a ``PolychromaticPath``.
+        Every node and weight is checked here, before any band is built, so a
+        bad entry is named in this class's terms: there is at least one node,
+        one weight per node, every wavelength is finite and positive, every
+        weight is finite and not negative, and the weights have a positive sum
+        (the band path normalizes by it). ``Quadrature`` repeats the finite
+        and sign checks for any other consumer of the node table.
+
+        Raises:
+            ValueError: A violation above, naming the first offending entry,
+                or an SI cube that does not hold one ``(n, n)`` slice per node.
         """
-        n_nodes = self.quadrature.nodes_nm.shape[1]
+        nodes, weights = self.wavelengths_nm, self.weights
+        if not nodes:
+            raise ValueError("a band needs at least one wavelength node")
+        if len(weights) != len(nodes):
+            raise ValueError(
+                f"weights must match the nodes: {len(nodes)} wavelengths, "
+                f"{len(weights)} weights"
+            )
+        for k, wavelength in enumerate(nodes):
+            if not (math.isfinite(wavelength) and wavelength > 0):
+                raise ValueError(
+                    f"node wavelengths must be finite and positive; "
+                    f"wavelengths_nm[{k}] is {wavelength!r}"
+                )
+        for k, weight in enumerate(weights):
+            if not (math.isfinite(weight) and weight >= 0):
+                raise ValueError(
+                    f"node weights must be finite and not negative; "
+                    f"weights[{k}] is {weight!r}"
+                )
+        if not sum(weights) > 0:
+            raise ValueError("node weights must have a positive sum")
+        n_nodes = len(nodes)
         if self.si_opd_nm is not None and (
             self.si_opd_nm.ndim != 3 or self.si_opd_nm.shape[0] != n_nodes
         ):
