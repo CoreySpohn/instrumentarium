@@ -261,7 +261,7 @@ class NIRCamConfig(eqx.Module):
         si_wfe: Apply the SI WFE and its support in the exit pupil, after the
             Lyot stop (post-mask).
 
-            Each of these four stage toggles is ``None`` (the default: apply
+            Each of these four stage toggles is ``"auto"`` (the default: apply
             the stage if ``inputs`` carries its array, skip it if not),
             ``True`` (apply it, and raise if the array is missing) or
             ``False`` (skip it even when the array is present, for ablation).
@@ -284,10 +284,10 @@ class NIRCamConfig(eqx.Module):
     source_position_arcsec: tuple[float, float] = eqx.field(
         static=True, default=(0.0, 0.0), converter=tuple
     )
-    ote_opd: bool | None = eqx.field(static=True, default=None)
-    focal_mask: bool | None = eqx.field(static=True, default=None)
-    lyot_stop: bool | None = eqx.field(static=True, default=None)
-    si_wfe: bool | None = eqx.field(static=True, default=None)
+    ote_opd: bool | str = eqx.field(static=True, default="auto")
+    focal_mask: bool | str = eqx.field(static=True, default="auto")
+    lyot_stop: bool | str = eqx.field(static=True, default="auto")
+    si_wfe: bool | str = eqx.field(static=True, default="auto")
     mask_oversample: int = eqx.field(static=True, default=4)
     mask_extent_lod: float | None = eqx.field(static=True, default=None)
     mask_transform: str = eqx.field(static=True, default="auto")
@@ -320,6 +320,12 @@ class NIRCamConfig(eqx.Module):
             raise ValueError(
                 f"mask_extent_lod must be positive, got {self.mask_extent_lod}"
             )
+        for name in ("ote_opd", "focal_mask", "lyot_stop", "si_wfe"):
+            flag = getattr(self, name)
+            if not (
+                flag == "auto" if isinstance(flag, str) else isinstance(flag, bool)
+            ):
+                raise ValueError(f"{name} must be True, False or 'auto', got {flag!r}")
         if self.mask_transform not in ("auto", "fft", "mft"):
             raise ValueError(
                 f"mask_transform must be auto, fft or mft, got {self.mask_transform!r}"
@@ -887,7 +893,7 @@ def _focal_mask_stage(config, inputs, pupil_grid):
 def _stage_flags(config, inputs):
     """Resolve the four stage toggles against the inputs, on the host.
 
-    ``None`` applies a stage when its input is present; ``True`` requires the
+    ``"auto"`` applies a stage when its input is present; ``True`` requires the
     input; ``False`` skips the stage.
 
     Returns:
@@ -905,7 +911,7 @@ def _stage_flags(config, inputs):
     flags = {}
     for name, value, what in present:
         flag = getattr(config, name)
-        if flag is None:
+        if flag == "auto":
             flags[name] = value is not None
         elif flag and value is None:
             raise ValueError(f"config.{name} is set but the inputs carry no {what}")

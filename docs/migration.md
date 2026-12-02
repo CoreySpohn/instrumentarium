@@ -62,12 +62,13 @@ float32 range, such as a weight of `1e-50`, is accepted.
 ## NIRCamConfig stages default to use-if-present
 
 `NIRCamConfig.ote_opd`, `focal_mask`, `lyot_stop` and `si_wfe` now default to
-`None`, which applies a stage when the `NIRCamInputs` carry its array and skips
+`"auto"`, which applies a stage when the `NIRCamInputs` carry its array and skips
 it when they do not. They defaulted to `False` before, so a full prescription
 bundle built only the pupil, the inversion and the focal plane unless the four
 flags were set. `True` still applies the stage and raises when the array is
 missing. `False` still skips the stage even when the array is present, which is
-the setting for an ablation.
+the setting for an ablation. Any other value, including `None`, is refused when the
+config is built, the same way `mask_transform` refuses an unknown string.
 
 What to change:
 

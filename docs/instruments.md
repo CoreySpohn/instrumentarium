@@ -27,7 +27,7 @@ and returns the path and its entrance-plane source field.
 | `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | `si_wfe` not `False`, and the input present |
 | `science_focal` | focal | MFT to `detector_npix * oversample` samples per side | always |
 
-Each stage toggle defaults to `None`: the stage is applied when the inputs carry
+Each stage toggle defaults to `"auto"`: the stage is applied when the inputs carry
 its array and skipped when they do not. `True` applies it and raises when the
 array is missing; `False` skips it even when the array is present.
 

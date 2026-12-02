@@ -673,11 +673,13 @@ class TestMaskedConfig:
         with pytest.raises(ValueError, match=match):
             build_nircam(_config(16, 2, **{toggle: True}), _inputs())
 
-    @pytest.mark.parametrize("flag", [None, True, False], ids=["none", "true", "false"])
+    @pytest.mark.parametrize(
+        "flag", ["auto", True, False], ids=["auto", "true", "false"]
+    )
     @pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
     @pytest.mark.parametrize("stage", ["ote_opd", "focal_mask", "lyot_stop", "si_wfe"])
     def test_stage_flag_resolution(self, stage, present, flag):
-        """None follows the input, True requires it, False skips it."""
+        """ "auto" follows the input, True requires it, False skips it."""
         full = _masked_inputs(
             opd_nm=np.zeros((NPUP, NPUP)), si_opd_nm=np.zeros((NPUP, NPUP))
         )
@@ -697,7 +699,7 @@ class TestMaskedConfig:
             return
         path, _ = build_nircam(config, inputs)
         applied = stage in [s.name for s in path.stages]
-        assert applied == (present if flag is None else flag)
+        assert applied == (present if flag == "auto" else flag)
 
     def test_default_applies_every_stage_the_inputs_carry(self):
         inputs = _masked_inputs(
@@ -1487,6 +1489,17 @@ class TestFullBandFFT:
         config = _config(9, 2, focal_mask=True, mask_transform="fft", **kwargs)
         with pytest.raises(ValueError, match=match):
             build_nircam(config, _fft_inputs(16))
+
+    @pytest.mark.parametrize("stage", ["ote_opd", "focal_mask", "lyot_stop", "si_wfe"])
+    @pytest.mark.parametrize("bad", [None, "yes", 1, 0])
+    def test_stage_toggle_refuses_other_values(self, stage, bad):
+        with pytest.raises(ValueError, match=stage):
+            _config(9, 2, **{stage: bad})
+
+    def test_stage_toggles_default_to_auto(self):
+        config = NIRCamConfig(wavelength_nm=3000.0, pixel_scale_arcsec=0.0624)
+        assert config.ote_opd == config.focal_mask == "auto"
+        assert config.lyot_stop == config.si_wfe == "auto"
 
     def test_unknown_mask_transform_is_rejected(self):
         with pytest.raises(ValueError, match="mask_transform"):
