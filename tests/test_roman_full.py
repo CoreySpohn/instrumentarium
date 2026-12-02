@@ -192,29 +192,76 @@ def test_dm_height_jacobian_matches_finite_differences():
     assert abs(float(jvp)) > 0.0
 
 
-# tol: algorithm, the hand-written Noll terms and the owner's radial sums agree to
-# 4e-13 (4 times the measured 1e-13 at this grid; the degree-6 terms reach about 30)
-NOLL_ATOL = 1.6e-12
+def _closed_form_terms(x, y):
+    """The 22 Noll terms as explicit polynomials (an independent reference)."""
+    r2 = x**2 + y**2
+    r = np.sqrt(r2)
+    r3, r4, r5, r6 = r**3, r**4, r**5, r**6
+    t = np.arctan2(y, x)
+    return [
+        np.ones_like(r),
+        2 * x,
+        2 * y,
+        np.sqrt(3) * (2 * r2 - 1),
+        np.sqrt(6) * r2 * np.sin(2 * t),
+        np.sqrt(6) * r2 * np.cos(2 * t),
+        np.sqrt(8) * (3 * r3 - 2 * r) * np.sin(t),
+        np.sqrt(8) * (3 * r3 - 2 * r) * np.cos(t),
+        np.sqrt(8) * r3 * np.sin(3 * t),
+        np.sqrt(8) * r3 * np.cos(3 * t),
+        np.sqrt(5) * (6 * r4 - 6 * r2 + 1),
+        np.sqrt(10) * (4 * r4 - 3 * r2) * np.cos(2 * t),
+        np.sqrt(10) * (4 * r4 - 3 * r2) * np.sin(2 * t),
+        np.sqrt(10) * r4 * np.cos(4 * t),
+        np.sqrt(10) * r4 * np.sin(4 * t),
+        np.sqrt(12) * (10 * r5 - 12 * r3 + 3 * r) * np.cos(t),
+        np.sqrt(12) * (10 * r5 - 12 * r3 + 3 * r) * np.sin(t),
+        np.sqrt(12) * (5 * r5 - 4 * r3) * np.cos(3 * t),
+        np.sqrt(12) * (5 * r5 - 4 * r3) * np.sin(3 * t),
+        np.sqrt(12) * r5 * np.cos(5 * t),
+        np.sqrt(12) * r5 * np.sin(5 * t),
+        np.sqrt(7) * (20 * r6 - 30 * r4 + 12 * r2 - 1),
+    ]
 
 
-@pytest.mark.parametrize("pupil_diam_pix", [64.0, 257.0])
-def test_polarization_terms_match_the_owner_noll_modes(pupil_diam_pix):
-    """The 22 polarization terms are Noll modes, to 1.1 pupil diameters."""
-    from physicaloptix.elements import noll_zernike
+# tol: algorithm, summation order and the owner's radial sums differ from the loop
+# and explicit polynomials by a few ULP of the map scale (measured 7e-16; 4x margin
+# rounded up)
+POLARIZATION_RTOL = 3e-15
 
-    from instrumentarium.roman_full import _zernike_basis
 
+@pytest.mark.parametrize(
+    ("nlam", "lam_m", "condition"),
+    [(6, 575e-9, 1), (6, 950e-9, -2), (11, 460e-9, 2), (11, 925e-9, 10)],
+)
+def test_polarization_maps_match_explicit_noll_terms(nlam, lam_m, condition):
+    """Maps equal a loop over explicit Noll polynomials, to 1.1 pupil diameters."""
+    rng = np.random.default_rng(3)
+    zamp = rng.normal(size=(2, 2, nlam, 22)) * 1e-2
+    zpha = rng.normal(size=(2, 2, nlam, 22)) * 1e-9
+    pupil_diam_pix = 64.0
+    amp, pha = polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, condition)
+
+    lams = (np.arange(nlam) * (500 // (nlam - 1)) + 450) * 1.0e-9
     n = (round(pupil_diam_pix * 1.1) // 2) * 2
     x = (np.arange(n) - n // 2) / (pupil_diam_pix / 2.0)
-    xx, yy = np.meshgrid(x, x)
-    rho, theta = np.hypot(xx, yy), np.arctan2(yy, xx)
-    basis = _zernike_basis(x[None, :], x[:, None])
-    assert len(basis) == 22
-    assert rho.max() > 1.0
-    for j, term in enumerate(basis, start=1):
-        np.testing.assert_allclose(
-            np.broadcast_to(term, rho.shape),
-            noll_zernike(j, rho, theta),
-            rtol=0,
-            atol=NOLL_ATOL,
-        )
+    basis = _closed_form_terms(x[None, :], x[:, None])
+    conditions = (-1, 1, -2, 2) if condition == 10 else (condition,)
+    amp_ref = np.zeros((n, n))
+    pha_ref = np.zeros((n, n))
+    for c in conditions:
+        i, j = (0 if abs(c) == 1 else 1), (0 if c < 0 else 1)
+        a = np.zeros((n, n)) + np.interp(lam_m, lams, zamp[i, j, :, 0])
+        p = np.zeros((n, n))
+        for k in range(1, 22):
+            a += np.interp(lam_m, lams, zamp[i, j, :, k]) * basis[k]
+            p += np.interp(lam_m, lams, zpha[i, j, :, k]) * basis[k]
+        amp_ref += a / len(conditions)
+        pha_ref += p / len(conditions)
+    assert np.hypot(*np.meshgrid(x, x)).max() > 1.0
+    np.testing.assert_allclose(
+        amp, amp_ref, rtol=0, atol=POLARIZATION_RTOL * np.abs(amp_ref).max()
+    )
+    np.testing.assert_allclose(
+        pha, pha_ref, rtol=0, atol=POLARIZATION_RTOL * np.abs(pha_ref).max()
+    )

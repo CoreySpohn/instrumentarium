@@ -39,7 +39,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import canonical
 from hwoutils.precision import complex_of, like, precision_of
-from physicaloptix.elements import array_leaf
+from physicaloptix.elements import array_leaf, noll_zernike
 from physicaloptix.proper import (
     PilotBeam,
     ellipse_mask,
@@ -297,36 +297,11 @@ def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):
     return (w @ field @ w.T) / like(mag, field)
 
 
-def _zernike_basis(x, y):
-    """The 22 Noll-ordered terms the polarization tables use (unit-radius pupil)."""
-    r2 = x**2 + y**2
-    r = np.sqrt(r2)
-    r3, r4, r5, r6 = r**3, r**4, r**5, r**6
-    t = np.arctan2(y, x)
-    return [
-        np.ones_like(r),
-        2 * x,
-        2 * y,
-        np.sqrt(3) * (2 * r2 - 1),
-        np.sqrt(6) * r2 * np.sin(2 * t),
-        np.sqrt(6) * r2 * np.cos(2 * t),
-        np.sqrt(8) * (3 * r3 - 2 * r) * np.sin(t),
-        np.sqrt(8) * (3 * r3 - 2 * r) * np.cos(t),
-        np.sqrt(8) * r3 * np.sin(3 * t),
-        np.sqrt(8) * r3 * np.cos(3 * t),
-        np.sqrt(5) * (6 * r4 - 6 * r2 + 1),
-        np.sqrt(10) * (4 * r4 - 3 * r2) * np.cos(2 * t),
-        np.sqrt(10) * (4 * r4 - 3 * r2) * np.sin(2 * t),
-        np.sqrt(10) * r4 * np.cos(4 * t),
-        np.sqrt(10) * r4 * np.sin(4 * t),
-        np.sqrt(12) * (10 * r5 - 12 * r3 + 3 * r) * np.cos(t),
-        np.sqrt(12) * (10 * r5 - 12 * r3 + 3 * r) * np.sin(t),
-        np.sqrt(12) * (5 * r5 - 4 * r3) * np.cos(3 * t),
-        np.sqrt(12) * (5 * r5 - 4 * r3) * np.sin(3 * t),
-        np.sqrt(12) * r5 * np.cos(5 * t),
-        np.sqrt(12) * r5 * np.sin(5 * t),
-        np.sqrt(7) * (20 * r6 - 30 * r4 + 12 * r2 - 1),
-    ]
+def _table_at(coeffs, lams, lam_m):
+    """Linear interpolation of ``coeffs[..., nlam, :]`` over wavelength in one step."""
+    k = int(np.clip(np.searchsorted(lams, lam_m, side="right") - 1, 0, lams.size - 2))
+    slope = (coeffs[k + 1] - coeffs[k]) / (lams[k + 1] - lams[k])
+    return slope * (lam_m - lams[k]) + coeffs[k]
 
 
 def _polab(zamp_array, zpha_array, lam_m, pupil_diam_pix, condition):
@@ -339,22 +314,16 @@ def _polab(zamp_array, zpha_array, lam_m, pupil_diam_pix, condition):
         lams = (np.arange(11) * 50 + 450) * 1.0e-9
     if not lams[0] <= lam_m <= lams[-1]:
         raise ValueError(f"wavelength {lam_m} m is outside the polarization table")
-    zamp = [
-        np.interp(lam_m, lams, zamp_array[dir_out, dir_in, :, i]) for i in range(22)
-    ]
-    zpha = [
-        np.interp(lam_m, lams, zpha_array[dir_out, dir_in, :, i]) for i in range(22)
-    ]
+    zamp = _table_at(np.asarray(zamp_array)[dir_out, dir_in], lams, lam_m)
+    zpha = _table_at(np.asarray(zpha_array)[dir_out, dir_in], lams, lam_m)
     n = round(pupil_diam_pix * 1.1)
     n = (n // 2) * 2
     x = (np.arange(n) - n // 2) / (pupil_diam_pix / 2.0)
-    basis = _zernike_basis(x[None, :], x[:, None])
-    amp = np.zeros((n, n))
-    pha = np.zeros((n, n))
-    amp += zamp[0]
-    for i in range(1, 22):
-        amp += zamp[i] * basis[i]
-        pha += zpha[i] * basis[i]
+    xx, yy = np.meshgrid(x, x)
+    rho, theta = np.hypot(xx, yy), np.arctan2(yy, xx)
+    basis = np.stack([noll_zernike(j, rho, theta) for j in range(2, 23)])
+    amp = zamp[0] + np.einsum("i,ijk->jk", zamp[1:], basis)
+    pha = np.einsum("i,ijk->jk", zpha[1:], basis)
     return amp, pha
 
 
