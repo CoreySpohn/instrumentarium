@@ -54,7 +54,13 @@ def nircam_inputs(pupil, *, diameter_m=6.5, opd_nm=None, **extra):
 
 
 def nircam_config(wavelength_nm, pixel_scale_arcsec, det_npix, oversample, **extra):
-    """``NIRCamConfig`` from the four sampling numbers plus any other field."""
+    """``NIRCamConfig`` from the four sampling numbers plus any other field.
+
+    Every stage toggle is off unless the caller sets it, so a test names the
+    stages it exercises whatever arrays its inputs carry.
+    """
+    for stage in ("ote_opd", "focal_mask", "lyot_stop", "si_wfe"):
+        extra.setdefault(stage, False)
     return NIRCamConfig(
         wavelength_nm=wavelength_nm,
         pixel_scale_arcsec=pixel_scale_arcsec,

@@ -58,3 +58,37 @@ of the first offending entry, for example
 matched the earlier wording, such as `0 < lo` or `nonnegative`, needs the new
 text. The entries are checked as Python floats, so a finite value outside the
 float32 range, such as a weight of `1e-50`, is accepted.
+
+## NIRCamConfig stages default to use-if-present
+
+`NIRCamConfig.ote_opd`, `focal_mask`, `lyot_stop` and `si_wfe` now default to
+`None`, which applies a stage when the `NIRCamInputs` carry its array and skips
+it when they do not. They defaulted to `False` before, so a full prescription
+bundle built only the pupil, the inversion and the focal plane unless the four
+flags were set. `True` still applies the stage and raises when the array is
+missing. `False` still skips the stage even when the array is present, which is
+the setting for an ablation.
+
+What to change:
+
+- Code that relied on the `False` default and passes inputs that carry a stage
+  now gets that stage. Pass `False` for each stage to keep the old result.
+- Code that set `True` for every stage the bundle holds can drop the flags.
+- The choice is made on the host when the path is built, so the flags stay
+  static and nothing changes under `jit`.
+
+```python notest
+from instrumentarium import NIRCamConfig
+
+# Previous release: all four stages off unless set, whatever `inputs` held.
+config = NIRCamConfig(wavelength_nm=3000.0, pixel_scale_arcsec=0.0624)
+# Now: every stage that `inputs` carries is applied. To keep the old behavior:
+config = NIRCamConfig(
+    wavelength_nm=3000.0,
+    pixel_scale_arcsec=0.0624,
+    ote_opd=False,
+    focal_mask=False,
+    lyot_stop=False,
+    si_wfe=False,
+)
+```

@@ -19,6 +19,7 @@ deliberate mutation tried (tilt not reflected, inversion dropped or on x, OPD si
 unit wrong at the reader, wavelength off by 0.1 percent, normalization dropped).
 """
 
+import dataclasses
 import hashlib
 import json
 
@@ -671,6 +672,57 @@ class TestMaskedConfig:
     def test_missing_input_fails_at_build(self, toggle, match):
         with pytest.raises(ValueError, match=match):
             build_nircam(_config(16, 2, **{toggle: True}), _inputs())
+
+    @pytest.mark.parametrize("flag", [None, True, False], ids=["none", "true", "false"])
+    @pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
+    @pytest.mark.parametrize("stage", ["ote_opd", "focal_mask", "lyot_stop", "si_wfe"])
+    def test_stage_flag_resolution(self, stage, present, flag):
+        """None follows the input, True requires it, False skips it."""
+        full = _masked_inputs(
+            opd_nm=np.zeros((NPUP, NPUP)), si_opd_nm=np.zeros((NPUP, NPUP))
+        )
+        field = {
+            "ote_opd": "ote_opd_nm",
+            "focal_mask": "focal_mask",
+            "lyot_stop": "lyot_amplitude",
+            "si_wfe": "si_opd_nm",
+        }[stage]
+        inputs = full if present else dataclasses.replace(full, **{field: None})
+        # The other three stages stay off so the stage list isolates this one.
+        off = {name: False for name in ("ote_opd", "focal_mask", "lyot_stop", "si_wfe")}
+        config = _config(16, 2, **{**off, stage: flag})
+        if flag is True and not present:
+            with pytest.raises(ValueError, match="carry no"):
+                build_nircam(config, inputs)
+            return
+        path, _ = build_nircam(config, inputs)
+        applied = stage in [s.name for s in path.stages]
+        assert applied == (present if flag is None else flag)
+
+    def test_default_applies_every_stage_the_inputs_carry(self):
+        inputs = _masked_inputs(
+            si_opd_nm=np.zeros((NPUP, NPUP)), opd_nm=np.zeros((NPUP, NPUP))
+        )
+        config = NIRCamConfig(
+            wavelength_nm=WAVELENGTH_NM, pixel_scale_arcsec=PIXEL_SCALE_ARCSEC
+        )
+        path, _ = build_nircam(config, inputs)
+        names = [s.name for s in path.stages]
+        assert names == [
+            "entrance_pupil",
+            "ote_opd",
+            "inversion",
+            "focal_mask",
+            "lyot_stop",
+            "si_wfe",
+            "science_focal",
+        ]
+        bare, _ = build_nircam(config, _inputs())
+        assert [s.name for s in bare.stages] == [
+            "entrance_pupil",
+            "inversion",
+            "science_focal",
+        ]
 
     def test_si_wavelength_mismatch_fails_at_build(self):
         inputs = _inputs(

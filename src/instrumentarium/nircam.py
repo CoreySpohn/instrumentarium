@@ -260,6 +260,12 @@ class NIRCamConfig(eqx.Module):
         lyot_stop: Apply the Lyot stop (``inputs.lyot_amplitude``).
         si_wfe: Apply the SI WFE and its support in the exit pupil, after the
             Lyot stop (post-mask).
+
+            Each of these four stage toggles is ``None`` (the default: apply
+            the stage if ``inputs`` carries its array, skip it if not),
+            ``True`` (apply it, and raise if the array is missing) or
+            ``False`` (skip it even when the array is present, for ablation).
+            The choice is resolved once on the host when the path is built.
         mask_oversample: Mask-plane samples per lambda/D (D = the pupil array
             side), i.e. a pitch of ``1 / mask_oversample`` lambda/D.
         mask_extent_lod: Full width of the mask-plane window in lambda/D;
@@ -278,10 +284,10 @@ class NIRCamConfig(eqx.Module):
     source_position_arcsec: tuple[float, float] = eqx.field(
         static=True, default=(0.0, 0.0), converter=tuple
     )
-    ote_opd: bool = eqx.field(static=True, default=False)
-    focal_mask: bool = eqx.field(static=True, default=False)
-    lyot_stop: bool = eqx.field(static=True, default=False)
-    si_wfe: bool = eqx.field(static=True, default=False)
+    ote_opd: bool | None = eqx.field(static=True, default=None)
+    focal_mask: bool | None = eqx.field(static=True, default=None)
+    lyot_stop: bool | None = eqx.field(static=True, default=None)
+    si_wfe: bool | None = eqx.field(static=True, default=None)
     mask_oversample: int = eqx.field(static=True, default=4)
     mask_extent_lod: float | None = eqx.field(static=True, default=None)
     mask_transform: str = eqx.field(static=True, default="auto")
@@ -878,12 +884,42 @@ def _focal_mask_stage(config, inputs, pupil_grid):
     return FocalPlaneMask(transform=transform, transmission=like(transmission, inputs))
 
 
+def _stage_flags(config, inputs):
+    """Resolve the four stage toggles against the inputs, on the host.
+
+    ``None`` applies a stage when its input is present; ``True`` requires the
+    input; ``False`` skips the stage.
+
+    Returns:
+        A dict from toggle name to a plain ``bool``.
+
+    Raises:
+        ValueError: A toggle is ``True`` but ``inputs`` lacks its array.
+    """
+    present = (
+        ("ote_opd", inputs.ote_opd_nm, "OTE OPD map"),
+        ("focal_mask", inputs.focal_mask, "focal mask"),
+        ("lyot_stop", inputs.lyot_amplitude, "Lyot stop"),
+        ("si_wfe", inputs.si_opd_nm, "SI OPD"),
+    )
+    flags = {}
+    for name, value, what in present:
+        flag = getattr(config, name)
+        if flag is None:
+            flags[name] = value is not None
+        elif flag and value is None:
+            raise ValueError(f"config.{name} is set but the inputs carry no {what}")
+        else:
+            flags[name] = bool(flag)
+    return flags
+
+
 def build_nircam(
     config: NIRCamConfig, inputs: NIRCamInputs
 ) -> tuple[OpticalPath, Field]:
     """Build the NIRCam path and its source field.
 
-    Stages, in order (optional ones only when their toggle is set):
+    Stages, in order (optional ones only when applied):
     ``entrance_pupil`` (amplitude), ``ote_opd`` (pre-mask OPD),
     ``inversion`` (reflection in y), ``focal_mask`` (pupil -> mask ->
     Lyot-plane pupil, see ``FocalPlaneMask``), ``lyot_stop``, ``si_wfe``
@@ -902,7 +938,7 @@ def build_nircam(
         on ``detector_npix * oversample`` samples per side in lambda/D.
 
     Raises:
-        ValueError: A toggle is set but ``inputs`` lacks its array, the SI
+        ValueError: A toggle is ``True`` but ``inputs`` lacks its array, the SI
             OPD is for another wavelength, or a grid undersamples its MFT
             kernel (including a mask window wider than the full band).
     """
@@ -924,11 +960,8 @@ def build_nircam(
             ),
         )
     ]
-    if config.ote_opd:
-        if inputs.ote_opd_nm is None:
-            raise ValueError(
-                "config.ote_opd is set but the inputs carry no OTE OPD map"
-            )
+    flags = _stage_flags(config, inputs)
+    if flags["ote_opd"]:
         basis = ModeBasis(
             B=inputs.ote_opd_nm[jnp.newaxis],
             coeffs=jnp.ones(1, dtype=inputs.ote_opd_nm.dtype),
@@ -939,19 +972,11 @@ def build_nircam(
             )
         )
     stages.append(Stage("inversion", CoordinateInversion(grid=pupil_grid, axis="y")))
-    if config.focal_mask:
-        if inputs.focal_mask is None:
-            raise ValueError(
-                "config.focal_mask is set but the inputs carry no focal mask"
-            )
+    if flags["focal_mask"]:
         stages.append(
             Stage("focal_mask", _focal_mask_stage(config, inputs, pupil_grid))
         )
-    if config.lyot_stop:
-        if inputs.lyot_amplitude is None:
-            raise ValueError(
-                "config.lyot_stop is set but the inputs carry no Lyot stop"
-            )
+    if flags["lyot_stop"]:
         stages.append(
             Stage(
                 "lyot_stop",
@@ -962,9 +987,7 @@ def build_nircam(
                 ),
             )
         )
-    if config.si_wfe:
-        if inputs.si_opd_nm is None:
-            raise ValueError("config.si_wfe is set but the inputs carry no SI OPD")
+    if flags["si_wfe"]:
         if not np.isclose(
             inputs.si_wavelength_nm, wavelength_nm, rtol=_WAVELENGTH_MATCH_RTOL, atol=0
         ):
@@ -1252,7 +1275,7 @@ def build_nircam_band(config, inputs, band):
     for that node, and the fixed OTE OPD screen binds its wavelength late.
     Everything else is one object read by every node.
 
-    Stages, in order (optional ones only when their toggle is set):
+    Stages, in order (optional ones only when applied):
     ``entrance_pupil``, ``ote_opd``, ``ote_offset``, ``inversion``,
     ``focal_mask``, ``lyot_stop``, ``si_wfe``, ``si_offset``,
     ``science_focal``. Four stages carry shared leaves, all zero (no effect)
@@ -1262,7 +1285,7 @@ def build_nircam_band(config, inputs, band):
       (pre-mask), nanometers, same frame as the OTE OPD.
     - ``si_offset``: ``SampledPhaseScreen`` OPD map in the exit pupil (post
       mask), nanometers, same frame as the SI OPD.
-    - ``lyot_stop`` (when set): ``shift_px`` ``(x, y)``, a rigid shift of the
+    - ``lyot_stop`` (when applied): ``shift_px`` ``(x, y)``, a rigid shift of the
       stop in samples (order 1; see ``SampledOptic``).
     - The returned ``PointSource`` carries the source position.
 

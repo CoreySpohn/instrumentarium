@@ -20,12 +20,16 @@ and returns the path and its entrance-plane source field.
 | Stage | Plane | What it applies | When |
 |-------|-------|-----------------|------|
 | `entrance_pupil` | pupil | pupil amplitude transmission | always |
-| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask | `ote_opd=True` |
+| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask | `ote_opd` not `False`, and the input present |
 | `inversion` | pupil | reflection in y (`CoordinateInversion`) | always |
-| `focal_mask` | pupil to pupil | pupil, focal-plane mask, Lyot-plane pupil | `focal_mask=True` |
-| `lyot_stop` | pupil | Lyot-stop amplitude transmission | `lyot_stop=True` |
-| `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | `si_wfe=True` |
+| `focal_mask` | pupil to pupil | pupil, focal-plane mask, Lyot-plane pupil | `focal_mask` not `False`, and the input present |
+| `lyot_stop` | pupil | Lyot-stop amplitude transmission | `lyot_stop` not `False`, and the input present |
+| `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | `si_wfe` not `False`, and the input present |
 | `science_focal` | focal | MFT to `detector_npix * oversample` samples per side | always |
+
+Each stage toggle defaults to `None`: the stage is applied when the inputs carry
+its array and skipped when they do not. `True` applies it and raises when the
+array is missing; `False` skips it even when the array is present.
 
 The OTE OPD acts before the focal mask and the SI wavefront error after the
 Lyot stop. They are separate optics: folding them into one entrance screen

@@ -153,7 +153,14 @@ def _config(bench, stage, source, **overrides):
         detector_npix=cfg["fov_pixels"],
         oversample=cfg["detector_oversample"],
         source_position_arcsec=source,
-        **{**STAGES[stage], **overrides},
+        **{
+            "ote_opd": False,
+            "focal_mask": False,
+            "lyot_stop": False,
+            "si_wfe": False,
+            **STAGES[stage],
+            **overrides,
+        },
     )
 
 
