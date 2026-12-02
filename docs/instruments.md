@@ -179,7 +179,7 @@ node set. {func}`~instrumentarium.build_nircam_band` builds one
 node independently (its own $\lambda/D$ scale, OPD phase, source tilt, mask
 sampling and SI OPD) onto the single angular output grid set by the pixel
 scale, and sums the energy images with weights normalized to unit sum. The
-band's nodes and weights are also available as `NIRCamBand.quadrature`. The result stays a fraction of entrance-pupil energy; the weights do not
+result stays a fraction of entrance-pupil energy; the weights do not
 set absolute throughput.
 
 ## Detector pixels

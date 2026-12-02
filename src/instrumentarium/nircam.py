@@ -1092,34 +1092,23 @@ class NIRCamBand(eqx.Module):
         self.si_opd_nm = si_opd_nm
         _init_added_fields(self, NIRCamBand, added)
 
-    @property
-    def quadrature(self):
-        """The nodes and weights as an ``optixstuff.spectral.Quadrature``.
-
-        One band from the shortest to the longest node, one row of nodes. The
-        weights are the relative photon weights, not integration weights in
-        nm, so the rule serves as the node table the band path reads.
-
-        Returns:
-            The one-band ``Quadrature`` of the nodes and weights. The band
-            was validated at construction, so the rule always builds.
-        """
-        nodes = self.wavelengths_nm
-        return Quadrature((Band(min(nodes), max(nodes)),), [nodes], [self.weights])
-
     def __check_init__(self):
-        """Validate the nodes, the weights and the SI cube.
+        """Validate the node table, the weight count and the SI cube.
 
-        Every node and weight is checked here, before any band is built, so a
-        bad entry is named in this class's terms: there is at least one node,
-        one weight per node, every wavelength is finite and positive, every
-        weight is finite and not negative, and the weights have a positive sum
-        (the band path normalizes by it). ``Quadrature`` repeats the finite
-        and sign checks for any other consumer of the node table.
+        The band owns the meaning of its table: one relative, dimensionless
+        weight per node, and one ``(n, n)`` SI OPD slice per node. It checks
+        those here, and that there is at least one node. Whether the entries
+        are finite, positive and carry a positive weight sum is the node-table
+        rule's own check: the row is passed to ``optixstuff.spectral.Quadrature``
+        once, before any band is built, and its message is re-raised naming the
+        band's fields (the rule calls the wavelengths ``nodes_nm`` and the
+        weights ``weights_nm``, both as row 0 of its table).
 
         Raises:
-            ValueError: A violation above, naming the first offending entry,
-                or an SI cube that does not hold one ``(n, n)`` slice per node.
+            ValueError: No node, a weight count that differs from the node
+                count, a node or weight the rule refuses (the message names the
+                first offending entry), or an SI cube that does not hold one
+                ``(n, n)`` slice per node.
         """
         nodes, weights = self.wavelengths_nm, self.weights
         if not nodes:
@@ -1129,20 +1118,15 @@ class NIRCamBand(eqx.Module):
                 f"weights must match the nodes: {len(nodes)} wavelengths, "
                 f"{len(weights)} weights"
             )
-        for k, wavelength in enumerate(nodes):
-            if not (math.isfinite(wavelength) and wavelength > 0):
-                raise ValueError(
-                    f"node wavelengths must be finite and positive; "
-                    f"wavelengths_nm[{k}] is {wavelength!r}"
-                )
-        for k, weight in enumerate(weights):
-            if not (math.isfinite(weight) and weight >= 0):
-                raise ValueError(
-                    f"node weights must be finite and not negative; "
-                    f"weights[{k}] is {weight!r}"
-                )
-        if not sum(weights) > 0:
-            raise ValueError("node weights must have a positive sum")
+        try:
+            # The band edges play no part in these checks: the rule is built
+            # only to be checked, and its weights are read as relative here.
+            Quadrature((Band(1.0, 1.0),), [list(nodes)], [list(weights)])
+        except ValueError as error:
+            raise ValueError(
+                f"band wavelengths_nm and weights (row 0 of nodes_nm and "
+                f"weights_nm): {error}"
+            ) from error
         n_nodes = len(nodes)
         if self.si_opd_nm is not None and (
             self.si_opd_nm.ndim != 3 or self.si_opd_nm.shape[0] != n_nodes
