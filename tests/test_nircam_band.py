@@ -363,15 +363,16 @@ class TestBandImage:
             ({"wavelengths_nm": (3000.0,), "weights": (0.5, 0.5)}, "must match"),
             (
                 {"wavelengths_nm": (0.0,), "weights": (1.0,)},
-                r"nodes_nm must be positive; nodes_nm\[0, 0\] is 0.0",
+                r"NIRCamBand wavelengths_nm must be positive; "
+                r"wavelengths_nm\[0\] is 0.0",
             ),
             (
                 {"wavelengths_nm": (3000.0, 3100.0), "weights": (1.0, -0.1)},
-                r"weights must be nonnegative; weights_nm\[0, 1\] is -0.1",
+                r"NIRCamBand weights must be nonnegative; weights\[1\] is -0.1",
             ),
             (
                 {"wavelengths_nm": (3000.0,), "weights": (0.0,)},
-                "positive sum",
+                "NIRCamBand weights must have a positive sum",
             ),
             (
                 {
@@ -396,12 +397,37 @@ class TestBandImage:
         """
         nodes, weights = [3000.0, 3100.0], [1.0, 1.0]
         nodes[position] = bad
-        with pytest.raises(ValueError, match=rf"nodes_nm\[0, {position}\]"):
+        with pytest.raises(
+            ValueError, match=rf"NIRCamBand wavelengths_nm.*\[{position}\]"
+        ):
             NIRCamBand(nodes, weights)
         nodes, weights = [3000.0, 3100.0], [1.0, 1.0]
         weights[position] = bad
-        with pytest.raises(ValueError, match=rf"weights_nm\[0, {position}\]"):
+        with pytest.raises(
+            ValueError, match=rf"NIRCamBand weights.*weights\[{position}\]"
+        ):
             NIRCamBand(nodes, weights)
+
+    @pytest.mark.parametrize(
+        ("nodes", "weights", "field", "entry"),
+        [
+            ((3000.0, float("nan")), (1.0, 1.0), "wavelengths_nm", "wavelengths_nm[1]"),
+            ((3000.0, float("inf")), (1.0, 1.0), "wavelengths_nm", "wavelengths_nm[1]"),
+            ((-5.0, 3100.0), (1.0, 1.0), "wavelengths_nm", "wavelengths_nm[0]"),
+            ((0.0, 3100.0), (1.0, 1.0), "wavelengths_nm", "wavelengths_nm[0]"),
+            ((3000.0, 3100.0), (1.0, float("nan")), "weights", "weights[1]"),
+            ((3000.0, 3100.0), (float("inf"), 1.0), "weights", "weights[0]"),
+            ((3000.0, 3100.0), (1.0, -0.5), "weights", "weights[1]"),
+            ((3000.0, 3100.0), (0.0, 0.0), "weights", "positive sum"),
+        ],
+    )
+    def test_bad_node_table_message_names_the_band(self, nodes, weights, field, entry):
+        """Fails if a refusal does not name the band, the field and the entry."""
+        with pytest.raises(ValueError, match="NIRCamBand") as caught:
+            NIRCamBand(nodes, weights)
+        message = str(caught.value)
+        assert field in message
+        assert entry in message
 
     def test_zero_weight_sum_is_refused_before_any_path_is_built(self):
         """Fails if a zero weight sum waits for the band build.

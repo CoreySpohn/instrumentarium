@@ -115,7 +115,6 @@ from hwoutils.precision import complex_of, like
 from hwoutils.radial import get_center
 from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
-from optixstuff.spectral import Band, Quadrature
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
@@ -1097,18 +1096,17 @@ class NIRCamBand(eqx.Module):
 
         The band owns the meaning of its table: one relative, dimensionless
         weight per node, and one ``(n, n)`` SI OPD slice per node. It checks
-        those here, and that there is at least one node. Whether the entries
-        are finite, positive and carry a positive weight sum is the node-table
-        rule's own check: the row is passed to ``optixstuff.spectral.Quadrature``
-        once, before any band is built, and its message is re-raised naming the
-        band's fields (the rule calls the wavelengths ``nodes_nm`` and the
-        weights ``weights_nm``, both as row 0 of its table).
+        those here, and that there is at least one node, that every wavelength
+        and weight is finite, that wavelengths are positive, weights are
+        non-negative and their sum is positive. The table is plain Python
+        floats fixed at construction, so every check is concrete.
 
         Raises:
             ValueError: No node, a weight count that differs from the node
-                count, a node or weight the rule refuses (the message names the
-                first offending entry), or an SI cube that does not hold one
-                ``(n, n)`` slice per node.
+                count, a non-finite or non-positive wavelength, a non-finite or
+                negative weight, a weight sum that is not positive (each message
+                names the band field and the first offending entry), or an SI
+                cube that does not hold one ``(n, n)`` slice per node.
         """
         nodes, weights = self.wavelengths_nm, self.weights
         if not nodes:
@@ -1118,15 +1116,28 @@ class NIRCamBand(eqx.Module):
                 f"weights must match the nodes: {len(nodes)} wavelengths, "
                 f"{len(weights)} weights"
             )
-        try:
-            # The band edges play no part in these checks: the rule is built
-            # only to be checked, and its weights are read as relative here.
-            Quadrature((Band(1.0, 1.0),), [list(nodes)], [list(weights)])
-        except ValueError as error:
+        for name, values in (("wavelengths_nm", nodes), ("weights", weights)):
+            for i, value in enumerate(values):
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f"NIRCamBand {name} must be finite; {name}[{i}] is {value!r}"
+                    )
+        for i, value in enumerate(nodes):
+            if not value > 0:
+                raise ValueError(
+                    f"NIRCamBand wavelengths_nm must be positive; "
+                    f"wavelengths_nm[{i}] is {value!r}"
+                )
+        for i, value in enumerate(weights):
+            if value < 0:
+                raise ValueError(
+                    f"NIRCamBand weights must be nonnegative; weights[{i}] is {value!r}"
+                )
+        total = sum(weights)
+        if not total > 0:
             raise ValueError(
-                f"band wavelengths_nm and weights (row 0 of nodes_nm and "
-                f"weights_nm): {error}"
-            ) from error
+                f"NIRCamBand weights must have a positive sum; got {total!r}"
+            )
         n_nodes = len(nodes)
         if self.si_opd_nm is not None and (
             self.si_opd_nm.ndim != 3 or self.si_opd_nm.shape[0] != n_nodes
