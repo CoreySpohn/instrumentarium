@@ -190,3 +190,31 @@ def test_dm_height_jacobian_matches_finite_differences():
     fd = (loss(h0 + eps * v) - loss(h0 - eps * v)) / (2 * eps)
     assert float(jvp) == pytest.approx(float(fd), rel=1e-5)
     assert abs(float(jvp)) > 0.0
+
+
+# tol: algorithm, the hand-written Noll terms and the owner's radial sums agree to
+# 4e-13 (4 times the measured 1e-13 at this grid; the degree-6 terms reach about 30)
+NOLL_ATOL = 1.6e-12
+
+
+@pytest.mark.parametrize("pupil_diam_pix", [64.0, 257.0])
+def test_polarization_terms_match_the_owner_noll_modes(pupil_diam_pix):
+    """The 22 polarization terms are Noll modes, to 1.1 pupil diameters."""
+    from physicaloptix.elements import noll_zernike
+
+    from instrumentarium.roman_full import _zernike_basis
+
+    n = (round(pupil_diam_pix * 1.1) // 2) * 2
+    x = (np.arange(n) - n // 2) / (pupil_diam_pix / 2.0)
+    xx, yy = np.meshgrid(x, x)
+    rho, theta = np.hypot(xx, yy), np.arctan2(yy, xx)
+    basis = _zernike_basis(x[None, :], x[:, None])
+    assert len(basis) == 22
+    assert rho.max() > 1.0
+    for j, term in enumerate(basis, start=1):
+        np.testing.assert_allclose(
+            np.broadcast_to(term, rho.shape),
+            noll_zernike(j, rho, theta),
+            rtol=0,
+            atol=NOLL_ATOL,
+        )
