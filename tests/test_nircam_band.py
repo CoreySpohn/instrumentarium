@@ -429,6 +429,26 @@ class TestBandImage:
         assert field in message
         assert entry in message
 
+    @pytest.mark.parametrize(
+        ("nodes", "weights"),
+        [
+            ((3000.0, 3100.0), (1e-50, 1.0)),
+            ((1e-50, 3100.0), (1.0, 1.0)),
+            ((3000.0, 3100.0), (1e39, 1e39)),
+            ((3000.0, 1e39), (1.0, 1.0)),
+        ],
+    )
+    def test_finite_values_outside_float32_range_are_accepted(self, nodes, weights):
+        """Fails if a finite entry is refused for the width of the default float.
+
+        The entries are checked as Python floats, so a weight below about 1e-45
+        or a value above about 3e38 (which float32 turns into zero or infinity)
+        is a valid table.
+        """
+        band = NIRCamBand(nodes, weights)
+        assert tuple(band.wavelengths_nm) == nodes
+        assert tuple(band.weights) == weights
+
     def test_zero_weight_sum_is_refused_before_any_path_is_built(self):
         """Fails if a zero weight sum waits for the band build.
 
