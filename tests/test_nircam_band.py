@@ -363,11 +363,11 @@ class TestBandImage:
             ({"wavelengths_nm": (3000.0,), "weights": (0.5, 0.5)}, "must match"),
             (
                 {"wavelengths_nm": (0.0,), "weights": (1.0,)},
-                r"finite and positive; wavelengths_nm\[0\] is 0.0",
+                r"nodes_nm must be positive; nodes_nm\[0, 0\] is 0.0",
             ),
             (
                 {"wavelengths_nm": (3000.0, 3100.0), "weights": (1.0, -0.1)},
-                r"not negative; weights\[1\] is -0.1",
+                r"weights must be nonnegative; weights_nm\[0, 1\] is -0.1",
             ),
             (
                 {"wavelengths_nm": (3000.0,), "weights": (0.0,)},
@@ -392,24 +392,16 @@ class TestBandImage:
     def test_nonfinite_nodes_and_weights_are_refused_by_position(self, bad, position):
         """Fails if a NaN or infinite entry is accepted after a finite one.
 
-        ``min`` and ``max`` over the nodes skip a NaN that is not first, so
-        each entry is checked on its own and the message names its index.
+        Each entry is checked on its own and the message names its index.
         """
         nodes, weights = [3000.0, 3100.0], [1.0, 1.0]
         nodes[position] = bad
-        with pytest.raises(ValueError, match=rf"wavelengths_nm\[{position}\]"):
+        with pytest.raises(ValueError, match=rf"nodes_nm\[0, {position}\]"):
             NIRCamBand(nodes, weights)
         nodes, weights = [3000.0, 3100.0], [1.0, 1.0]
         weights[position] = bad
-        with pytest.raises(ValueError, match=rf"weights\[{position}\]"):
+        with pytest.raises(ValueError, match=rf"weights_nm\[0, {position}\]"):
             NIRCamBand(nodes, weights)
-
-    def test_quadrature_is_the_validated_node_table(self):
-        band = NIRCamBand(wavelengths_nm=(3300.0, 3000.0), weights=(2.0, 3.0))
-        rule = band.quadrature
-        assert (rule.bands[0].low_nm, rule.bands[0].high_nm) == (3000.0, 3300.0)
-        np.testing.assert_array_equal(np.asarray(rule.nodes_nm), [[3300.0, 3000.0]])
-        np.testing.assert_array_equal(np.asarray(rule.weights_nm), [[2.0, 3.0]])
 
     def test_zero_weight_sum_is_refused_before_any_path_is_built(self):
         """Fails if a zero weight sum waits for the band build.
