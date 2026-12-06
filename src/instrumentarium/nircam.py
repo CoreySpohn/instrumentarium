@@ -187,6 +187,11 @@ class NIRCamConfig(eqx.Module):
             ``ceil(lyot_max_shift_px)`` samples; the stop checks the bound at run time
             and raises beyond it. ``None`` (default) leaves the shift unbounded and
             sums the whole pupil. Needs ``lyot_stop``.
+        free_stages: Names of the band stages whose transmission will be fitted
+            (``"focal_mask"``, ``"lyot_stop"``). The plan leaves a free mask in its
+            unpruned form and a free stop out of the science window, so a fit may move
+            them freely; without the declaration a planned model refuses the change
+            at run time. Only used when ``planned``.
     """
 
     wavelength_nm: float = eqx.field(static=True, converter=float)
@@ -205,6 +210,7 @@ class NIRCamConfig(eqx.Module):
     mask_transform: str = eqx.field(static=True, default="auto")
     planned: bool = eqx.field(static=True, default=True)
     lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
+    free_stages: tuple[str, ...] = eqx.field(static=True, default=())
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
@@ -1328,7 +1334,9 @@ def build_nircam_band(config, inputs, band):
         source_parity=(1, -1),
     )
     if config.planned:
-        model = model.plan(PlanDomain(shift_bound_px=config.lyot_max_shift_px))
+        model = model.plan(
+            PlanDomain(shift_bound_px=config.lyot_max_shift_px, free=config.free_stages)
+        )
     return model, PointSource(
         like(config.source_position_arcsec, zero_opd), flux=like(1.0, zero_opd)
     )

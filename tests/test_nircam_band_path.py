@@ -430,6 +430,19 @@ class TestPlan:
         assert built.path.stage("lyot_stop").shift_bound_px == 2.0
         _assert_image_and_gradient_equal(by_hand, built, source)
 
+    def test_config_declares_the_stages_a_fit_will_free(self):
+        """``free_stages`` passes through to the plan: a free mask keeps no row plan
+        and a free stop no window box, and the image equals the unplanned one."""
+        by_hand, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        built, _ = build_nircam_band(
+            _config(lyot_max_shift_px=2.0, free_stages=("focal_mask", "lyot_stop")),
+            _inputs(),
+            _band(),
+        )
+        assert all(op.row_plan is None for op in built.path.stage("focal_mask").ops)
+        assert built.path.stage("lyot_stop").box is None
+        _assert_image_and_gradient_equal(by_hand, built, source)
+
     @pytest.mark.parametrize("shift", [(1.3, -0.8), (2.0, -2.0), (-1.7, 0.4)])
     def test_window_inside_the_bound_equals_the_full_sum(self, shift):
         """Image and gradient with the stop shifted within the plan's bound.
