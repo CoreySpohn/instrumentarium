@@ -26,9 +26,12 @@ import pytest
 import scipy.special
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
-from physicaloptix.elements import BandLimitedRoundMask
+from physicaloptix.elements import BandLimitedRoundMask, FocalPlaneMask
+from physicaloptix.elements import base as base_module
+from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
+from physicaloptix.transforms import WindowedFraunhofer
 from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
@@ -352,3 +355,158 @@ def test_detector_plus_y_lands_on_plus_rows():
         shifted[m:], on_axis[:-m], rtol=0, atol=float(ulps(2 * NPUP, on_axis.max()))
     )
     assert isinstance(model, PolychromaticPath)
+
+
+def _shifted(model, shift):
+    return eqx.tree_at(
+        lambda m: m.path.stage("lyot_stop").shift_px, model, jnp.asarray(shift)
+    )
+
+
+def _render(source):
+    def render(model, opd):
+        model = eqx.tree_at(lambda m: m.path.stage("ote_offset").opd_nm, model, opd)
+        return model.image((source,)).data
+
+    return render
+
+
+def _assert_image_and_gradient_equal(reference, fast, source):
+    """Image and OTE-offset gradient of two models agree to round-off."""
+    render = _render(source)
+    opd = jnp.asarray(np.random.default_rng(0).normal(size=(NPUP, NPUP)) * 20.0)
+    want, got = render(reference, opd), render(fast, opd)
+    np.testing.assert_allclose(
+        got, want, rtol=0, atol=float(ulps(8 * NPUP, jnp.abs(want).max()))
+    )
+    weight = jnp.asarray(np.random.default_rng(1).normal(size=want.shape))
+    grads = [
+        jax.grad(lambda o, m=model: jnp.sum(weight * render(m, o)))(opd)
+        for model in (reference, fast)
+    ]
+    np.testing.assert_allclose(
+        grads[1],
+        grads[0],
+        rtol=0,
+        atol=float(ulps(16 * NPUP, jnp.abs(grads[0]).max())),
+    )
+
+
+class TestPlan:
+    """Fails if the plan of the plain NIRCam band path changes the band image or its
+    gradient beyond round-off, mis-plans a stage, or windows without a bound.
+
+    The plain path is the definition: Babinet mask, per-call kernels, full-pupil
+    science sum, shift interpolated per node and source. ``plan`` is compared with it.
+    """
+
+    def test_unplanned_build_has_no_planned_stage(self):
+        """``planned=False`` makes only the definition; the rewrites are modes the plan
+        sets on the stages.
+        """
+        model, _ = build_nircam_band(_config(planned=False), _inputs(), _band())
+        for stage in model.path.stages:
+            for op in getattr(stage.op, "ops", (stage.op,)):
+                assert not isinstance(op, WindowedFraunhofer)
+                assert getattr(op, "row_plan", None) is None
+
+    def test_plan_equals_the_plain_path(self):
+        """Image and OTE-offset gradient of the planned band equal the plain path's."""
+        model, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        planned = model.plan(PlanDomain(2.0))
+        assert all(
+            isinstance(op, WindowedFraunhofer)
+            for op in planned.path.stage("science_focal").ops
+        )
+        assert all(
+            isinstance(op, FocalPlaneMask) and op.row_plan is not None
+            for op in planned.path.stage("focal_mask").ops
+        )
+        _assert_image_and_gradient_equal(model, planned, source)
+
+    def test_config_plans_the_band_with_its_shift_bound(self):
+        """``planned`` (default) with ``lyot_max_shift_px`` equals planning by hand."""
+        by_hand, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        built, _ = build_nircam_band(_config(lyot_max_shift_px=2.0), _inputs(), _band())
+        assert built.path.stage("lyot_stop").shift_bound_px == 2.0
+        _assert_image_and_gradient_equal(by_hand, built, source)
+
+    def test_config_declares_the_stages_a_fit_will_free(self):
+        """``free_stages`` passes through to the plan: a free mask keeps no row plan
+        and a free stop no window box, and the image equals the unplanned one."""
+        by_hand, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        built, _ = build_nircam_band(
+            _config(lyot_max_shift_px=2.0, free_stages=("focal_mask", "lyot_stop")),
+            _inputs(),
+            _band(),
+        )
+        assert all(op.row_plan is None for op in built.path.stage("focal_mask").ops)
+        assert built.path.stage("lyot_stop").box is None
+        _assert_image_and_gradient_equal(by_hand, built, source)
+
+    @pytest.mark.parametrize("shift", [(1.3, -0.8), (2.0, -2.0), (-1.7, 0.4)])
+    def test_window_inside_the_bound_equals_the_full_sum(self, shift):
+        """Image and gradient with the stop shifted within the plan's bound.
+
+        Args:
+            shift: Stop shift ``(x, y)`` in samples; both within the bound of 2.
+        """
+        model, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        shifted = _shifted(model, shift)
+        _assert_image_and_gradient_equal(shifted, shifted.plan(PlanDomain(2.0)), source)
+
+    def test_planned_mask_rows_are_the_exact_equality_count(self):
+        """The plan prunes each node's mask to the rows that differ along x."""
+        model, _ = build_nircam_band(_config(planned=False), _inputs(), _band())
+        planned = model.plan()
+        for plain, op in zip(
+            model.path.stage("focal_mask").ops,
+            planned.path.stage("focal_mask").ops,
+            strict=True,
+        ):
+            values = np.asarray(plain.transmission)
+            expected = np.flatnonzero(np.any(values != values[:, :1], axis=1))
+            np.testing.assert_array_equal(np.asarray(op.row_plan), expected)
+            assert 0 < len(expected) < values.shape[0]
+
+    def test_window_is_the_stop_grown_by_the_bilinear_spread(self):
+        """The science MFT is windowed to the stop grown by ``ceil(bound)``."""
+        inputs = _inputs()
+        model, _ = build_nircam_band(_config(planned=False), inputs, _band())
+        planned = model.plan(PlanDomain(1.2))
+        stop = np.asarray(inputs.lyot_amplitude) != 0
+        rows, cols = (np.flatnonzero(stop.any(axis=a)) for a in (1, 0))
+        within = [
+            (max(rows[0] - 2, 0), min(rows[-1] + 3, NPUP)),
+            (max(cols[0] - 2, 0), min(cols[-1] + 3, NPUP)),
+        ]
+        for science in planned.path.stage("science_focal").ops:
+            for (lo, hi), (w0, w1) in zip(within, science.window, strict=True):
+                assert lo <= w0 and w1 <= hi
+        unbounded = model.plan()
+        assert all(
+            op.window == ((0, NPUP), (0, NPUP))
+            for op in unbounded.path.stage("science_focal").ops
+        )
+
+    def test_shift_beyond_the_bound_is_refused(self):
+        """The bound is part of the plan: a larger concrete shift raises."""
+        model, _ = build_nircam_band(_config(planned=False), _inputs(), _band())
+        with pytest.raises(ValueError, match="shift_bound_px"):
+            _shifted(model, (4.5, 0.0)).plan(PlanDomain(1.0))
+
+    def test_planned_lyot_stop_is_interpolated_once(self, monkeypatch):
+        """One planned image of two sources and two nodes interpolates the stop once."""
+        model, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        calls = []
+        real = base_module.shift_image
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(base_module, "shift_image", counting)
+        other = PointSource(jnp.asarray([-0.2, 0.1]), flux=jnp.asarray(0.5))
+        shifted = _shifted(model, (0.7, -0.3))
+        jax.make_jaxpr(lambda m: m.plan().image((source, other)).data)(shifted)
+        assert len(calls) == 1

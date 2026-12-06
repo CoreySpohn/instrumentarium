@@ -132,6 +132,7 @@ from physicaloptix.elements import (
     select_mask_transform,
 )
 from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource, point_source
 from physicaloptix.transforms import Fraunhofer
@@ -275,6 +276,21 @@ class NIRCamConfig(eqx.Module):
             full band, MFT on a narrower window), ``"fft"`` (full band only;
             needs a window of exactly ``npup`` lambda/D, checked at build) or
             ``"mft"`` (dense matrix transform on any window).
+        planned: Whether ``build_nircam_band`` returns the planned model (the exact
+            rewrites of ``physicaloptix.plan``: row-pruned mask, cached kernels,
+            windowed science MFT). ``False`` returns the plain definition.
+        lyot_max_shift_px: Largest rigid shift of the Lyot stop, in pupil samples
+            along each axis, that the band model will be asked to render (the
+            ``lyot_stop`` ``shift_px`` leaf): the plan's shift bound. With it the
+            science MFT sums only over the bounding box of the nonzero stop grown by
+            ``ceil(lyot_max_shift_px)`` samples; the stop checks the bound at run time
+            and raises beyond it. ``None`` (default) leaves the shift unbounded and
+            sums the whole pupil. Needs ``lyot_stop``.
+        free_stages: Names of the band stages whose transmission will be fitted
+            (``"focal_mask"``, ``"lyot_stop"``). The plan leaves a free mask in its
+            unpruned form and a free stop out of the science window, so a fit may move
+            them freely; without the declaration a planned model refuses the change
+            at run time. Only used when ``planned``.
     """
 
     wavelength_nm: float = eqx.field(static=True, converter=float)
@@ -291,9 +307,19 @@ class NIRCamConfig(eqx.Module):
     mask_oversample: int = eqx.field(static=True, default=4)
     mask_extent_lod: float | None = eqx.field(static=True, default=None)
     mask_transform: str = eqx.field(static=True, default="auto")
+    planned: bool = eqx.field(static=True, default=True)
+    lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
+    free_stages: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
+        if self.lyot_max_shift_px is not None and (
+            not self.lyot_max_shift_px >= 0 or not self.lyot_stop
+        ):
+            raise ValueError(
+                "lyot_max_shift_px must be non-negative and needs lyot_stop, "
+                f"got {self.lyot_max_shift_px} with lyot_stop={self.lyot_stop}"
+            )
         if not self.wavelength_nm > 0:
             raise ValueError(
                 f"wavelength_nm must be positive, got {self.wavelength_nm}"
@@ -1310,8 +1336,8 @@ def build_nircam_band(config, inputs, band):
 
     Returns:
         ``(model, source)``: the ``PolychromaticPath`` (with the NIRCam y
-        reflection as its source parity) and the ``PointSource`` at the
-        configured position.
+        reflection as its source parity), planned when ``config.planned``, and the
+        ``PointSource`` at the configured position.
     """
     nodes = band.wavelengths_nm
     node_paths = []
@@ -1364,6 +1390,10 @@ def build_nircam_band(config, inputs, band):
         inputs.pupil_diameter_m,
         source_parity=(1, -1),
     )
+    if config.planned:
+        model = model.plan(
+            PlanDomain(shift_bound_px=config.lyot_max_shift_px, free=config.free_stages)
+        )
     return model, PointSource(
         like(config.source_position_arcsec, zero_opd), flux=like(1.0, zero_opd)
     )
