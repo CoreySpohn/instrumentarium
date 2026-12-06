@@ -25,9 +25,11 @@ import pytest
 import scipy.special
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
-from physicaloptix.elements import BandLimitedRoundMask
+from physicaloptix.elements import BandLimitedRoundMask, SampledOptic
+from physicaloptix.elements import base as base_module
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
+from physicaloptix.transforms import Fraunhofer, WindowedFraunhofer
 
 from instrumentarium import (
     NIRCamBand,
@@ -353,91 +355,142 @@ def test_detector_plus_y_lands_on_plus_rows():
     assert isinstance(model, PolychromaticPath)
 
 
-FAST_FLAGS = [
-    pytest.param({"prune_mask_rows": True}, {}, id="row-pruned-mask"),
-    pytest.param({"science_support_margin_px": 4}, {}, id="boxed-science-mft"),
-    pytest.param({"cache_science_kernel": True}, {}, id="cached-science-kernel"),
-    pytest.param({}, {"precompute_fixed_phasor": True}, id="fixed-phasor-table"),
-    pytest.param(
-        {"prune_mask_rows": True, "science_support_margin_px": 4},
-        {"precompute_fixed_phasor": True},
-        id="all",
-    ),
-]
-
-
 def _shifted(model, shift):
     return eqx.tree_at(
         lambda m: m.path.stage("lyot_stop").shift_px, model, jnp.asarray(shift)
     )
 
 
-class TestExactSpeedFlags:
-    """Fails if a speed flag changes the band image or its gradient beyond round-off.
+def _render(source):
+    def render(model, opd):
+        model = eqx.tree_at(lambda m: m.path.stage("ote_offset").opd_nm, model, opd)
+        return model.image((source,)).data
 
-    Each flag evaluates the same sums as the default build: the row-pruned mask
-    transforms the constant rows by one scalar, the box drops only samples where
-    the shifted Lyot stop is zero, the cached kernel is the same matrix, and the
-    phasor table holds the product the stage computed per call.
+    return render
+
+
+def _babinet_form(model):
+    """The band model with every focal-mask row plan dropped (the Babinet form)."""
+    ops = tuple(
+        eqx.tree_at(lambda op: op.row_plan, op, None, is_leaf=lambda x: x is None)
+        for op in model.path.stage("focal_mask").ops
+    )
+    return eqx.tree_at(lambda m: m.path.stage("focal_mask").ops, model, ops)
+
+
+def _assert_image_and_gradient_equal(reference, fast, source):
+    """Image and OTE-offset gradient of two models agree to round-off."""
+    render = _render(source)
+    opd = jnp.asarray(np.random.default_rng(0).normal(size=(NPUP, NPUP)) * 20.0)
+    want, got = render(reference, opd), render(fast, opd)
+    np.testing.assert_allclose(
+        got, want, rtol=0, atol=float(ulps(8 * NPUP, jnp.abs(want).max()))
+    )
+    weight = jnp.asarray(np.random.default_rng(1).normal(size=want.shape))
+    grads = [
+        jax.grad(lambda o, m=model: jnp.sum(weight * render(m, o)))(opd)
+        for model in (reference, fast)
+    ]
+    np.testing.assert_allclose(
+        grads[1],
+        grads[0],
+        rtol=0,
+        atol=float(ulps(16 * NPUP, jnp.abs(grads[0]).max())),
+    )
+
+
+class TestExactSpeed:
+    """Fails if the row-pruned mask, the cached kernels or the Lyot-stop window
+    change the band image or its gradient beyond round-off.
+
+    The row-pruned mask transforms the constant rows by one scalar (compared with
+    the Babinet form), the window drops only samples where the shifted Lyot stop is
+    zero (compared with the unbounded full sum), and the cached kernel is the same
+    matrix.
     """
 
-    @pytest.mark.parametrize(("config_flags", "band_flags"), FAST_FLAGS)
-    def test_image_and_gradient_equal_the_default_build(self, config_flags, band_flags):
-        """Image and OTE-offset gradient with a Lyot shift inside the box margin.
-
-        Args:
-            config_flags: Extra ``NIRCamConfig`` fields.
-            band_flags: Extra ``build_nircam_band`` keywords.
-        """
+    def test_pruned_mask_equals_the_babinet_form(self):
+        """The default build, pruned, equals the Babinet form in image and gradient."""
         inputs, band = _inputs(), _band()
-        default, source = build_nircam_band(_config(), inputs, band)
-        fast, _ = build_nircam_band(_config(**config_flags), inputs, band, **band_flags)
-        shift = (1.3, -0.8)
-        default, fast = _shifted(default, shift), _shifted(fast, shift)
-
-        def render(model, opd):
-            model = eqx.tree_at(lambda m: m.path.stage("ote_offset").opd_nm, model, opd)
-            return model.image((source,)).data
-
-        opd = jnp.asarray(np.random.default_rng(0).normal(size=(NPUP, NPUP)) * 20.0)
-        want, got = render(default, opd), render(fast, opd)
-        np.testing.assert_allclose(
-            got, want, rtol=0, atol=float(ulps(8 * NPUP, jnp.abs(want).max()))
-        )
-        weight = jnp.asarray(np.random.default_rng(1).normal(size=want.shape))
-        grads = [
-            jax.grad(lambda o, m=model: jnp.sum(weight * render(m, o)))(opd)
-            for model in (default, fast)
-        ]
-        np.testing.assert_allclose(
-            grads[1],
-            grads[0],
-            rtol=0,
-            atol=float(ulps(16 * NPUP, jnp.abs(grads[0]).max())),
-        )
+        model, source = build_nircam_band(_config(), inputs, band)
+        _assert_image_and_gradient_equal(_babinet_form(model), model, source)
 
     def test_row_plan_counts_the_varying_rows_per_node(self):
         """The classification is the exact-equality count on each node's mask."""
-        model, _ = build_nircam_band(_config(prune_mask_rows=True), _inputs(), _band())
+        model, _ = build_nircam_band(_config(), _inputs(), _band())
         for op in model.path.stage("focal_mask").ops:
             values = np.asarray(op.transmission)
             expected = np.flatnonzero(np.any(values != values[:, :1], axis=1))
             np.testing.assert_array_equal(np.asarray(op.row_plan), expected)
             assert 0 < op.varying_rows() < values.shape[0]
 
-    def test_box_needs_the_lyot_stop_and_a_non_negative_margin(self):
-        """The box is a Lyot-stop property."""
-        with pytest.raises(ValueError, match="science_support_margin_px"):
-            _config(lyot_stop=False, science_support_margin_px=2)
-        with pytest.raises(ValueError, match="science_support_margin_px"):
-            _config(science_support_margin_px=-1)
+    @pytest.mark.parametrize("shift", [(1.3, -0.8), (2.0, -2.0), (-1.7, 0.4)])
+    def test_window_inside_the_bound_equals_the_full_sum(self, shift):
+        """Image and gradient with the stop shifted within ``lyot_max_shift_px``.
 
-    def test_shift_beyond_the_margin_leaves_the_box(self):
-        """The margin is part of the contract: a larger shift is not exact."""
+        Args:
+            shift: Stop shift ``(x, y)`` in samples; both within the bound of 2.
+        """
         inputs, band = _inputs(), _band()
-        default, source = build_nircam_band(_config(), inputs, band)
-        boxed, _ = build_nircam_band(_config(science_support_margin_px=1), inputs, band)
+        full, source = build_nircam_band(_config(), inputs, band)
+        boxed, _ = build_nircam_band(_config(lyot_max_shift_px=2.0), inputs, band)
+        _assert_image_and_gradient_equal(
+            _shifted(full, shift), _shifted(boxed, shift), source
+        )
+
+    def test_window_is_the_stop_grown_by_the_bilinear_spread(self):
+        """The science transform is windowed to the stop grown by ``ceil(bound)``."""
+        inputs = _inputs()
+        model, _ = build_nircam_band(_config(lyot_max_shift_px=1.2), inputs, _band())
+        stop = np.asarray(inputs.lyot_amplitude) != 0
+        rows, cols = (np.flatnonzero(stop.any(axis=a)) for a in (1, 0))
+        want = (
+            (max(rows[0] - 2, 0), min(rows[-1] + 3, NPUP)),
+            (max(cols[0] - 2, 0), min(cols[-1] + 3, NPUP)),
+        )
+        for science in model.path.stage("science_focal").ops:
+            assert isinstance(science, WindowedFraunhofer)
+            assert science.window == want
+        unbounded, _ = build_nircam_band(_config(), inputs, _band())
+        assert all(
+            type(op) is Fraunhofer for op in unbounded.path.stage("science_focal").ops
+        )
+
+    def test_bound_needs_the_lyot_stop_and_is_non_negative(self):
+        """The window is a Lyot-stop property."""
+        with pytest.raises(ValueError, match="lyot_max_shift_px"):
+            _config(lyot_stop=False, lyot_max_shift_px=2.0)
+        with pytest.raises(ValueError, match="lyot_max_shift_px"):
+            _config(lyot_max_shift_px=-1.0)
+
+    def test_shift_beyond_the_bound_drops_content_silently(self):
+        """The bound is part of the contract: a larger shift loses flux, no error."""
+        inputs, band = _inputs(), _band()
+        full, source = build_nircam_band(_config(), inputs, band)
+        boxed, _ = build_nircam_band(_config(lyot_max_shift_px=1.0), inputs, band)
         shift = (4.5, 0.0)
-        a = _shifted(default, shift).image((source,)).data
+        a = _shifted(full, shift).image((source,)).data
         b = _shifted(boxed, shift).image((source,)).data
         assert jnp.abs(a - b).max() > 1e-6 * jnp.abs(a).max()
+        assert jnp.sum(b) < jnp.sum(a)
+
+    def test_the_band_lyot_stop_is_a_bare_stage_and_interpolated_once(
+        self, monkeypatch
+    ):
+        """The stop is a bare shifted ``SampledOptic`` (so it can be bound), and one
+        image of two sources through two nodes interpolates it once.
+        """
+        model, source = build_nircam_band(_config(), _inputs(), _band())
+        assert isinstance(model.path.stage("lyot_stop"), SampledOptic)
+        calls = []
+        real = base_module.shift_image
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(base_module, "shift_image", counting)
+        other = PointSource(jnp.asarray([-0.2, 0.1]), flux=jnp.asarray(0.5))
+        shifted = _shifted(model, (0.7, -0.3))
+        jax.make_jaxpr(lambda m: m.image((source, other)).data)(shifted)
+        assert len(calls) == 1

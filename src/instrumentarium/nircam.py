@@ -106,12 +106,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm, two_pi
 from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
-from hwoutils.precision import complex_of, like
+from hwoutils.precision import complex_of, like, precision_of
 from hwoutils.radial import get_center
 from jaxtyping import Array
 from optixstuff.grids import Frame, Image, Measure, PixelGrid
@@ -134,7 +133,7 @@ from physicaloptix.elements import (
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource, point_source
-from physicaloptix.transforms import Fraunhofer
+from physicaloptix.transforms import Fraunhofer, WindowedFraunhofer
 
 STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
 # Largest |analytic - sampled| accepted when a bundle's sampled focal mask is
@@ -177,18 +176,18 @@ class NIRCamConfig(eqx.Module):
             full band, MFT on a narrower window), ``"fft"`` (full band only;
             needs a window of exactly ``npup`` lambda/D, checked at build) or
             ``"mft"`` (dense matrix transform on any window).
-        prune_mask_rows: Run the focal mask through the direct full-band form
-            with the x transforms only on the mask rows that vary along x
-            (``FocalPlaneMask.with_row_pruning``); equal to the default to
-            round-off. Needs the full-band FFT mask transform.
-        science_support_margin_px: When set, the science MFT sums only over
-            the bounding box of the nonzero Lyot stop grown by this many
-            samples on every side, with its kernels precomputed. Exact while
-            the stop's shift stays inside the margin (one sample more than the
-            largest shift); content shifted outside the box is dropped. Needs
-            ``lyot_stop``. ``None`` (default) keeps the full sum.
-        cache_science_kernel: Precompute the science MFT kernels (implied by
-            ``science_support_margin_px``).
+        lyot_max_shift_px: Largest rigid shift of the Lyot stop, in pupil
+            samples along each axis, that the model will be asked to render
+            (the band path's ``lyot_stop`` ``shift_px`` leaf). When set, the
+            science MFT sums only over the bounding box of the nonzero stop
+            grown by the bilinear spread of that shift, ``ceil(lyot_max_shift_px)``
+            samples on every side. Exact while ``|shift_px| <= lyot_max_shift_px``
+            on both axes; content shifted beyond it is dropped without an error,
+            so a fit bounds the shift leaf to this value. The box needs a
+            concrete stop, so it is a property of the build, not of the call, and
+            the resulting science transform has no adjoint. ``None`` (default)
+            leaves the shift unbounded and sums the whole pupil. Needs
+            ``lyot_stop``.
     """
 
     wavelength_nm: float = eqx.field(static=True, converter=float)
@@ -205,18 +204,16 @@ class NIRCamConfig(eqx.Module):
     mask_oversample: int = eqx.field(static=True, default=4)
     mask_extent_lod: float | None = eqx.field(static=True, default=None)
     mask_transform: str = eqx.field(static=True, default="auto")
-    prune_mask_rows: bool = eqx.field(static=True, default=False)
-    science_support_margin_px: int | None = eqx.field(static=True, default=None)
-    cache_science_kernel: bool = eqx.field(static=True, default=False)
+    lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
-        if self.science_support_margin_px is not None and (
-            self.science_support_margin_px < 0 or not self.lyot_stop
+        if self.lyot_max_shift_px is not None and (
+            not self.lyot_max_shift_px >= 0 or not self.lyot_stop
         ):
             raise ValueError(
-                "science_support_margin_px must be non-negative and needs lyot_stop, "
-                f"got {self.science_support_margin_px} with lyot_stop={self.lyot_stop}"
+                "lyot_max_shift_px must be non-negative and needs lyot_stop, "
+                f"got {self.lyot_max_shift_px} with lyot_stop={self.lyot_stop}"
             )
         if not self.wavelength_nm > 0:
             raise ValueError(
@@ -817,7 +814,11 @@ def _focal_mask_stage(config, inputs, pupil_grid):
         extent_lod=config.mask_extent_lod,
     )
     transform = select_mask_transform(
-        pupil_grid, window, config.mask_oversample, config.mask_transform
+        pupil_grid,
+        window,
+        config.mask_oversample,
+        config.mask_transform,
+        dtype=precision_of(inputs),
     )
     theta = np.asarray(
         lambda_d_to_arcsec(
@@ -828,25 +829,29 @@ def _focal_mask_stage(config, inputs, pupil_grid):
     transmission = inputs.focal_mask.transmission(
         theta[np.newaxis, :], theta[:, np.newaxis]
     )
-    mask = FocalPlaneMask(transform=transform, transmission=like(transmission, inputs))
-    return mask.with_row_pruning() if config.prune_mask_rows else mask
+    return FocalPlaneMask(transform=transform, transmission=like(transmission, inputs))
 
 
 def _science_transform(config, inputs, pupil_grid, focal_grid):
-    """The pupil -> science-detector MFT, optionally cached and cropped to the stop."""
-    science = Fraunhofer(pupil_grid, focal_grid, on_undersampled="raise")
-    margin = config.science_support_margin_px
-    if margin is None:
-        return science.cached() if config.cache_science_kernel else science
+    """The pupil -> science MFT, windowed to the shifted Lyot stop when bounded."""
+    science = Fraunhofer(
+        pupil_grid, focal_grid, on_undersampled="raise", dtype=precision_of(inputs)
+    )
+    bound = config.lyot_max_shift_px
+    if bound is None:
+        return science
     stop = np.asarray(inputs.lyot_amplitude) != 0
     npup = stop.shape[0]
-    box = []
+    # A bilinear shift by s puts a sample's weight on floor(s) and floor(s) + 1, so the
+    # support grows by at most ceil(|s|) samples in either direction.
+    spread = math.ceil(bound)
+    window = []
     for axis in (1, 0):
         hits = np.flatnonzero(stop.any(axis=axis))
-        box.append(
-            (max(int(hits[0]) - margin, 0), min(int(hits[-1]) + 1 + margin, npup))
+        window.append(
+            (max(int(hits[0]) - spread, 0), min(int(hits[-1]) + 1 + spread, npup))
         )
-    return science.cached(support=(box[0], box[1]))
+    return WindowedFraunhofer(science, (window[0], window[1]))
 
 
 def build_nircam(
@@ -1253,21 +1258,7 @@ def nircam_band_image(config, inputs, band):
     )
 
 
-def _fixed_phasor_table(node_paths, nodes):
-    """Per-node ``SampledOptic`` holding each node's fixed OTE phasor."""
-    ops = []
-    for node in node_paths:
-        screen = node["ote_opd"]
-        opd = screen.opd()
-        phase = (opd / like(screen.wavelength_nm, opd)) * two_pi
-        phasor = jax.lax.complex(jnp.cos(phase), jnp.sin(phase))
-        ops.append(
-            SampledOptic(transmission=phasor, grid=screen.grid, plane=PlaneKind.PUPIL)
-        )
-    return ChromaticTable(tuple(ops), nodes)
-
-
-def build_nircam_band(config, inputs, band, *, precompute_fixed_phasor=False):
+def build_nircam_band(config, inputs, band):
     """Build the band as one late-bound path with shared fitting seams.
 
     ``nircam_band_image`` builds a separate path per wavelength node, so a
@@ -1305,10 +1296,6 @@ def build_nircam_band(config, inputs, band, *, precompute_fixed_phasor=False):
         inputs: The prescription; its SI OPD is replaced per node when
             ``band.si_opd_nm`` is given, as in ``nircam_band_image``.
         band: The nodes and weights.
-        precompute_fixed_phasor: Replace the ``ote_opd`` stage by a per-node
-            table holding the fixed OTE phasor, built once here instead of on
-            every call (the same product, to round-off). The stage keeps its
-            name; it is then a table of ``SampledOptic``, not a ``PhaseScreen``.
 
     Returns:
         ``(model, source)``: the ``PolychromaticPath`` (with the NIRCam y
@@ -1339,9 +1326,7 @@ def build_nircam_band(config, inputs, band, *, precompute_fixed_phasor=False):
         return ChromaticTable(tuple(ops[name] for ops in node_paths), nodes)
 
     stages = [Stage("entrance_pupil", first["entrance_pupil"])]
-    if "ote_opd" in first and precompute_fixed_phasor:
-        stages.append(Stage("ote_opd", _fixed_phasor_table(node_paths, nodes)))
-    elif "ote_opd" in first:
+    if "ote_opd" in first:
         stages.append(Stage("ote_opd", first["ote_opd"]))
     stages.append(Stage("ote_offset", SampledPhaseScreen(zero_opd, pupil_grid)))
     stages.append(Stage("inversion", first["inversion"]))
