@@ -596,7 +596,6 @@ class RomanCompact(eqx.Module):
             plane_in=PlaneKind.PUPIL,
             plane_out=PlaneKind.FOCAL,
             on_undersampled="record",
-            dtype=precision_of(field.data),
         )
         image = to_image.forward(field)
         data = image.data * du
@@ -646,7 +645,6 @@ class RomanCompact(eqx.Module):
                 plane_in=PlaneKind.PUPIL,
                 plane_out=PlaneKind.FOCAL,
                 on_undersampled="record",
-                dtype=precision_of(field.data),
             )
             at_mask = fwd.forward(field)
             stages["fpm"] = self._mask_plane_record(at_mask, field.grid, dout)
@@ -659,7 +657,6 @@ class RomanCompact(eqx.Module):
                 plane_in=PlaneKind.PUPIL,
                 plane_out=PlaneKind.FOCAL,
                 on_undersampled="record",
-                dtype=precision_of(field.data),
             )
             return back.backward(masked)
         clear = fpm[0, 0]
@@ -670,7 +667,6 @@ class RomanCompact(eqx.Module):
             plane_in=PlaneKind.PUPIL,
             plane_out=PlaneKind.FOCAL,
             on_undersampled="record",
-            dtype=precision_of(field.data),
         )
         at_mask = mft.forward(field)
         stages["fpm"] = self._mask_plane_record(at_mask, field.grid, dout)

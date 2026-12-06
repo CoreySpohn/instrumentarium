@@ -110,7 +110,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm, two_pi
 from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
-from hwoutils.precision import complex_of, like, precision_of
+from hwoutils.precision import complex_of, like
 from hwoutils.radial import get_center
 from jaxtyping import Array
 from optixstuff.grids import Frame, Image, Measure, PixelGrid
@@ -133,7 +133,7 @@ from physicaloptix.elements import (
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource, point_source
-from physicaloptix.transforms import Fraunhofer, WindowedFraunhofer
+from physicaloptix.transforms import Fraunhofer
 
 STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
 # Largest |analytic - sampled| accepted when a bundle's sampled focal mask is
@@ -176,18 +176,6 @@ class NIRCamConfig(eqx.Module):
             full band, MFT on a narrower window), ``"fft"`` (full band only;
             needs a window of exactly ``npup`` lambda/D, checked at build) or
             ``"mft"`` (dense matrix transform on any window).
-        lyot_max_shift_px: Largest rigid shift of the Lyot stop, in pupil
-            samples along each axis, that the model will be asked to render
-            (the band path's ``lyot_stop`` ``shift_px`` leaf). When set, the
-            science MFT sums only over the bounding box of the nonzero stop
-            grown by the bilinear spread of that shift, ``ceil(lyot_max_shift_px)``
-            samples on every side. Exact while ``|shift_px| <= lyot_max_shift_px``
-            on both axes; content shifted beyond it is dropped without an error,
-            so a fit bounds the shift leaf to this value. The box needs a
-            concrete stop, so it is a property of the build, not of the call, and
-            the resulting science transform has no adjoint. ``None`` (default)
-            leaves the shift unbounded and sums the whole pupil. Needs
-            ``lyot_stop``.
     """
 
     wavelength_nm: float = eqx.field(static=True, converter=float)
@@ -204,17 +192,9 @@ class NIRCamConfig(eqx.Module):
     mask_oversample: int = eqx.field(static=True, default=4)
     mask_extent_lod: float | None = eqx.field(static=True, default=None)
     mask_transform: str = eqx.field(static=True, default="auto")
-    lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
-        if self.lyot_max_shift_px is not None and (
-            not self.lyot_max_shift_px >= 0 or not self.lyot_stop
-        ):
-            raise ValueError(
-                "lyot_max_shift_px must be non-negative and needs lyot_stop, "
-                f"got {self.lyot_max_shift_px} with lyot_stop={self.lyot_stop}"
-            )
         if not self.wavelength_nm > 0:
             raise ValueError(
                 f"wavelength_nm must be positive, got {self.wavelength_nm}"
@@ -814,11 +794,7 @@ def _focal_mask_stage(config, inputs, pupil_grid):
         extent_lod=config.mask_extent_lod,
     )
     transform = select_mask_transform(
-        pupil_grid,
-        window,
-        config.mask_oversample,
-        config.mask_transform,
-        dtype=precision_of(inputs),
+        pupil_grid, window, config.mask_oversample, config.mask_transform
     )
     theta = np.asarray(
         lambda_d_to_arcsec(
@@ -830,28 +806,6 @@ def _focal_mask_stage(config, inputs, pupil_grid):
         theta[np.newaxis, :], theta[:, np.newaxis]
     )
     return FocalPlaneMask(transform=transform, transmission=like(transmission, inputs))
-
-
-def _science_transform(config, inputs, pupil_grid, focal_grid):
-    """The pupil -> science MFT, windowed to the shifted Lyot stop when bounded."""
-    science = Fraunhofer(
-        pupil_grid, focal_grid, on_undersampled="raise", dtype=precision_of(inputs)
-    )
-    bound = config.lyot_max_shift_px
-    if bound is None:
-        return science
-    stop = np.asarray(inputs.lyot_amplitude) != 0
-    npup = stop.shape[0]
-    # A bilinear shift by s puts a sample's weight on floor(s) and floor(s) + 1, so the
-    # support grows by at most ceil(|s|) samples in either direction.
-    spread = math.ceil(bound)
-    window = []
-    for axis in (1, 0):
-        hits = np.flatnonzero(stop.any(axis=axis))
-        window.append(
-            (max(int(hits[0]) - spread, 0), min(int(hits[-1]) + 1 + spread, npup))
-        )
-    return WindowedFraunhofer(science, (window[0], window[1]))
 
 
 def build_nircam(
@@ -966,7 +920,7 @@ def build_nircam(
     stages.append(
         Stage(
             "science_focal",
-            _science_transform(config, inputs, pupil_grid, focal_grid),
+            Fraunhofer(pupil_grid, focal_grid, on_undersampled="raise"),
         )
     )
     path = OpticalPath(stages=tuple(stages))
