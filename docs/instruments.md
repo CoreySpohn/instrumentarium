@@ -150,6 +150,11 @@ on the full band and the MFT on a narrower window, `"mft"` forces the MFT, and
 `"fft"` raises where it does not apply (a narrower window, or a non-integer
 `mask_oversample`).
 
+`NIRCamConfig.free_stages` lists the stage names a fit will vary (for example
+`("focal_mask",)` or `("lyot_stop",)`). The builder passes them to
+`PlanDomain(free=...)` so the physicaloptix planner leaves those stages unrewritten; a
+stage that is varied but not listed trips the planner's guard. It defaults to empty.
+
 ## The prescription bundle
 
 `NIRCamInputs.from_bundle(path)` reads a self-describing directory:

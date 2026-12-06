@@ -210,7 +210,7 @@ class NIRCamConfig(eqx.Module):
     mask_transform: str = eqx.field(static=True, default="auto")
     planned: bool = eqx.field(static=True, default=True)
     lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
-    free_stages: tuple[str, ...] = eqx.field(static=True, default=())
+    free_stages: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
