@@ -351,3 +351,93 @@ def test_detector_plus_y_lands_on_plus_rows():
         shifted[m:], on_axis[:-m], rtol=0, atol=float(ulps(2 * NPUP, on_axis.max()))
     )
     assert isinstance(model, PolychromaticPath)
+
+
+FAST_FLAGS = [
+    pytest.param({"prune_mask_rows": True}, {}, id="row-pruned-mask"),
+    pytest.param({"science_support_margin_px": 4}, {}, id="boxed-science-mft"),
+    pytest.param({"cache_science_kernel": True}, {}, id="cached-science-kernel"),
+    pytest.param({}, {"precompute_fixed_phasor": True}, id="fixed-phasor-table"),
+    pytest.param(
+        {"prune_mask_rows": True, "science_support_margin_px": 4},
+        {"precompute_fixed_phasor": True},
+        id="all",
+    ),
+]
+
+
+def _shifted(model, shift):
+    return eqx.tree_at(
+        lambda m: m.path.stage("lyot_stop").shift_px, model, jnp.asarray(shift)
+    )
+
+
+class TestExactSpeedFlags:
+    """Fails if a speed flag changes the band image or its gradient beyond round-off.
+
+    Each flag evaluates the same sums as the default build: the row-pruned mask
+    transforms the constant rows by one scalar, the box drops only samples where
+    the shifted Lyot stop is zero, the cached kernel is the same matrix, and the
+    phasor table holds the product the stage computed per call.
+    """
+
+    @pytest.mark.parametrize(("config_flags", "band_flags"), FAST_FLAGS)
+    def test_image_and_gradient_equal_the_default_build(self, config_flags, band_flags):
+        """Image and OTE-offset gradient with a Lyot shift inside the box margin.
+
+        Args:
+            config_flags: Extra ``NIRCamConfig`` fields.
+            band_flags: Extra ``build_nircam_band`` keywords.
+        """
+        inputs, band = _inputs(), _band()
+        default, source = build_nircam_band(_config(), inputs, band)
+        fast, _ = build_nircam_band(_config(**config_flags), inputs, band, **band_flags)
+        shift = (1.3, -0.8)
+        default, fast = _shifted(default, shift), _shifted(fast, shift)
+
+        def render(model, opd):
+            model = eqx.tree_at(lambda m: m.path.stage("ote_offset").opd_nm, model, opd)
+            return model.image((source,)).data
+
+        opd = jnp.asarray(np.random.default_rng(0).normal(size=(NPUP, NPUP)) * 20.0)
+        want, got = render(default, opd), render(fast, opd)
+        np.testing.assert_allclose(
+            got, want, rtol=0, atol=float(ulps(8 * NPUP, jnp.abs(want).max()))
+        )
+        weight = jnp.asarray(np.random.default_rng(1).normal(size=want.shape))
+        grads = [
+            jax.grad(lambda o, m=model: jnp.sum(weight * render(m, o)))(opd)
+            for model in (default, fast)
+        ]
+        np.testing.assert_allclose(
+            grads[1],
+            grads[0],
+            rtol=0,
+            atol=float(ulps(16 * NPUP, jnp.abs(grads[0]).max())),
+        )
+
+    def test_row_plan_counts_the_varying_rows_per_node(self):
+        """The classification is the exact-equality count on each node's mask."""
+        model, _ = build_nircam_band(_config(prune_mask_rows=True), _inputs(), _band())
+        for op in model.path.stage("focal_mask").ops:
+            values = np.asarray(op.transmission)
+            expected = np.flatnonzero(np.any(values != values[:, :1], axis=1))
+            np.testing.assert_array_equal(np.asarray(op.row_plan), expected)
+            assert 0 < op.varying_rows() < values.shape[0]
+
+    def test_box_needs_the_lyot_stop_and_a_non_negative_margin(self):
+        """The box is a Lyot-stop property."""
+        with pytest.raises(ValueError, match="science_support_margin_px"):
+            _config(lyot_stop=False, science_support_margin_px=2)
+        with pytest.raises(ValueError, match="science_support_margin_px"):
+            _config(science_support_margin_px=-1)
+
+    def test_shift_beyond_the_margin_leaves_the_box(self):
+        """The margin is part of the contract: a larger shift is not exact."""
+        inputs, band = _inputs(), _band()
+        default, source = build_nircam_band(_config(), inputs, band)
+        boxed, _ = build_nircam_band(_config(science_support_margin_px=1), inputs, band)
+        shift = (4.5, 0.0)
+        a = _shifted(default, shift).image((source,)).data
+        b = _shifted(boxed, shift).image((source,)).data
+        assert jnp.abs(a - b).max() > 1e-6 * jnp.abs(a).max()
