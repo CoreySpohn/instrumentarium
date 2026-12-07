@@ -121,11 +121,14 @@ from physicaloptix.elements import (
     BandLimitedRoundMask,
     CoordinateInversion,
     FocalPlaneMask,
+    MaskModes,
     ModeBasis,
+    ParametricFocalMask,
     PhaseScreen,
     SampledOptic,
     SampledPhaseScreen,
     array_leaf,
+    mask_basis,
     mask_window,
     optional_float_leaf,
     optional_leaf,
@@ -305,11 +308,15 @@ class NIRCamConfig(eqx.Module):
             ``ceil(lyot_max_shift_px)`` samples; the stop checks the bound at run time
             and raises beyond it. ``None`` (default) leaves the shift unbounded and
             sums the whole pupil. Needs ``lyot_stop``.
-        free_stages: Names of the band stages whose transmission will be fitted
-            (``"focal_mask"``, ``"lyot_stop"``). The plan leaves a free mask in its
-            unpruned form and a free stop out of the science window, so a fit may move
-            them freely; without the declaration a planned model refuses the change
-            at run time. Only used when ``planned``.
+        free_stages: Names of band stages whose direct transmission edits can vary
+            outside the plan (``"focal_mask"``, ``"lyot_stop"``). The plan leaves a
+            free mask in its unpruned form and a free stop out of the science window.
+            Only used when ``planned``.
+        mask_modes: Shared angular modes for fractional amplitude and optional OPD
+            in ``build_nircam_band``. Requires an applied focal mask with real design
+            transmission. The default plan includes every mode-support row, so
+            ``amplitude`` and ``opd_nm`` can be fitted with that plan. ``None`` keeps
+            the sampled design as the stage.
     """
 
     wavelength_nm: float = eqx.field(static=True, converter=float)
@@ -331,6 +338,7 @@ class NIRCamConfig(eqx.Module):
     free_stages: tuple[str, ...] = eqx.field(
         static=True, default=(), converter=_stage_names
     )
+    mask_modes: MaskModes | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
@@ -384,6 +392,8 @@ class NIRCamConfig(eqx.Module):
             raise ValueError(
                 f"mask_transform must be auto, fft or mft, got {self.mask_transform!r}"
             )
+        if self.mask_modes is not None and not isinstance(self.mask_modes, MaskModes):
+            raise ValueError("mask_modes must be a MaskModes instance or None")
 
 
 class _Provenance:
@@ -921,27 +931,42 @@ def _read_focal_mask(read, entry):
     return mask, check
 
 
-def _focal_mask_stage(config, inputs, pupil_grid):
-    """The mask-plane window, its sampled transmission and the transform pair."""
+def _focal_mask_window(config, pupil_grid, wavelength_nm, pupil_diameter_m):
+    """The mask-plane window and its sample centers in arcseconds."""
     window = mask_window(
         pupil_grid,
         config.mask_oversample,
-        frame=Frame(config.wavelength_nm, inputs.pupil_diameter_m, "circumscribed"),
+        frame=Frame(wavelength_nm, pupil_diameter_m, "circumscribed"),
         extent_lod=config.mask_extent_lod,
+    )
+    axis_arcsec = np.asarray(
+        lambda_d_to_arcsec(grid_axis(window), wavelength_nm, pupil_diameter_m),
+        dtype=float,
+    )
+    return window, axis_arcsec
+
+
+def _focal_mask_stage(config, inputs, pupil_grid):
+    """The mask-plane window, its sampled transmission and the transform pair."""
+    window, theta = _focal_mask_window(
+        config, pupil_grid, config.wavelength_nm, inputs.pupil_diameter_m
     )
     transform = select_mask_transform(
         pupil_grid, window, config.mask_oversample, config.mask_transform
-    )
-    theta = np.asarray(
-        lambda_d_to_arcsec(
-            grid_axis(window), config.wavelength_nm, inputs.pupil_diameter_m
-        ),
-        dtype=float,
     )
     transmission = inputs.focal_mask.transmission(
         theta[np.newaxis, :], theta[:, np.newaxis]
     )
     return FocalPlaneMask(transform=transform, transmission=like(transmission, inputs))
+
+
+def _stage_enabled(flag, value, name, what):
+    """Resolve a stage toggle against the presence of its input."""
+    if flag == "auto":
+        return value is not None
+    if flag and value is None:
+        raise ValueError(f"config.{name} is set but the inputs carry no {what}")
+    return bool(flag)
 
 
 def _stage_flags(config, inputs):
@@ -962,16 +987,10 @@ def _stage_flags(config, inputs):
         ("lyot_stop", inputs.lyot_amplitude, "Lyot stop"),
         ("si_wfe", inputs.si_opd_nm, "SI OPD"),
     )
-    flags = {}
-    for name, value, what in present:
-        flag = getattr(config, name)
-        if flag == "auto":
-            flags[name] = value is not None
-        elif flag and value is None:
-            raise ValueError(f"config.{name} is set but the inputs carry no {what}")
-        else:
-            flags[name] = bool(flag)
-    return flags
+    return {
+        name: _stage_enabled(getattr(config, name), value, name, what)
+        for name, value, what in present
+    }
 
 
 def build_nircam(
@@ -1330,27 +1349,29 @@ def build_nircam_band(config, inputs, band):
     The band is one ``PolychromaticPath`` over the wavelength nodes, so a
     parameter that is shared across the band exists once. The stages whose
     data depend on the wavelength (the focal mask sampled at each node's
-    lambda/D scale, the per-node SI phasor, the science output grid) are
-    ``ChromaticTable`` stages built exactly as ``build_nircam`` builds them
+    lambda/D scale, the per-node SI phasor, the science output grid) use
+    ``ChromaticTable`` data built exactly as ``build_nircam`` builds them
     for that node, and the fixed OTE OPD screen binds its wavelength late.
     Everything else is one object read by every node.
 
     Stages, in order (optional ones only when applied):
     ``entrance_pupil``, ``ote_opd``, ``ote_offset``, ``inversion``,
     ``focal_mask``, ``lyot_stop``, ``si_wfe``, ``si_offset``,
-    ``science_focal``. Four stages carry shared leaves, all zero (no effect)
-    as built:
+    ``science_focal``. The shared fitting leaves start at zero:
 
     - ``ote_offset``: ``SampledPhaseScreen`` OPD map in the entrance pupil
       (pre-mask), nanometers, same frame as the OTE OPD.
+    - ``focal_mask`` (with ``mask_modes``): ``ParametricFocalMask`` with a shared
+      fractional ``amplitude`` and, when enabled, ``opd_nm`` in nanometers.
+      Select the amplitude with ``lambda m: m.path.stage("focal_mask").amplitude``.
     - ``si_offset``: ``SampledPhaseScreen`` OPD map in the exit pupil (post
       mask), nanometers, same frame as the SI OPD.
     - ``lyot_stop`` (when applied): ``shift_px`` ``(x, y)``, a rigid shift of the
       stop in samples (order 1; see ``SampledOptic``).
-    - The returned ``PointSource`` carries the source position.
 
     Select them for fitting by stage name, for example
-    ``lambda m: m.path.stage("ote_offset").opd_nm``.
+    ``lambda m: m.path.stage("ote_offset").opd_nm``. The returned
+    ``PointSource`` carries the source position.
 
     With every seam at zero, ``image((source,))`` equals the weighted sum of
     the images of one ``build_nircam`` path per node.
@@ -1366,7 +1387,16 @@ def build_nircam_band(config, inputs, band):
         ``(model, source)``: the ``PolychromaticPath`` (with the NIRCam y
         reflection as its source parity), planned when ``config.planned``, and the
         ``PointSource`` at the configured position.
+
+    Raises:
+        ValueError: ``mask_modes`` is set and the focal mask is absent or has
+            complex design transmission.
     """
+    if config.mask_modes is not None and not _stage_enabled(
+        config.focal_mask, inputs.focal_mask, "focal_mask", "focal mask"
+    ):
+        raise ValueError("mask_modes is set but focal_mask resolves to absent")
+
     nodes = band.wavelengths_nm
     node_paths = []
     entrance = None
@@ -1396,7 +1426,23 @@ def build_nircam_band(config, inputs, band):
     stages.append(Stage("ote_offset", SampledPhaseScreen(zero_opd, pupil_grid)))
     stages.append(Stage("inversion", first["inversion"]))
     if "focal_mask" in first:
-        stages.append(Stage("focal_mask", table("focal_mask")))
+        mask = table("focal_mask")
+        if config.mask_modes is not None:
+            if any(jnp.iscomplexobj(op.transmission) for op in mask.ops):
+                raise ValueError("mask_modes needs a real design transmission")
+            axes_arcsec = tuple(
+                _focal_mask_window(config, pupil_grid, nm, inputs.pupil_diameter_m)[1]
+                for nm in nodes
+            )
+            basis = mask_basis(
+                config.mask_modes,
+                axes_arcsec,
+                nodes,
+                center_arcsec=getattr(inputs.focal_mask, "center_arcsec", (0.0, 0.0)),
+                dtype=mask.ops[0].transmission.dtype,
+            )
+            mask = ParametricFocalMask(mask, basis)
+        stages.append(Stage("focal_mask", mask))
     if "lyot_stop" in first:
         stages.append(
             Stage(

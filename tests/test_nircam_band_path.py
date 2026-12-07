@@ -24,14 +24,26 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.special
+from hwoutils.constants import two_pi
+from hwoutils.conversions import lambda_d_to_arcsec
+from hwoutils.leaves import canonical
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
-from physicaloptix.elements import BandLimitedRoundMask, FocalPlaneMask
+from physicaloptix.core import ChromaticTable
+from physicaloptix.core.grid import grid_axis
+from physicaloptix.elements import (
+    BandLimitedRoundMask,
+    FocalPlaneMask,
+    MaskModes,
+    ParametricFocalMask,
+    mask_basis,
+)
 from physicaloptix.elements import base as base_module
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import WindowedFraunhofer
+from scipy.interpolate import BSpline
 from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
@@ -41,6 +53,7 @@ from instrumentarium import (
     build_nircam,
     build_nircam_band,
 )
+from instrumentarium import nircam as nircam_module
 
 DIAMETER_M = 6.5
 NPUP = 32
@@ -587,3 +600,520 @@ class TestConfigValidation:
         """
         with pytest.raises(ValueError, match="planned"):
             _config(planned=False, **option)
+
+
+def _mask_axis_arcsec(mask, wavelength_nm):
+    return lambda_d_to_arcsec(
+        grid_axis(mask.transform.grid_out), wavelength_nm, DIAMETER_M
+    )
+
+
+@pytest.fixture(scope="module")
+def mask_band():
+    """Three nodes with a mode box half the width of the first mask window."""
+    first, last = _si_cube()
+    band = _band(
+        nodes=(3000.0, 3300.0, 3600.0),
+        weights=(2.0, 1.0, 3.0),
+        cube=np.stack((first, (first + last) / 2, last)),
+    )
+    inputs = _inputs()
+    config = _config(planned=False)
+    plain, _ = build_nircam_band(config, inputs, band)
+    axis = _mask_axis_arcsec(
+        plain.path.stage("focal_mask").ops[0], band.wavelengths_nm[0]
+    )
+    modes = MaskModes(
+        half_width_arcsec=float(np.ptp(axis) / 4), radial=8, tensor_per_axis=10
+    )
+    return config, inputs, band, modes
+
+
+def _mask_amplitude(model):
+    return model.path.stage("focal_mask").amplitude
+
+
+def _mask_opd(model):
+    return model.path.stage("focal_mask").opd_nm
+
+
+def _draw_mask_coefficients(mask):
+    rng = np.random.default_rng(0)
+    amplitude = jnp.asarray(
+        0.05 * rng.normal(size=mask.amplitude.shape), dtype=mask.amplitude.dtype
+    )
+    opd_nm = (
+        jnp.asarray(20.0 * rng.normal(size=mask.opd_nm.shape), dtype=mask.opd_nm.dtype)
+        if mask.opd_nm is not None
+        else None
+    )
+    return amplitude, opd_nm
+
+
+def _render_mask_image(model, source, amplitude, opd_nm):
+    model = eqx.tree_at(_mask_amplitude, model, amplitude)
+    if opd_nm is not None:
+        model = eqx.tree_at(_mask_opd, model, opd_nm)
+    return model.image((source,)).data
+
+
+def _mask_node_field(model, source, wavelength_nm):
+    return source.entrance_field(
+        model.entrance, wavelength_nm, model.pupil_diameter_m, model.source_parity
+    )
+
+
+def test_mask_modes_none_keeps_the_design_table():
+    """Fails if the default band wraps the design table in a parametric mask."""
+    config, inputs, band = _config(), _inputs(), _band()
+    implicit, source = build_nircam_band(config, inputs, band)
+    design = implicit.path.stage("focal_mask")
+    assert isinstance(design, ChromaticTable)
+    assert all(isinstance(op, FocalPlaneMask) for op in design.ops)
+
+    explicit, explicit_source = build_nircam_band(
+        dataclasses.replace(config, mask_modes=None), inputs, band
+    )
+    assert tuple(stage.name for stage in implicit.path.stages) == tuple(
+        stage.name for stage in explicit.path.stages
+    )
+    assert jax.tree.structure(implicit) == jax.tree.structure(explicit)
+    np.testing.assert_array_equal(
+        implicit.image((source,)).data, explicit.image((explicit_source,)).data
+    )
+
+
+@pytest.mark.parametrize("planned", [False, True])
+@pytest.mark.parametrize("opd", [False, True])
+def test_mask_modes_zero_coefficients_equal_design_image(mask_band, planned, opd):
+    """Fails if zero amplitude or OPD changes the image by more than 8 peak ULPs."""
+    config, inputs, band, modes = mask_band
+    config = dataclasses.replace(config, planned=planned)
+    plain, source = build_nircam_band(config, inputs, band)
+    model, _ = build_nircam_band(
+        dataclasses.replace(config, mask_modes=dataclasses.replace(modes, opd=opd)),
+        inputs,
+        band,
+    )
+    mask = model.path.stage("focal_mask")
+    assert isinstance(mask, ParametricFocalMask)
+    dtype = mask.design.ops[0].transmission.dtype
+    assert mask.basis.radial.dtype == mask.basis.tensor_x.dtype == dtype
+    assert mask.amplitude.dtype == dtype
+    assert not np.any(mask.amplitude)
+    assert (mask.opd_nm is not None) == opd
+    if opd:
+        assert mask.opd_nm.dtype == dtype
+        assert not np.any(mask.opd_nm)
+    want = plain.image((source,)).data
+    np.testing.assert_allclose(
+        model.image((source,)).data, want, rtol=0, atol=float(ulps(8, want.max()))
+    )
+
+
+@pytest.mark.float64_only(reason="The original band must be built with x64 enabled.")
+@pytest.mark.parametrize("opd", [False, True])
+def test_mask_modes_bound_transmission_uses_converted_precision(mask_band, opd):
+    """Fails if static float64 basis samples promote float32 bound transmissions."""
+    config, inputs, band, modes = mask_band
+    model, _ = build_nircam_band(
+        dataclasses.replace(config, mask_modes=dataclasses.replace(modes, opd=opd)),
+        inputs,
+        band,
+    )
+    mask = model.path.stage("focal_mask")
+    original_dtype = np.complex128 if opd else np.float64
+    assert (
+        mask.at_wavelength(band.wavelengths_nm[0]).transmission.dtype == original_dtype
+    )
+    narrowed = canonical(model, precision="float32").path.stage("focal_mask")
+    expected_dtype = np.complex64 if opd else np.float32
+    for wavelength_nm in band.wavelengths_nm:
+        assert (
+            narrowed.at_wavelength(wavelength_nm).transmission.dtype == expected_dtype
+        )
+
+
+def test_mask_modes_sample_each_node_on_its_angular_axis(mask_band):
+    """Fails if any later wavelength reuses the first node's angular sampling."""
+    config, inputs, band, modes = mask_band
+    model, _ = build_nircam_band(
+        dataclasses.replace(config, mask_modes=modes), inputs, band
+    )
+    mask = model.path.stage("focal_mask")
+    nt = modes.tensor_per_axis
+    kx, ky = 2, nt // 2
+    knots = np.linspace(-modes.half_width_arcsec, modes.half_width_arcsec, nt + 4)
+    spline_x = BSpline.basis_element(knots[kx : kx + 5], extrapolate=False)
+    spline_y = BSpline.basis_element(knots[ky : ky + 5], extrapolate=False)
+    coefficients = mask.amplitude.at[modes.radial + ky * nt + kx].set(1)
+    for node, (op, wavelength_nm) in enumerate(
+        zip(mask.design.ops, band.wavelengths_nm, strict=True)
+    ):
+        axis = _mask_axis_arcsec(op, wavelength_nm)
+        x = np.nan_to_num(spline_x(axis), nan=0.0)
+        y = np.nan_to_num(spline_y(axis), nan=0.0)
+        expected = np.outer(y, x) / (2 / 3) ** 2  # Normalize each cubic to unit peak.
+        assert np.ptp(expected) > 0
+        got = mask.basis.map(coefficients, node)
+        np.testing.assert_allclose(
+            got, expected, rtol=0, atol=float(ulps(16, coefficients.max()))
+        )
+
+
+def test_mask_modes_opd_changes_bound_complex_transmission(mask_band):
+    """Fails if OPD is disconnected, negated, or omitted when binding a node."""
+    config, inputs, band, modes = mask_band
+    modes = dataclasses.replace(modes, opd=True)
+    model, _ = build_nircam_band(
+        dataclasses.replace(config, mask_modes=modes), inputs, band
+    )
+    _, opd_nm = _draw_mask_coefficients(model.path.stage("focal_mask"))
+    model = eqx.tree_at(_mask_opd, model, opd_nm)
+    mask = model.path.stage("focal_mask")
+    node = 1
+    wavelength_nm = band.wavelengths_nm[node]
+    basis = mask.basis
+    radial_opd = np.einsum("r,ryx->yx", opd_nm[: modes.radial], basis.radial[node])
+    tensor_opd = np.einsum(
+        "ij,iy,jx->yx",
+        opd_nm[modes.radial :].reshape(modes.tensor_per_axis, modes.tensor_per_axis),
+        basis.tensor_y[node],
+        basis.tensor_x[node],
+    )
+    design = np.asarray(mask.design.ops[node].transmission)
+    expected = design * np.exp(1j * two_pi * (radial_opd + tensor_opd) / wavelength_nm)
+    assert np.max(np.abs(expected.imag)) > 0
+    bound = model.path.at_wavelength(wavelength_nm).stage("focal_mask")
+    atol = float(ulps(16, design.max()))
+    np.testing.assert_allclose(mask.transmission(node), expected, rtol=0, atol=atol)
+    np.testing.assert_allclose(bound.transmission, expected, rtol=0, atol=atol)
+
+
+@pytest.mark.float64_only(
+    reason="The relative field residual is resolved below float32."
+)
+def test_mask_modes_science_field_is_affine_in_amplitude(mask_band):
+    """Fails if the science field responds nonlinearly to amplitude at either scale."""
+    config, inputs, band, modes = mask_band
+    modes = dataclasses.replace(modes, radial=4, tensor_per_axis=3)
+    model, source = build_nircam_band(
+        dataclasses.replace(config, mask_modes=modes), inputs, band
+    )
+    mask = model.path.stage("focal_mask")
+    amplitude, _ = _draw_mask_coefficients(mask)
+    wavelength_nm = band.wavelengths_nm[1]
+    entrance = _mask_node_field(model, source, wavelength_nm)
+
+    def science_field(coeffs):
+        updated = eqx.tree_at(_mask_amplitude, model, coeffs)
+        path = updated.path.at_wavelength(wavelength_nm)
+        field, _ = path.propagate(entrance)
+        return field.data
+
+    one_hot = jnp.eye(amplitude.size, dtype=amplitude.dtype)
+    trials = jnp.vstack((jnp.zeros_like(amplitude), one_hot, amplitude, 10 * amplitude))
+    fields = jax.vmap(science_field)(trials)
+    responses = (fields[1:] - fields[0]).reshape(amplitude.size + 2, -1)
+    for scale, response in zip((1, 10), responses[-2:], strict=True):
+        expected = (scale * amplitude) @ responses[:-2]
+        assert jnp.linalg.norm(expected) > 0
+        residual = jnp.linalg.norm(response - expected) / jnp.linalg.norm(expected)
+        assert residual <= 1e-12  # tol: exact-algebra, normalized field residual
+
+
+@pytest.mark.parametrize("opd", [False, True])
+def test_mask_modes_planned_image_equals_unplanned(mask_band, opd):
+    """Fails if planning drops perturbed rows, skips pruning, or keeps all rows."""
+    config, inputs, band, modes = mask_band
+    config = dataclasses.replace(config, mask_modes=dataclasses.replace(modes, opd=opd))
+    plain, source = build_nircam_band(config, inputs, band)
+    planned, _ = build_nircam_band(
+        dataclasses.replace(config, planned=True), inputs, band
+    )
+    mask = planned.path.stage("focal_mask")
+    for op in mask.design.ops:
+        assert op.row_plan is not None
+        assert 0 < op.row_plan.size < op.transmission.shape[0]
+    amplitude, opd_nm = _draw_mask_coefficients(mask)
+    want = _render_mask_image(plain, source, amplitude, opd_nm)
+    got = _render_mask_image(planned, source, amplitude, opd_nm)
+    np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(16, want.max())))
+
+
+def test_mask_modes_allow_free_focal_mask(mask_band):
+    """Fails if freeing the focal mask is rejected or retains any row plan."""
+    config, inputs, band, modes = mask_band
+    config = dataclasses.replace(
+        config, planned=True, mask_modes=modes, free_stages=("focal_mask",)
+    )
+    model, _ = build_nircam_band(config, inputs, band)
+    assert all(op.row_plan is None for op in model.path.stage("focal_mask").design.ops)
+
+
+@pytest.fixture(scope="module")
+def companion(mask_band):
+    """A one-node band with a point source at 0.8 of the box half width."""
+    _, inputs, band, modes = mask_band
+    wavelength_nm = band.wavelengths_nm[0]
+    band = _band(nodes=(wavelength_nm,), weights=(1.0,), cube=None)
+    source_x_arcsec = 0.08
+    center_arcsec = (source_x_arcsec - 0.8 * modes.half_width_arcsec, 0.0)
+    design = dataclasses.replace(inputs.focal_mask, center_arcsec=center_arcsec)
+    inputs = dataclasses.replace(inputs, focal_mask=design)
+    config = _config(
+        planned=False,
+        ote_opd=False,
+        si_wfe=False,
+        source_position_arcsec=(source_x_arcsec, 0.0),
+        mask_modes=modes,
+    )
+    model, source = build_nircam_band(config, inputs, band)
+    design_op = model.path.stage("focal_mask").design.ops[0]
+    axis_arcsec = _mask_axis_arcsec(design_op, wavelength_nm)
+    kx = modes.tensor_per_axis - 1
+    ky = modes.tensor_per_axis // 2
+    row = modes.radial + ky * modes.tensor_per_axis
+    amplitude = (
+        model.path.stage("focal_mask")
+        .amplitude.at[row + kx]
+        .set(0.05 * np.random.default_rng(1).normal())
+    )
+    entrance = _mask_node_field(model, source, wavelength_nm)
+    _, taps = model.path.at_wavelength(wavelength_nm).propagate(
+        entrance, taps=("inversion",)
+    )
+    pre_mask = design_op.transform.forward(taps["inversion"])
+    return {
+        "model": model,
+        "source": source,
+        "modes": modes,
+        "wavelength_nm": wavelength_nm,
+        "center_arcsec": center_arcsec,
+        "axis_arcsec": axis_arcsec,
+        "design_op": design_op,
+        "amplitude": amplitude,
+        "entrance": entrance,
+        "pupil_energy": float(jnp.sum(jnp.abs(taps["inversion"].data) ** 2)),
+        "weights": np.asarray(pre_mask.intensity().data),
+        "transposed": modes.radial + kx * modes.tensor_per_axis + ky,
+    }
+
+
+def _companion_gain(companion, amplitude, center_arcsec=None):
+    modes = companion["modes"]
+    basis = mask_basis(
+        modes,
+        (companion["axis_arcsec"],),
+        (companion["wavelength_nm"],),
+        center_arcsec=center_arcsec or companion["center_arcsec"],
+        dtype=companion["design_op"].transmission.dtype,
+    )
+    return np.asarray(basis.map(amplitude, 0))
+
+
+def _mask_output_energy(companion, model):
+    """Energy of the field leaving the mask stage, on the pupil array."""
+    path = model.path.at_wavelength(companion["wavelength_nm"])
+    _, taps = path.propagate(companion["entrance"], taps=("focal_mask",))
+    return float(jnp.sum(jnp.abs(taps["focal_mask"].data) ** 2))
+
+
+def _energy_law(companion):
+    """The PSF-weighted energy law and its a-priori tolerance.
+
+    Returns:
+        The reference change, its tolerance, the observed change function of a
+        model, and the unmodulated energy.
+    """
+    model, design_op = companion["model"], companion["design_op"]
+    weights = companion["weights"] * np.asarray(design_op.transmission) ** 2
+    gain = _companion_gain(companion, companion["amplitude"])
+    reference = float(np.average((1 + gain) ** 2 - 1, weights=weights))
+    # Parseval on the padded plane: the field after the mask carries
+    # c sum(I m0^2 (1 + a)^2), with c fixed by the unmasked field.
+    scale = companion["pupil_energy"] / float(companion["weights"].sum())
+    baseline = _mask_output_energy(companion, model)
+    design_leak = scale * float(weights.sum()) - baseline
+    perturbation = scale * float((weights * gain**2).sum())
+    # Out-of-array energy is that of u + v, u from the design mask and v from
+    # the modulation, with |v|^2 at most the perturbation energy.
+    leak_change = 2 * np.sqrt(abs(design_leak) * perturbation) + perturbation
+    tolerance = (abs(reference) * abs(design_leak) + leak_change) / baseline + float(
+        ulps(256, jnp.ones((), design_op.transmission.dtype))
+    )
+    return reference, tolerance, baseline
+
+
+def test_mask_modes_companion_energy_follows_the_weighted_gain_law(companion):
+    """Fails if the tensor gain acts on the wrong node, sign or position.
+
+    A point source at ``theta_p`` illuminates the mask with the focal-plane
+    intensity ``I``. The field after the mask is ``m0 (1 + a) F E``, and the
+    padded-plane transform is unitary, so the energy leaving the mask changes
+    by exactly ``sum(I m0^2 ((1 + a)^2 - 1)) / sum(I m0^2)``, the ``I m0^2``
+    weighted mean of ``(1 + a)^2 - 1``. The pupil array crops the modulated
+    field, so the energy seen on it differs by the change of the cropped
+    energy. That energy is ``|u + v|^2`` with ``u`` the part from the design
+    mask and ``v`` the part from ``a``, and ``|v|^2`` is at most
+    ``c sum(I m0^2 a^2)``. The tolerance is therefore
+    ``(|ref| L0 + 2 sqrt(L0 V) + V) / E0`` plus 256 ulp, with ``L0`` the
+    design-mask leak and ``V`` that bound, both from the weights and the
+    unmodulated output.
+
+    The earlier form of this check compared the detector flux with
+    ``(1 + <a>)^2 - 1`` at the ``I`` weighted mean ``<a>``. It disagreed by
+    19.0 percent for this fixture and coefficient (the mean-of-a form with
+    the ``I m0^2`` weights is 16.9 percent off the detector flux). The reference
+    change, 1.0466e-2, matches the energy leaving the mask (1.0444e-2) to 0.2
+    percent; the mean-of-a form differs from it by 0.17 percent, so it is the
+    same law to second order in the spread of ``a``. The rest is downstream:
+    the Lyot stop passes 69 percent of the energy and its throughput responds
+    to the modulation (post-stop change 1.158e-2), and the small detector
+    window adds another 0.07 percent of flux (1.223e-2). The detector flux is
+    checked against a propagation with the modified transmission in the next
+    test, not against an energy law.
+
+    Mutants of the implementation (opposite sign, a transposed coefficient,
+    the basis centred on the opposite side) change the energy by 1.0e-2 or
+    more against a tolerance near 6e-4 and must fail it.
+    """
+    reference, tolerance, baseline = _energy_law(companion)
+    model = companion["model"]
+
+    def change(amplitude, center_arcsec=None):
+        trial = eqx.tree_at(_mask_amplitude, model, amplitude)
+        if center_arcsec is not None:
+            basis = mask_basis(
+                companion["modes"],
+                (companion["axis_arcsec"],),
+                (companion["wavelength_nm"],),
+                center_arcsec=center_arcsec,
+                dtype=companion["design_op"].transmission.dtype,
+            )
+            trial = eqx.tree_at(
+                lambda m: m.path.stage("focal_mask").basis, trial, basis
+            )
+        return _mask_output_energy(companion, trial) / baseline - 1
+
+    amplitude = companion["amplitude"]
+    assert reference > 0
+    assert abs(change(amplitude) - reference) <= tolerance
+    transposed = (
+        jnp.zeros_like(amplitude).at[companion["transposed"]].set(amplitude.max())
+    )
+    center = companion["center_arcsec"]
+    for mutant in (
+        change(-amplitude),
+        change(transposed),
+        change(amplitude, (-center[0], center[1])),
+    ):
+        assert abs(mutant - reference) > 10 * tolerance
+
+
+def test_mask_modes_companion_flux_equals_the_modified_mask_propagation(companion):
+    """Fails if the detector flux differs from a propagation through the plain mask.
+
+    The detector flux after the Lyot stop and the detector window is not the
+    energy law of the previous test, so its reference is a propagation with the
+    design transmission multiplied by ``1 + a`` by hand and no parametric stage
+    (exact algebra, 1e-10 relative in float64).
+    """
+    model, source = companion["model"], companion["source"]
+    design_op = companion["design_op"]
+    amplitude = companion["amplitude"]
+    gain = _companion_gain(companion, amplitude)
+    baseline_flux = float(model.image((source,)).data.sum())
+    changed_flux = float(_render_mask_image(model, source, amplitude, None).sum())
+    observed_change = changed_flux / baseline_flux - 1
+    assert observed_change > 0
+    if design_op.transmission.dtype == np.float64:
+        plain_mask = FocalPlaneMask(
+            design_op.transform, design_op.transmission * (1 + gain)
+        )
+        plain_model = eqx.tree_at(
+            lambda m: m.path.stage("focal_mask"),
+            model,
+            ChromaticTable((plain_mask,), (companion["wavelength_nm"],)),
+        )
+        plain_change = (
+            float(plain_model.image((source,)).data.sum()) / baseline_flux - 1
+        )
+        np.testing.assert_allclose(observed_change, plain_change, rtol=1e-10, atol=0)
+
+
+def test_mask_modes_reject_complex_design_before_sampling_basis(monkeypatch):
+    """Fails if a complex design reaches basis sampling or is accepted as real."""
+
+    class ComplexMask(eqx.Module):
+        design: BandLimitedRoundMask
+
+        def transmission(self, x_arcsec, y_arcsec):
+            return (1 + 1j) * self.design.transmission(x_arcsec, y_arcsec)
+
+    def unexpected_basis(*args, **kwargs):
+        pytest.fail("Tried to build a basis for a complex design transmission")
+
+    monkeypatch.setattr(nircam_module, "mask_basis", unexpected_basis)
+    inputs = _inputs()
+    inputs = dataclasses.replace(inputs, focal_mask=ComplexMask(inputs.focal_mask))
+    config = _config(mask_modes=MaskModes(half_width_arcsec=0.7))
+    with pytest.raises(ValueError, match=r"mask_modes.*real design transmission"):
+        build_nircam_band(config, inputs, _band())
+
+
+def test_mask_modes_require_mask_modes_type():
+    """Fails if a value of the wrong type survives configuration construction."""
+    with pytest.raises(ValueError, match=r"mask_modes.*MaskModes"):
+        _config(mask_modes="angular")
+
+
+@pytest.mark.parametrize("toggle", [False, "auto"])
+def test_mask_modes_require_present_focal_mask(toggle):
+    """Fails if the band ignores modes when the focal mask resolves to absent."""
+    inputs = _inputs()
+    if toggle == "auto":
+        inputs = dataclasses.replace(inputs, focal_mask=None)
+    config = _config(focal_mask=toggle, mask_modes=MaskModes(half_width_arcsec=0.7))
+    with pytest.raises(ValueError, match=r"mask_modes.*focal_mask"):
+        build_nircam_band(config, inputs, _band())
+
+
+@pytest.mark.parametrize(
+    ("toggle", "diagnostic"),
+    [
+        (False, r"mask_modes.*focal_mask"),
+        ("auto", r"mask_modes.*focal_mask"),
+        (True, r"config\.focal_mask is set but the inputs carry no focal mask"),
+    ],
+)
+def test_mask_modes_validate_focal_mask_before_missing_si_opd(toggle, diagnostic):
+    """Fails if per-node SI validation hides the missing focal-mask diagnostic."""
+    inputs = dataclasses.replace(_inputs(), focal_mask=None)
+    config = _config(focal_mask=toggle, mask_modes=MaskModes(half_width_arcsec=0.7))
+    with pytest.raises(ValueError, match=diagnostic):
+        build_nircam_band(config, inputs, _band(cube=None))
+
+
+def test_mask_modes_planned_amplitude_gradient_matches_unplanned(mask_band):
+    """Fails if the planned image drops or corrupts the shared amplitude gradient."""
+    config, inputs, band, modes = mask_band
+    plain, source = build_nircam_band(
+        dataclasses.replace(config, mask_modes=modes), inputs, band
+    )
+    planned = plain.plan()
+    amplitude, _ = _draw_mask_coefficients(plain.path.stage("focal_mask"))
+    weights = jnp.asarray(
+        np.random.default_rng(1).normal(size=(DET_NPIX * OVERSAMPLE,) * 2),
+        dtype=amplitude.dtype,
+    )
+
+    def scalar(coeffs, model):
+        return jnp.sum(weights * _render_mask_image(model, source, coeffs, None))
+
+    grad = jax.grad(scalar)
+    want, got = grad(amplitude, plain), grad(amplitude, planned)
+    peak = jnp.abs(want).max()
+    assert peak > 0
+    assert jnp.abs(got).max() > 0
+    np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(16 * NPUP, peak)))
