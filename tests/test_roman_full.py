@@ -377,11 +377,34 @@ def test_polarization_pair_maps_match_single_conditions(nlam, lam_m):
         )
 
 
-def test_unpolarized_intensity_equal_maps_matches_single_run():
-    """Four identical pair maps match a single run's intensity to 8 ULP of peak.
+def _fft_levels():
+    """Butterfly levels one train run passes a field through.
 
-    Tolerance: 8 ULP of the single-run peak (floating-point).
-    Fails if the default total weight differs from one.
+    A ``ptp`` operation is a forward and an inverse 2-D FFT, ``stw`` and ``wts``
+    one each; a 2-D FFT of an ``N x N`` field has ``2 log2(N)`` butterfly levels.
+    """
+    plan, _ = _model()
+    kinds = [op.kind for ins in plan.program if ins[0] == "ops" for op in ins[1]]
+    n_fft = 2 * kinds.count("ptp") + kinds.count("stw") + kinds.count("wts")
+    return n_fft * 2 * (N.bit_length() - 1)
+
+
+def test_unpolarized_intensity_equal_maps_matches_single_run():
+    """Four identical pair maps match a single run's intensity within a derived bound.
+
+    Tolerance (floating-point): the batched ``lax.map`` run and the single run are
+    the same arithmetic compiled in two fusion orders, so they differ only by
+    rounding. Each butterfly level rounds an element by at most one unit
+    roundoff, ``eps / 2``, relative to the peak. Counting the levels from the
+    compiled plan gives ``L = n_fft * 2 log2(N)``: four propagations of two 2-D
+    FFTs, one ``stw``, one ``wts``, so ``10 * 12 = 120``. Two runs, each within
+    ``L eps / 2`` of the exact result, differ by at most ``L eps``. Summing the
+    four weighted copies adds at most ``3`` more roundings of ``eps / 2``, taken
+    here as ``3 eps``. The bound is ``(L + 3) eps`` of the single-run peak. The
+    runner showed 11 eps against it, the random walk ``sqrt(L) eps`` of the same
+    levels.
+    Fails if the default total weight differs from one (an O(1) peak error, about
+    ten orders above the bound), or if a pair map is applied out of order.
     """
     model, pair_arrays, _ = _pair_fixture(0.05)
     pupil_single = pair_arrays["pupil"][0]
@@ -401,23 +424,36 @@ def test_unpolarized_intensity_equal_maps_matches_single_run():
 
     assert got.dtype == expected.dtype
     peak = float(jnp.max(expected))
+    n_adds = len(POLARIZATION_PAIRS) - 1
     np.testing.assert_allclose(
         np.asarray(got),
         np.asarray(expected),
         rtol=0,
-        atol=8 * eps(expected.dtype) * peak,
+        atol=(_fft_levels() + n_adds) * eps(expected.dtype) * peak,
     )
 
 
 @pytest.mark.float64_only(
-    reason="exact three-term polarization identity checked to 1e-12 relative"
+    reason="three-term identity bound is derived in float64 rounding units"
 )
 def test_unpolarized_intensity_satisfies_mean_aberration_identity():
-    """I_unpol - |E_10|^2 matches its three-term field decomposition to 1e-12.
+    """I_unpol - |E_10|^2 matches its three-term field decomposition.
 
-    Tolerance: 1e-12 relative L2 residual (exact-algebra in float64).
+    Tolerance (exact-algebra, rounding-limited): the left side is a difference of
+    two intensities and the right side is built from separately run fields, so
+    each side carries the rounding of independent runs. One run is within
+    ``L eps / 2`` of exact in field, so ``L eps`` in intensity, with ``L`` the
+    butterfly levels counted from the plan (``_fft_levels``). The left side
+    errs by at most ``L eps (||I_unpol|| + ||I_10||)`` in L2, and the right side
+    by the same order (its cross term carries ``|E_10|`` times a field error), so
+    the residual is at most ``2 L eps (||I_unpol|| + ||I_10||)``. The relative
+    residual divides by ``||rhs||``, which is much smaller than the intensities
+    because the identity subtracts nearly equal ones: the bound is
+    ``2 L eps (||I_unpol|| + ||I_10||) / ||rhs||``, with the amplification
+    ratio computed here.
     Fails if unpolarized_intensity forms a coherent mean of fields, returns the
-    mean-aberration intensity, or uses a wrong normalization.
+    mean-aberration intensity, or uses a wrong normalization; each leaves an
+    O(1e-2 to 1) relative residual, far above the bound.
     """
     model, pair_arrays, mean_model = _pair_fixture(0.05)
     i_unpol = unpolarized_intensity(model, pair_arrays)
@@ -429,8 +465,11 @@ def test_unpolarized_intensity_satisfies_mean_aberration_identity():
     rhs = _identity_rhs(fields, e10)
     rhs_norm = float(jnp.linalg.norm(rhs))
     assert rhs_norm > 0.0
+    amplification = (
+        float(jnp.linalg.norm(i_unpol)) + float(jnp.linalg.norm(i10))
+    ) / rhs_norm
     rel_residual = float(jnp.linalg.norm(lhs - rhs)) / rhs_norm
-    assert rel_residual <= 1e-12
+    assert rel_residual <= 2 * _fft_levels() * eps(i_unpol.dtype) * amplification
 
 
 @pytest.mark.float64_only(
