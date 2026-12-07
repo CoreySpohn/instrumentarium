@@ -87,6 +87,20 @@ Honesty about the boundary:
   propagation, thin masks and DMs, finite grids, the preflight rather than
   as-built optical design); it is not an independent model of the instrument.
 
+  For polarization aberrations, condition 10 reproduces the reference convention
+  in which the arithmetic mean of the four pair amplitude maps and the
+  arithmetic mean of the four pair phase maps drive a single scalar propagation.
+  That single run is the mean-aberration approximation rather than an
+  unpolarized detector image. The unpolarized image is the incoherent sum of the
+  four single-pair intensities, available through `unpolarized_intensity` with
+  default equal weights of one fourth for normalized runs. Pointwise, the
+  difference between the unpolarized intensity and the mean-aberration intensity
+  equals the mean squared deviation of the four pair fields from their coherent
+  mean, plus twice the real part of the conjugate mean-aberration field times
+  the difference between the coherent mean field and the mean-aberration field,
+  plus the squared magnitude of that field difference. The magnitude of this
+  difference on the Roman reference prescription has not been measured here.
+
 ## Reproducing
 
 The synthetic suite runs anywhere:

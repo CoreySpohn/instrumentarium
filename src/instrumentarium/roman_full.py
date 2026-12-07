@@ -32,13 +32,16 @@ their median) is an array like any other: it does not follow later changes to th
 DM heights.
 """
 
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import canonical
-from hwoutils.precision import complex_of, like, precision_of
+from hwoutils.leaves import canonical, is_traced
+from hwoutils.precision import complex_of, float_dtype, like, precision_of
+from jaxtyping import Array, ArrayLike
 from physicaloptix.elements import array_leaf, noll_zernike
 from physicaloptix.proper import (
     PilotBeam,
@@ -58,6 +61,7 @@ from physicaloptix.proper import (
 from instrumentarium.roman import dm_surface
 
 __all__ = [
+    "POLARIZATION_PAIRS",
     "PilotBeam",
     "RomanFull",
     "TrainPlan",
@@ -68,9 +72,14 @@ __all__ = [
     "plan_lens",
     "plan_propagate",
     "polarization_maps",
+    "polarization_pair_maps",
     "resample_map",
     "source_tilt",
+    "unpolarized_intensity",
 ]
+
+POLARIZATION_PAIRS: tuple[int, ...] = (-2, -1, 1, 2)
+_WEIGHT_SUM_TOL = 1e-12  # tol: algorithm, host sum-to-one check on four weights
 
 
 class TrainPlan(NamedTuple):
@@ -330,6 +339,9 @@ def _polab(zamp_array, zpha_array, lam_m, pupil_diam_pix, condition):
 def polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, condition):
     """Primary-plane polarization amplitude and phase (m) for one aberration condition.
 
+    Condition 10 is the mean-aberration approximation of the reference;
+    :func:`unpolarized_intensity` computes the unpolarized image.
+
     Args:
         zamp: Tabulated amplitude Zernike coefficients ``[dir_out, dir_in, nlam,
             22]`` (``nlam`` 6 or 11, 450-950 nm).
@@ -354,3 +366,129 @@ def polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, condition):
         pha = (maps[0][1] + maps[1][1] + maps[2][1] + maps[3][1]) / 4
         return amp, pha
     raise ValueError(f"unsupported polarization condition {condition}")
+
+
+def polarization_pair_maps(zamp, zpha, lam_m, pupil_diam_pix) -> tuple[Array, Array]:
+    """Primary-plane amplitude and phase (m) stacked over ``POLARIZATION_PAIRS``.
+
+    Args:
+        zamp: Tabulated amplitude Zernike coefficients ``[dir_out, dir_in, nlam,
+            22]`` (``nlam`` 6 or 11, 450-950 nm).
+        zpha: Tabulated phase coefficients (m), same layout.
+        lam_m: Wavelength.
+        pupil_diam_pix: Pupil diameter in samples.
+
+    Returns:
+        ``(amp, pha_m)`` JAX arrays of shape ``(4, n, n)`` on an even grid of
+        about 1.1 pupil diameters. Slice ``c`` equals
+        ``polarization_maps(zamp, zpha, lam_m, pupil_diam_pix,
+        POLARIZATION_PAIRS[c])``.
+
+    Raises:
+        ValueError: For a wavelength outside the table.
+    """
+    maps = [
+        _polab(zamp, zpha, lam_m, pupil_diam_pix, cond) for cond in POLARIZATION_PAIRS
+    ]
+    dtype = float_dtype()
+    amps = jnp.asarray(np.stack([amp for amp, _ in maps]), dtype=dtype)
+    phas = jnp.asarray(np.stack([pha for _, pha in maps]), dtype=dtype)
+    return amps, phas
+
+
+def unpolarized_intensity(
+    model: RomanFull,
+    pair_arrays: Mapping[str, ArrayLike],
+    *,
+    image: Callable[[Array], Array] | None = None,
+    weights: Sequence[float] | ArrayLike | None = None,
+) -> Array:
+    """Weighted incoherent sum of intensities over the four polarization pairs.
+
+    The four forward propagations run one at a time through ``jax.lax.map``,
+    updating each pair's leaves with ``eqx.tree_at``. The default weights of
+    ``1/4`` each assume each pair run is normalized to unit full-beam energy
+    (for example via a ``("normalize",)`` step in the train); otherwise pass
+    explicit ``weights``. Selecting one output polarization component in
+    ``POLARIZATION_PAIRS`` order ``(-2, -1, 1, 2)`` uses ``(0, 1/2, 1/2, 0)`` or
+    ``(1/2, 0, 0, 1/2)``.
+
+    Args:
+        model: Compiled :class:`RomanFull` train.
+        pair_arrays: Mapping from keys in ``model.arrays`` to stacked arrays of
+            shape ``(4,) + model.arrays[key].shape``, one slice per pair in
+            ``POLARIZATION_PAIRS`` order.
+        image: Optional callable mapping the train's ``"end"`` field to the
+            detector field. When ``None``, the ``"end"`` field is used directly.
+        weights: Four concrete nonnegative weights summing to one within
+            ``1e-12``, or ``None`` for equal ``1/4`` weights.
+
+    Returns:
+        Real detector intensity array at the model's floating precision.
+
+    Raises:
+        ValueError: If a key of ``pair_arrays`` is not in ``model.arrays``, if a
+            stack shape does not match ``(4,) + model.arrays[key].shape``, or if
+            ``weights`` is traced, complex, not of length four, negative,
+            non-finite, or does not sum to one within ``1e-12``.
+    """
+    n_pairs = len(POLARIZATION_PAIRS)
+    keys = tuple(pair_arrays)
+    stacks = []
+    for key in keys:
+        if key not in model.arrays:
+            raise ValueError(f"pair_arrays key {key!r} is not in model.arrays")
+        stack = like(pair_arrays[key], model.arrays)
+        expected_shape = (n_pairs, *model.arrays[key].shape)
+        if stack.shape != expected_shape:
+            raise ValueError(
+                f"pair_arrays[{key!r}] must have shape {expected_shape}, "
+                f"got {stack.shape}"
+            )
+        stacks.append(stack)
+
+    if weights is None:
+        host_weights = np.full(n_pairs, 1.0 / n_pairs, dtype=np.float64)
+    else:
+        if any(is_traced(leaf) for leaf in jax.tree.leaves(weights)):
+            raise ValueError("weights must be concrete host values")
+        raw_weights = np.asarray(weights)
+        if np.iscomplexobj(raw_weights):
+            raise ValueError("weights must be real")
+        host_weights = np.asarray(raw_weights, dtype=np.float64)
+        if host_weights.shape != (n_pairs,):
+            raise ValueError(
+                f"weights must have shape ({n_pairs},), got {host_weights.shape}"
+            )
+        if not np.all(np.isfinite(host_weights)) or np.any(host_weights < 0.0):
+            raise ValueError("weights must be finite and nonnegative")
+        weight_sum = float(np.sum(host_weights))
+        if abs(weight_sum - 1.0) > _WEIGHT_SUM_TOL:
+            raise ValueError(
+                f"weights must sum to 1 within {_WEIGHT_SUM_TOL}, got {weight_sum}"
+            )
+
+    weight_array = like(host_weights, model.arrays)
+    stack_tuple = tuple(stacks)
+
+    def pair_intensity(item):
+        weight, slices = item
+        if keys:
+            pair_model = eqx.tree_at(
+                lambda m: tuple(m.arrays[k] for k in keys),
+                model,
+                slices,
+            )
+        else:
+            pair_model = model
+        field = pair_model()["end"]
+        if image is not None:
+            field = like(image(field), weight)
+        intensity = (
+            jnp.real(field) ** 2 + jnp.imag(field) ** 2
+            if jnp.iscomplexobj(field)
+            else field**2
+        )
+        return weight * intensity
+
+    return jnp.sum(jax.lax.map(pair_intensity, (weight_array, stack_tuple)), axis=0)
