@@ -246,6 +246,25 @@ class _Bundle:
         return _BundleFile(entry, digest, header, data, extra)
 
 
+def _stage_names(names):
+    """Convert ``free_stages`` to a tuple of names, refusing a bare string.
+
+    Args:
+        names: An iterable of stage names.
+
+    Returns:
+        The names as a tuple.
+
+    Raises:
+        ValueError: ``names`` is a string, which would split into characters.
+    """
+    if isinstance(names, str):
+        raise ValueError(
+            f"free_stages is a sequence of stage names, not a string, got {names!r}"
+        )
+    return tuple(names)
+
+
 class NIRCamConfig(eqx.Module):
     """What to compute: wavelength, source position, stages and sampling.
 
@@ -309,10 +328,19 @@ class NIRCamConfig(eqx.Module):
     mask_transform: str = eqx.field(static=True, default="auto")
     planned: bool = eqx.field(static=True, default=True)
     lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
-    free_stages: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
+    free_stages: tuple[str, ...] = eqx.field(
+        static=True, default=(), converter=_stage_names
+    )
 
     def __check_init__(self):
         """Reject non-physical values at construction."""
+        if not self.planned and (
+            self.lyot_max_shift_px is not None or self.free_stages
+        ):
+            raise ValueError(
+                "lyot_max_shift_px and free_stages configure the plan, which "
+                "planned=False does not make"
+            )
         if self.lyot_max_shift_px is not None and (
             not self.lyot_max_shift_px >= 0 or not self.lyot_stop
         ):
@@ -1391,6 +1419,11 @@ def build_nircam_band(config, inputs, band):
         source_parity=(1, -1),
     )
     if config.planned:
+        if config.lyot_max_shift_px is not None and "lyot_stop" not in first:
+            raise ValueError(
+                "lyot_max_shift_px is set but lyot_stop resolves to absent: the "
+                "inputs carry no Lyot stop, so there is nothing to bound"
+            )
         model = model.plan(
             PlanDomain(shift_bound_px=config.lyot_max_shift_px, free=config.free_stages)
         )

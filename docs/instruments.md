@@ -157,7 +157,16 @@ on the full band and the MFT on a narrower window, `"mft"` forces the MFT, and
 `NIRCamConfig.free_stages` lists the stage names a fit will vary (for example
 `("focal_mask",)` or `("lyot_stop",)`). The builder passes them to
 `PlanDomain(free=...)` so the physicaloptix planner leaves those stages unrewritten; a
-stage that is varied but not listed trips the planner's guard. It defaults to empty.
+stage that is varied but not listed trips the planner's guard. It defaults to empty, and
+a bare string is refused.
+
+`NIRCamConfig.planned` (default `True`) makes the builder return the planned model;
+`lyot_max_shift_px` is the largest rigid Lyot-stop shift in pupil samples (it lets the
+plan window the science transform to the stop box grown by `ceil(bound)` samples and needs
+a Lyot stop that is present once `"auto"` resolves). `lyot_max_shift_px` and
+`free_stages` configure the plan, so `planned=False` with either one raises. A planned
+model can be planned again with different `free` stages, for example
+`model.plan(PlanDomain(bound, free=("lyot_stop",)))`.
 
 ## The prescription bundle
 

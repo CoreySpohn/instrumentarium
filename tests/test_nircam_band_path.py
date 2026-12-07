@@ -470,19 +470,31 @@ class TestPlan:
             assert 0 < len(expected) < values.shape[0]
 
     def test_window_is_the_stop_grown_by_the_bilinear_spread(self):
-        """The science MFT is windowed to the stop grown by ``ceil(bound)``."""
+        """The science MFT window is the intersection of the pupil box and the Lyot stop
+        box grown by ``ceil(bound)``, clipped to the grid."""
         inputs = _inputs()
         model, _ = build_nircam_band(_config(planned=False), inputs, _band())
         planned = model.plan(PlanDomain(1.2))
-        stop = np.asarray(inputs.lyot_amplitude) != 0
-        rows, cols = (np.flatnonzero(stop.any(axis=a)) for a in (1, 0))
-        within = [
-            (max(rows[0] - 2, 0), min(rows[-1] + 3, NPUP)),
-            (max(cols[0] - 2, 0), min(cols[-1] + 3, NPUP)),
-        ]
+
+        def box(values, grow):
+            rows, cols = (
+                np.flatnonzero((np.asarray(values) != 0).any(axis=a)) for a in (1, 0)
+            )
+            return [
+                (max(axis[0] - grow, 0), min(axis[-1] + 1 + grow, NPUP))
+                for axis in (rows, cols)
+            ]
+
+        expected = tuple(
+            (max(a0, b0), min(a1, b1))
+            for (a0, a1), (b0, b1) in zip(
+                box(inputs.pupil_amplitude, 0),
+                box(inputs.lyot_amplitude, 2),
+                strict=True,
+            )
+        )
         for science in planned.path.stage("science_focal").ops:
-            for (lo, hi), (w0, w1) in zip(within, science.window, strict=True):
-                assert lo <= w0 and w1 <= hi
+            assert science.window == expected
         unbounded = model.plan()
         assert all(
             op.window == ((0, NPUP), (0, NPUP))
@@ -508,5 +520,70 @@ class TestPlan:
         monkeypatch.setattr(base_module, "shift_image", counting)
         other = PointSource(jnp.asarray([-0.2, 0.1]), flux=jnp.asarray(0.5))
         shifted = _shifted(model, (0.7, -0.3))
-        jax.make_jaxpr(lambda m: m.plan().image((source, other)).data)(shifted)
+        planned = shifted.plan(PlanDomain(2.0))
+        assert planned.path.stage("lyot_stop").box is not None
+        jax.make_jaxpr(lambda m: m.image((source, other)).data)(planned)
         assert len(calls) == 1
+
+    def test_a_built_band_can_be_replanned_with_its_stages_declared_free(self):
+        """Following the guard's advice on the default planned model works: the second
+        plan clears the row plans and the stop box that the first one set, so both
+        transmissions differentiate to the unplanned gradient."""
+        plain, source = build_nircam_band(_config(planned=False), _inputs(), _band())
+        built, _ = build_nircam_band(_config(lyot_max_shift_px=2.0), _inputs(), _band())
+        again = built.plan(PlanDomain(2.0, free=("focal_mask", "lyot_stop")))
+        assert all(op.row_plan is None for op in again.path.stage("focal_mask").ops)
+        assert again.path.stage("lyot_stop").box is None
+        shape = plain.image((source,)).data.shape
+        weight = jnp.asarray(np.random.default_rng(3).normal(size=shape))
+
+        def grad(model):
+            def loss(stop):
+                moved = eqx.tree_at(
+                    lambda m: m.path.stage("lyot_stop").transmission, model, stop
+                )
+                return jnp.sum(weight * moved.image((source,)).data)
+
+            return jax.grad(loss)(plain.path.stage("lyot_stop").transmission + 0.1)
+
+        want = grad(plain)
+        np.testing.assert_allclose(
+            grad(again),
+            want,
+            rtol=0,
+            atol=float(ulps(16 * NPUP, jnp.abs(want).max())),
+        )
+
+
+class TestConfigValidation:
+    """Fails if an option that cannot take effect is accepted."""
+
+    def test_a_shift_bound_needs_a_lyot_stop_that_resolves_to_present(self):
+        """``lyot_stop="auto"`` with inputs that carry no stop applies none, so a shift
+        bound has nothing to bound and the builder refuses it."""
+        no_stop = dataclasses.replace(_inputs(), lyot_amplitude=None)
+        config = _config(lyot_stop="auto", lyot_max_shift_px=2.0)
+        with pytest.raises(ValueError, match="lyot_max_shift_px"):
+            build_nircam_band(config, no_stop, _band())
+        build_nircam_band(
+            dataclasses.replace(config, lyot_max_shift_px=None), no_stop, _band()
+        )
+
+    def test_free_stages_is_a_tuple_of_names_and_not_a_string(self):
+        """A list becomes a tuple, and a bare string would split into characters."""
+        assert _config(free_stages=["lyot_stop"]).free_stages == ("lyot_stop",)
+        with pytest.raises(ValueError, match="not a string"):
+            _config(free_stages="lyot_stop")
+
+    @pytest.mark.parametrize(
+        "option", [{"lyot_max_shift_px": 2.0}, {"free_stages": ("lyot_stop",)}]
+    )
+    def test_planning_options_need_planned(self, option):
+        """``planned=False`` makes no plan, so a plan option has no effect and is
+        refused.
+
+        Args:
+            option: A plan option set with ``planned=False``.
+        """
+        with pytest.raises(ValueError, match="planned"):
+            _config(planned=False, **option)
