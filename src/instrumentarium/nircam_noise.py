@@ -18,8 +18,9 @@ from optixstuff import (
     Observation,
     RampPlan,
     ZeroPoint,
+    moment_rate,
+    per_pixel_rate,
 )
-from optixstuff.detector import _moment_total, _per_pixel_rate
 from optixstuff.status import INFEASIBLE_RATE
 
 __all__ = []
@@ -354,9 +355,9 @@ class NIRCamPipelineDetector(AbstractDetector):
             raise ValueError("rates must be per pixel")
         # Components are summed at the scoring precision, as log_prob does.
         if sampling:
-            image = _per_pixel_rate(rates, dtype=float_dtype())
+            image = per_pixel_rate(rates, dtype=float_dtype())
         else:
-            image = _moment_total(rates, dtype=float_dtype())
+            image = moment_rate(rates, dtype=float_dtype())
         if image.ndim not in (1, 3):
             raise ValueError("rates must broadcast to (band, ny, nx)")
         return jnp.broadcast_to(
