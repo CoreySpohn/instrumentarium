@@ -22,7 +22,9 @@ import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optixstuff as ox
 import pytest
+import scipy.signal
 import scipy.special
 from hwoutils.constants import two_pi
 from hwoutils.conversions import lambda_d_to_arcsec
@@ -41,7 +43,7 @@ from physicaloptix.elements import (
 from physicaloptix.elements import base as base_module
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
-from physicaloptix.sources import PointSource
+from physicaloptix.sources import PointSource, integrate_detector_pixels
 from physicaloptix.transforms import WindowedFraunhofer
 from scipy.interpolate import BSpline
 from test_band_oracle import nircam_band_image
@@ -50,8 +52,10 @@ from instrumentarium import (
     NIRCamBand,
     NIRCamConfig,
     NIRCamInputs,
+    NIRCamPixelResponse,
     build_nircam,
     build_nircam_band,
+    nircam_detector_rates,
 )
 from instrumentarium import nircam as nircam_module
 
@@ -1117,3 +1121,185 @@ def test_mask_modes_planned_amplitude_gradient_matches_unplanned(mask_band):
     assert peak > 0
     assert jnp.abs(got).max() > 0
     np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(16 * NPUP, peak)))
+
+
+# NIRCam pixel response (public sources, see NIRCamPixelResponse.from_detector).
+# JWST CRDS jwst_nircam_ipc_0028.fits (NRCALONG): deconvolution taps read from the
+# file: centre 1.0273402929, edge -0.0065365410, corner -0.00029853315.
+# Absolute anchor: the coupling kernel is the unit-sum crop of its inverse.
+NRCALONG_COUPLING = {"centre": 0.973736, "edge": 6.20395e-3, "corner": 3.6198e-4}
+# The in-flight kernel of the same detector in STPSF 2.2.0 (KERNEL_IPC_CUBE.fits)
+# has edge taps of 5.972e-3: the ground kernel above sits within 10 percent.
+STPSF_NRCALONG_EDGE = 5.972e-3
+DETECTORS = (
+    "NRCA1", "NRCA2", "NRCA3", "NRCA4", "NRCALONG",
+    "NRCB1", "NRCB2", "NRCB3", "NRCB4", "NRCBLONG",
+)  # fmt: skip
+
+
+def test_nircam_coupling_kernel_matches_the_reference_file_values():
+    """Fails if the CRDS taps are mis-transcribed, mis-inverted or not unit-sum.
+
+    The record holds the unit-sum inverse of the file's deconvolution kernel; the
+    literal taps are the inverse worked from the file values (rtol 1e-4, the
+    float32 lane).
+    """
+    response = NIRCamPixelResponse.from_detector("NRCALONG")
+    taps = np.asarray(response.ipc_kernel, dtype=float)
+    want = NRCALONG_COUPLING
+    np.testing.assert_allclose(taps[1, 1], want["centre"], rtol=1e-4)
+    np.testing.assert_allclose(
+        taps[[0, 1, 1, 2], [1, 0, 2, 1]], want["edge"], rtol=1e-4
+    )
+    np.testing.assert_allclose(
+        taps[[0, 0, 2, 2], [0, 2, 0, 2]], want["corner"], rtol=1e-4
+    )
+    np.testing.assert_allclose(taps.sum(), 1.0, rtol=0, atol=1e-6)
+    assert abs(taps[0, 1] - STPSF_NRCALONG_EDGE) < 0.1 * STPSF_NRCALONG_EDGE
+    assert response.provenance["ipc_file"] == "jwst_nircam_ipc_0028.fits"
+
+
+@pytest.mark.parametrize("detector", DETECTORS)
+def test_nircam_coupling_kernel_inverts_the_recorded_deconvolution(detector):
+    """Fails if a detector's record is not the inverse of its provenance taps.
+
+    Coupling then deconvolving gives a delta to the charge the 3 by 3 crop dropped
+    (recorded in the provenance) and the float32 rounding of the taps.
+    """
+    response = NIRCamPixelResponse.from_detector(detector)
+    record = response.provenance
+    centre = record["ipc_deconvolution_centre"]
+    edge = record["ipc_deconvolution_edge"]
+    corner = record["ipc_deconvolution_corner"]
+    deconvolution = np.array(
+        [[corner, edge, corner], [edge, centre, edge], [corner, edge, corner]]
+    )
+    taps = np.asarray(response.ipc_kernel, dtype=float)
+    np.testing.assert_allclose(taps.sum(), 1.0, rtol=0, atol=1e-6)
+    assert taps.min() > 0.0
+    product = scipy.signal.convolve2d(taps, deconvolution)
+    delta = np.zeros((5, 5))
+    delta[2, 2] = 1.0
+    bound = 3 * record["ipc_dropped_fraction"] + 1e-6
+    assert np.abs(product - delta).max() < bound
+    assert record["ipc_pedigree"] == "GROUND"
+
+
+def test_nircam_response_refuses_an_unknown_detector():
+    """Fails if a name outside the ten CRDS detectors builds a record."""
+    with pytest.raises(ValueError, match="NRCA9"):
+        NIRCamPixelResponse.from_detector("NRCA9")
+
+
+def _selected(response):
+    telescope = ox.Telescope(
+        ox.SimplePupil(circumscribed_diameter_m=DIAMETER_M, collecting_area_m2=25.0)
+    )
+    detector = ox.Detector(
+        pixel_scale_arcsec=SCALE,
+        shape=(DET_NPIX, DET_NPIX),
+        qe=0.9,
+        pixel_response=response,
+    )
+    return ox.Observatory(
+        telescope, (ox.Instrument("nircam", detector=detector),)
+    ).select("nircam")
+
+
+BANDPASS = ox.Band(3000.0, 3600.0)
+RATE_E_PER_S = 1000.0
+POST = ox.PostProcessing(0.1, 0.2, background_variance_factor=2.0)
+
+
+def _framed(response, **extra):
+    return nircam_detector_rates(
+        _config(),
+        _inputs(),
+        _band(),
+        _selected(response),
+        electron_rate=RATE_E_PER_S,
+        bandpass=BANDPASS,
+        **extra,
+    )
+
+
+def test_installed_pixel_response_changes_the_framed_image_and_tags_it():
+    """Fails if the render path skips the sub-pixel kernel or the coupling.
+
+    Against the plain pixel sum, the coupling-only result is the zero-padded
+    correlation with the record's taps, the diffusion-only result is the pixel
+    integral with the record's sub-pixel kernel, and the full result differs
+    from both; each carries the detector-frame tag. Tolerance: 1e-5 of the peak,
+    above float32 round-off of a 9 by 9 sum.
+    """
+    plain = _framed(None)
+    assert plain.frame == "detector"
+    peak = float(np.abs(plain.planet).max())
+    assert peak > 0.0
+    atol = 1e-5 * peak
+
+    coupled_only = NIRCamPixelResponse.from_detector("NRCALONG", diffusion=False)
+    coupled = _framed(coupled_only)
+    taps = np.asarray(coupled_only.ipc_kernel, dtype=float)
+    want = scipy.signal.correlate2d(
+        np.asarray(plain.planet[0], dtype=float), taps, "same"
+    )
+    assert coupled.frame == "detector"
+    np.testing.assert_allclose(np.asarray(coupled.planet[0]), want, rtol=0, atol=atol)
+
+    full = NIRCamPixelResponse.from_detector("NRCALONG")
+    diffused_only = NIRCamPixelResponse(diffusion_sigma_px=full.diffusion_sigma_px)
+    diffused = _framed(diffused_only)
+    model, source = build_nircam_band(_config(), _inputs(), _band())
+    kernel = full.subpixel_kernel(OVERSAMPLE)
+    direct = integrate_detector_pixels(
+        model.image((source,)), OVERSAMPLE, kernel=kernel
+    )
+    np.testing.assert_allclose(
+        np.asarray(diffused.planet[0]),
+        RATE_E_PER_S * np.asarray(direct.data),
+        rtol=0,
+        atol=atol,
+    )
+    assert (
+        np.abs(np.asarray(diffused.planet) - np.asarray(plain.planet)).max()
+        > 1e-3 * peak
+    )
+
+    both = _framed(full)
+    assert both.frame == "detector"
+    assert (
+        np.abs(np.asarray(both.planet) - np.asarray(coupled.planet)).max() > 1e-3 * peak
+    )
+    assert (
+        np.abs(np.asarray(both.planet) - np.asarray(diffused.planet)).max()
+        > 1e-4 * peak
+    )
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_raw_electrons_are_refused_only_when_a_response_is_installed(installed):
+    """Fails if the calculator scores raw electrons past an installed response.
+
+    A raw record skips the response, so the calculator refuses it exactly when one
+    is installed; the framed record of the same image is accepted.
+    """
+    response = NIRCamPixelResponse.from_detector("NRCALONG") if installed else None
+    selected = _selected(response)
+    framed = _framed(response)
+    raw = ox.Rates((BANDPASS,), "electron", planet=framed.planet)
+    assert raw.frame == "raw"
+    if installed:
+        with pytest.raises(ValueError, match="raw electron rates"):
+            ox.snr(raw, selected, 3600.0, frame_time_s=100.0, post_processing=POST)
+    else:
+        assert np.isfinite(
+            np.asarray(
+                ox.snr(raw, selected, 3600.0, frame_time_s=100.0, post_processing=POST)
+            )
+        ).all()
+    assert np.isfinite(
+        np.asarray(
+            ox.snr(framed, selected, 3600.0, frame_time_s=100.0, post_processing=POST)
+        )
+    ).all()
