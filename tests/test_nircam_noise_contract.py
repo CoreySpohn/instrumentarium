@@ -1,0 +1,325 @@
+"""Public detector capabilities, normalization, masks and domain walls."""
+
+import inspect
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optixstuff as ox
+import pytest
+from hwoutils.epoch import Epoch
+from hwoutils.precision import PrecisionError
+from hwoutils.provenance import build_stamps, stamp_tree
+
+import instrumentarium
+
+BANDS = (ox.Band(4200, 4600),)
+PRODUCT = dict(product_level="cal", readout_pattern="RAPID", resampled=False)
+CONVERSION = stamp_tree(("MJy/sr", np.array(2.0)))
+FLOAT64 = pytest.mark.float64_only(reason="bound detector likelihoods require float64")
+
+
+def _classes(base):
+    for cls in base.__subclasses__():
+        if (
+            not inspect.isabstract(cls)
+            and cls.__module__.split(".")[0] == "instrumentarium"
+        ):
+            yield cls
+        yield from _classes(cls)
+
+
+def make_detector(shape=(2, 3), **changes):
+    (cls,) = _classes(ox.AbstractDetector)
+    parameters = dict(
+        variance_floor_e2_per_s2=0.75,
+        variance_slope_e_per_s=0.5,
+        row_rms_e_per_s=0.875,
+        column_rms_e_per_s=0.625,
+        readout_pattern=PRODUCT["readout_pattern"],
+        product_level=PRODUCT["product_level"],
+        built_at=build_stamps(zero_point_conversion=CONVERSION),
+    )
+    return cls(pixel_scale_arcsec=0.063, shape=shape, **(parameters | changes))
+
+
+def rates(values, **kwargs):
+    return ox.Rates(BANDS, "electron", planet=jnp.asarray(values), **kwargs)
+
+
+def measurement(det, values, plan, *, facts=None, valid=None, **kwargs):
+    image = ox.Image(
+        jnp.asarray(values), det.grid, ("band",), ox.Measure.integral(), det.observable
+    )
+    exposure = ox.Exposure(
+        0.0, ox.Pointing(0.0), plan, epoch=Epoch(), instrument="NIRCam", bands=BANDS
+    )
+    return ox.ExposureData(
+        image,
+        exposure,
+        valid=valid,
+        built_at=build_stamps(**(PRODUCT if facts is None else facts)),
+        **kwargs,
+    )
+
+
+def test_documented_heads():
+    classes = list(_classes(ox.AbstractDetector))
+    assert len(classes) == 1
+    (cls,) = classes
+    assert cls.__module__ == "instrumentarium.nircam_noise"
+    assert cls.__name__ in instrumentarium.__all__
+    assert getattr(instrumentarium, cls.__name__) is cls
+    assert (cls.observable, cls.law, cls.plan_type, cls.variance_sources) == (
+        "electron/s",
+        "exact",
+        ox.RampPlan,
+        ("model",),
+    )
+    assert (
+        cls.pixels_independent,
+        cls.aperture_reducible,
+        cls.count_law,
+        cls.has_information,
+        cls.has_factor,
+    ) == (False, False, False, True, False)
+
+
+@FLOAT64
+def test_bound_capabilities():
+    det = make_detector()
+    plan = ox.RampPlan(1.0, 2, 3)
+    data = measurement(
+        det, np.ones((1, *det.shape)), plan, variance=np.full((1, *det.shape), 99.0)
+    )
+    obs = det.bind(data, plan)
+    rate = rates(obs.observed)
+    assert obs.observable == det.observable and obs.variance_source == "model"
+    assert obs.variance is None and np.all(data.variance == 99)
+    assert obs.valid.dtype == np.bool_ and obs.observed.dtype == np.float64
+    for value in (
+        *det.mean_and_variance(rate, plan),
+        det.draw(jax.random.key(3900), rate, plan),
+    ):
+        assert value.shape == obs.observed.shape and np.all(np.isfinite(value))
+    score, status = eqx.filter_jit(lambda d, o, r: (d.log_prob(o, r), d.status(o, r)))(
+        det, obs, rate
+    )
+    assert score.shape == status.shape == ()
+    assert score.dtype == np.float64 and np.isfinite(score)
+    assert status.dtype == np.int32 and status == 0
+    info = det.information(obs, rate)
+    assert isinstance(info, ox.AbstractInformation)
+    assert all(x.shape == obs.valid.shape for x in info.product(obs.observed))
+    with pytest.raises(NotImplementedError):
+        info.factor(obs.observed)
+    with pytest.raises(NotImplementedError):
+        det.pixel_log_prob(obs, rate)
+
+
+def test_model_variance_source():
+    det = make_detector()
+    plan = ox.RampPlan(1.0, 2, 1)
+    rate = rates(jnp.ones((1, *det.shape)))
+    with pytest.raises(ValueError, match="variance"):
+        det.mean_and_variance(rate, plan, variance=1.0)
+    with pytest.raises(ValueError, match="variance"):
+        det.draw(jax.random.key(0), rate, plan, variance=1.0)
+
+
+@FLOAT64
+def test_normalization(record_property):
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 3, 2)
+    obs = det.bind(measurement(det, [[[2.0]]], plan), plan)
+    rate = rates([[[1.0]]])
+    mean, var = [x.item() for x in det.mean_and_variance(rate, plan)]
+    density = jax.jit(
+        jax.vmap(
+            lambda y: jnp.exp(
+                det.log_prob(replace(obs, observed=y.reshape(1, 1, 1)), rate)
+            )
+        )
+    )
+    errors = []
+    for n in (1025, 2049):
+        grid = np.linspace(mean - 12 * np.sqrt(var), mean + 12 * np.sqrt(var), n)
+        errors.append(abs(np.trapezoid(density(grid), grid) - 1))
+    assert max(errors) <= 1e-12
+    record_property("normalization_error", max(errors))
+    print("normalization error", max(errors))
+
+
+@FLOAT64
+def test_masked_nan_empty_and_bright_wall():
+    det = make_detector((1, 3))
+    plan = ox.RampPlan(1.0, 2, 2)
+    obs = det.bind(
+        measurement(det, [[[2.0, np.nan, 3.0]]], plan, valid=[[[True, False, True]]]),
+        plan,
+    )
+    assert obs.observed[0, 0, 1] == 0
+    dirty = replace(obs, observed=obs.observed.at[0, 0, 1].set(jnp.nan))
+    clean = jnp.array([[[0.25, 0.0, 1.5]]])
+    masked = clean.at[0, 0, 1].set(jnp.nan)
+    score = jax.jit(jax.value_and_grad(lambda x, o: det.log_prob(o, rates(x))))
+    value, grad = score(masked, dirty)
+    expected, expected_grad = score(clean, obs)
+    assert np.isfinite(value) and np.all(np.isfinite(grad))
+    np.testing.assert_array_equal(value, expected)
+    np.testing.assert_array_equal(grad, expected_grad)
+    assert grad[0, 0, 1] == 0
+    empty = replace(dirty, valid=jnp.zeros_like(obs.valid))
+    value, grad = score(masked, empty)
+    assert value == 0
+    np.testing.assert_array_equal(grad, jnp.zeros_like(grad))
+    for bright in (0.0, 1e12):
+        rate = rates([[[-1e-3, bright, 1.5]]])
+        assert det.status(obs, rate) == ox.INFEASIBLE_RATE
+        assert det.log_prob(obs, rate) == -np.inf
+
+
+@FLOAT64
+def test_transformed_walls():
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 2, 1)
+    obs = det.bind(measurement(det, [[[1.0]]], plan), plan)
+
+    def lane(x, floor, upstream):
+        d = eqx.tree_at(lambda t: t.variance_floor_e2_per_s2, det, floor)
+
+        def score(v):
+            r = rates(v.reshape(1, 1, 1), status=upstream)
+            return d.log_prob(obs, r), d.status(obs, r)
+
+        return jax.value_and_grad(score, has_aux=True)(x)
+
+    (values, words), grads = jax.jit(jax.vmap(lane))(
+        jnp.array([1.0, -1.0, 0.0, 0.0, 2.0, 1.0]),
+        jnp.array([1.0, 1.0, 0.0, -1.0, 1.0, 1.0]),
+        jnp.array([0, 0, 0, 0, 0, ox.OUT_OF_LINEAR_RANGE], dtype=jnp.int32),
+    )
+    np.testing.assert_array_equal(
+        words,
+        [
+            0,
+            ox.INFEASIBLE_RATE,
+            ox.INFEASIBLE_RATE,
+            ox.INFEASIBLE_RATE,
+            0,
+            ox.OUT_OF_LINEAR_RANGE,
+        ],
+    )
+    good = words == 0
+    assert np.all(np.isfinite(values[good])) and np.all(np.isfinite(grads[good]))
+    assert np.all(np.isneginf(values[~good])) and np.all(grads[~good] == 0)
+
+
+@FLOAT64
+def test_binding_refusals():
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 2, 1)
+    data = measurement(det, [[[0.0]]], plan)
+    with pytest.raises(ValueError, match="plan"):
+        det.bind(data, ox.FramePlan(1.0, 2))
+    with pytest.raises(ValueError, match="variance_source"):
+        det.bind(data, plan, variance_source="delivered")
+    with pytest.raises(ValueError, match="n_integrations"):
+        det.bind(data, ox.RampPlan(1.0, 2, 0))
+    with pytest.raises(ValueError, match="offset"):
+        det.bind(data, plan, pedestal=1.0)
+    with pytest.raises(ValueError, match="variance"):
+        measurement(
+            det,
+            [[[0.0]]],
+            plan,
+            variance=replace(data.image, quantity="standard_deviation"),
+        )
+    for field, value in (
+        ("readout_pattern", "DEEP8"),
+        ("product_level", "rate"),
+        ("resampled", True),
+    ):
+        for facts in (
+            PRODUCT | {field: value},
+            {k: v for k, v in PRODUCT.items() if k != field},
+        ):
+            with pytest.raises(ValueError, match=field):
+                det.bind(measurement(det, [[[0.0]]], plan, facts=facts), plan)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("variance_floor_e2_per_s2", 0.0),
+        ("variance_floor_e2_per_s2", -1.0),
+        ("variance_slope_e_per_s", -1.0),
+        ("row_rms_e_per_s", np.nan),
+        ("column_rms_e_per_s", -1.0),
+        ("built_at", ()),
+    ],
+)
+def test_calibration_fields(field, value):
+    with pytest.raises(ValueError, match=field):
+        make_detector(**{field: value})
+
+
+@pytest.mark.float32_only(reason="checks the binding precision guard")
+def test_binding_precision():
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 2, 1)
+    with pytest.raises(PrecisionError):
+        det.bind(measurement(det, [[[0.0]]], plan), plan)
+
+
+@FLOAT64
+def test_calibration_conversion():
+    """A new gain invalidates calibration even with the same optical provenance."""
+    plan = ox.RampPlan(1.0, 2, 1)
+    point = ox.ZeroPoint.build(
+        band=BANDS[0],
+        aperture=ox.ReferenceAperture(
+            kind="infinite",
+            radius_arcsec=None,
+            annulus_arcsec=None,
+            configuration="native",
+        ),
+        nodes_nm=jnp.array([4200.0, 4400.0, 4600.0]),
+        weights_nm=jnp.array([1.0, 1.0, 1.0]),
+        response=jnp.ones(3),
+        reference_node_fractions=jnp.ones(3),
+        pixel_solid_angle_sr=1.0e-13,
+        photmjsr=4.0,
+        gain=2.0,
+    )
+    det = make_detector(
+        (1, 1), built_at=build_stamps(zero_point_conversion=point.conversion_digest())
+    )
+    native = measurement(det, [[[2.0]]], plan)
+    delivered = ox.ExposureData(
+        replace(native.image, quantity="MJy", measure=ox.Measure.density("sr")),
+        native.exposure,
+        built_at=native.built_at,
+    )
+    obs = det.bind(delivered, plan, zero_point=point)
+    assert (
+        dict(obs.built_at)["zero_point_conversion"]
+        == dict(det.built_at)["zero_point_conversion"]
+    )
+    np.testing.assert_array_equal(obs.observed, [[[1.0]]])
+    other = eqx.tree_at(
+        lambda z: z.data_per_electron_rate, point, point.data_per_electron_rate * 2
+    )
+    for data in (native, delivered):
+        with pytest.raises(ValueError, match="zero_point_conversion"):
+            det.bind(data, plan, zero_point=other)
+    converted_elsewhere = measurement(
+        det,
+        [[[2.0]]],
+        plan,
+        facts=PRODUCT | {"zero_point_conversion": other.conversion_digest()},
+    )
+    with pytest.raises(ValueError, match="zero_point_conversion"):
+        det.bind(converted_elsewhere, plan, zero_point=point)

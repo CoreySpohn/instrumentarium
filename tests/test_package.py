@@ -64,15 +64,12 @@ def test_every_destination_imports(module, name):
 
 
 def test_public_names_are_the_instrument_exports():
-    """The exports are the former twelve minus the two the engine now owns.
-
-    The per-node band image is no longer exported; ``build_nircam_band`` is
-    the one band route.
-    """
+    """The optical models and the calibrated detector are package exports."""
     assert instrumentarium.__all__ == [
         "NIRCamBand",
         "NIRCamConfig",
         "NIRCamInputs",
+        *instrumentarium.nircam_noise.__all__,
         "RomanCompact",
         "RomanFull",
         "build_nircam",
