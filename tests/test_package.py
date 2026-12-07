@@ -69,7 +69,6 @@ def test_public_names_are_the_instrument_exports():
         "NIRCamBand",
         "NIRCamConfig",
         "NIRCamInputs",
-        *instrumentarium.nircam_noise.__all__,
         "RomanCompact",
         "RomanFull",
         "build_nircam",
@@ -78,6 +77,16 @@ def test_public_names_are_the_instrument_exports():
         "mask_plane_field",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
+
+
+def test_uncalibrated_nircam_detector_is_not_a_package_export():
+    """Fails if the uncalibrated noise-law detector is presented as a package export.
+
+    It stays importable from its module until the noise-law validation has run.
+    """
+    assert "NIRCamPipelineDetector" not in instrumentarium.__all__
+    assert not hasattr(instrumentarium, "NIRCamPipelineDetector")
+    assert hasattr(instrumentarium.nircam_noise, "NIRCamPipelineDetector")
 
 
 def _private_physicaloptix_imports(tree):

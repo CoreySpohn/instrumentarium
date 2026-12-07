@@ -87,8 +87,8 @@ def test_h1_documented_implementors():
     assert len(classes) == 1
     (cls,) = classes
     assert cls.__module__ == "instrumentarium.nircam_noise"
-    assert cls.__name__ in instrumentarium.__all__
-    assert getattr(instrumentarium, cls.__name__) is cls
+    assert cls.__name__ not in instrumentarium.__all__
+    assert getattr(instrumentarium.nircam_noise, cls.__name__) is cls
     assert (cls.observable, cls.law, cls.plan_type, cls.variance_sources) == (
         "electron/s",
         "exact",

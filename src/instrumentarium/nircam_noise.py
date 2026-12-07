@@ -23,13 +23,9 @@ from optixstuff import (
 )
 from optixstuff.status import INFEASIBLE_RATE
 
-__all__ = []
-
-
-def _export(cls):
-    """Keep the package export coupled to the concrete class name."""
-    __all__.append(cls.__name__)
-    return cls
+# NIRCamPipelineDetector is importable from this module and deliberately not
+# exported from the package: its noise law has not been validated against
+# measured NIRCam calibration products yet.
 
 
 class _Readout(eqx.Module):
@@ -176,7 +172,6 @@ class _ReadoutInformation(AbstractInformation):
         return rate_part[None], mean_part[None]
 
 
-@_export
 class NIRCamPipelineDetector(AbstractDetector):
     """Gaussian rate image with independent pixel, row and column fluctuations.
 
