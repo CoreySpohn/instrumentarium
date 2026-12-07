@@ -1549,11 +1549,13 @@ _IPC_DECONVOLUTION = {
         -0.00028312651556916535,
     ),
 }
-# Gaussian charge-diffusion width in arcseconds per channel and the channel pixel
-# scale, from the STPSF 2.2.0 defaults (stpsf/constants.py,
+# Gaussian charge-diffusion width in arcseconds per channel, from the STPSF 2.2.0
+# defaults (stpsf/constants.py,
 # INSTRUMENT_DETECTOR_CHARGE_DIFFUSION_DEFAULT_PARAMETERS). STPSF labels them
 # placeholders fitted to preliminary empirical PSFs, so they are a heuristic
-# width, not a measured sensor constant.
+# width, not a measured sensor constant. The width in detector pixels divides by
+# the nominal NIRCam plate scale of the channel below (STPSF itself divides by
+# the plate scale of the image it convolves).
 _DIFFUSION_ARCSEC = {"SW": 0.0062, "LW": 0.018}
 _PIXEL_SCALE_ARCSEC = {"SW": 0.031, "LW": 0.063}
 
@@ -1579,8 +1581,7 @@ def _ipc_coupling_kernel(centre, edge, corner):
     deconvolution = np.roll(deconvolution, (-1, -1), (0, 1))
     full = np.real(np.fft.ifft2(1 / np.fft.fft2(deconvolution)))
     taps = np.roll(full, (1, 1), (0, 1))[:3, :3]
-    total = float(taps.sum())
-    return taps / total, 1.0 - total
+    return taps / taps.sum(), float((full.sum() - taps.sum()) / full.sum())
 
 
 class NIRCamPixelResponse(PixelResponse):
@@ -1648,6 +1649,7 @@ class NIRCamPixelResponse(PixelResponse):
                 "diffusion_source": "STPSF 2.2.0 constants, charge diffusion default",
                 "diffusion_sigma_arcsec": _DIFFUSION_ARCSEC[channel],
                 "diffusion_pixel_scale_arcsec": _PIXEL_SCALE_ARCSEC[channel],
+                "diffusion_pixel_scale_note": "nominal channel plate scale",
                 "diffusion_status": "placeholder fitted to preliminary empirical PSFs",
             }
         return cls(
@@ -1658,7 +1660,15 @@ class NIRCamPixelResponse(PixelResponse):
 
 
 def nircam_detector_rates(
-    config, inputs, band, selected, *, electron_rate, bandpass, shift_px=None
+    config,
+    inputs,
+    band,
+    selected,
+    *,
+    electron_rate,
+    bandpass,
+    shift_px=None,
+    conditions=None,
 ):
     """Render one source through the detector of a selected instrument.
 
@@ -1677,15 +1687,37 @@ def nircam_detector_rates(
         electron_rate: Total source rate in electron/s; the image is the
             fraction of that rate per sample.
         bandpass: The ``optixstuff.Band`` the rates are labelled with.
-        shift_px: Optional ``(dy, dx)`` footprint displacement in detector pixels.
+        shift_px: Optional ``(dy, dx)`` displacement of the image content in
+            detector pixels; positive moves content down and right, as in
+            ``physicaloptix.sources.integrate_detector_pixels``.
+        conditions: Exposure coordinates for the installed pixel records,
+            passed to ``detector_frame``.
 
     Returns:
         Detector-frame electron ``Rates`` with the source in ``planet``,
         shaped ``(1, ny, nx)``.
+
+    Raises:
+        ValueError: The configuration's detector shape or pixel scale differs
+            from the selected detector's.
     """
+    detector = selected.detector
+    if (config.detector_npix, config.detector_npix) != tuple(detector.shape) or not (
+        math.isclose(
+            config.pixel_scale_arcsec,
+            detector.pixel_scale_arcsec,
+            rel_tol=1e-9,
+            abs_tol=0.0,
+        )
+    ):
+        raise ValueError(
+            f"the configuration renders {config.detector_npix} pixels at "
+            f"{config.pixel_scale_arcsec} arcsec but the detector is "
+            f"{tuple(detector.shape)} at {detector.pixel_scale_arcsec} arcsec"
+        )
     model, source = build_nircam_band(config, inputs, band)
     image = model.image(source)
-    response = selected.detector.pixel_response
+    response = detector.pixel_response
     kernel = None if response is None else response.subpixel_kernel(config.oversample)
     pixels = integrate_detector_pixels(
         image, config.oversample, kernel=kernel, shift_px=shift_px
@@ -1693,6 +1725,6 @@ def nircam_detector_rates(
     rates = Rates(
         (bandpass,),
         "electron",
-        planet=jnp.asarray(electron_rate) * pixels.data[None],
+        planet=jnp.asarray(electron_rate, dtype=pixels.data.dtype) * pixels.data[None],
     )
-    return selected.detector_frame(rates)
+    return selected.detector_frame(rates, conditions=conditions)

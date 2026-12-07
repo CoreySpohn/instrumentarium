@@ -88,7 +88,7 @@ def test_uncalibrated_nircam_detector_is_not_a_package_export():
     """
     assert "NIRCamPipelineDetector" not in instrumentarium.__all__
     assert not hasattr(instrumentarium, "NIRCamPipelineDetector")
-    assert hasattr(instrumentarium.nircam_noise, "NIRCamPipelineDetector")
+    assert instrumentarium.nircam_noise.__all__ == ["NIRCamPipelineDetector"]
 
 
 def _private_physicaloptix_imports(tree):

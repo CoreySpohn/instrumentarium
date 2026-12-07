@@ -1303,3 +1303,106 @@ def test_raw_electrons_are_refused_only_when_a_response_is_installed(installed):
             ox.snr(framed, selected, 3600.0, frame_time_s=100.0, post_processing=POST)
         )
     ).all()
+
+
+# Independent transcription of the ten CRDS reference files (context jwst_1584.pmap):
+# detector -> (file, deconvolution centre, edge, corner), float32 values of the files.
+CRDS_IPC = {
+    "NRCA1": ("jwst_nircam_ipc_0026.fits", 1.0214220, -5.186454e-3, -1.690462e-4),
+    "NRCA2": ("jwst_nircam_ipc_0025.fits", 1.0228941, -5.512069e-3, -2.114643e-4),
+    "NRCA3": ("jwst_nircam_ipc_0030.fits", 1.0248964, -5.992231e-3, -2.318661e-4),
+    "NRCA4": ("jwst_nircam_ipc_0021.fits", 1.0247453, -5.941003e-3, -2.453462e-4),
+    "NRCALONG": ("jwst_nircam_ipc_0028.fits", 1.0273403, -6.536541e-3, -2.985332e-4),
+    "NRCB1": ("jwst_nircam_ipc_0029.fits", 1.0224826, -5.417980e-3, -2.026838e-4),
+    "NRCB2": ("jwst_nircam_ipc_0024.fits", 1.0204412, -4.935709e-3, -1.745930e-4),
+    "NRCB3": ("jwst_nircam_ipc_0022.fits", 1.0239245, -5.763490e-3, -2.176294e-4),
+    "NRCB4": ("jwst_nircam_ipc_0027.fits", 1.0249490, -6.006714e-3, -2.305109e-4),
+    "NRCBLONG": ("jwst_nircam_ipc_0023.fits", 1.0248777, -5.936295e-3, -2.831265e-4),
+}
+
+
+@pytest.mark.parametrize("detector", DETECTORS)
+def test_nircam_response_provenance_matches_the_reference_file(detector):
+    """Fails if a detector is bound to another detector's file or taps."""
+    file, centre, edge, corner = CRDS_IPC[detector]
+    record = NIRCamPixelResponse.from_detector(detector).provenance
+    assert record["ipc_file"] == file
+    np.testing.assert_allclose(record["ipc_deconvolution_centre"], centre, rtol=1e-7)
+    np.testing.assert_allclose(record["ipc_deconvolution_edge"], edge, rtol=1e-6)
+    np.testing.assert_allclose(record["ipc_deconvolution_corner"], corner, rtol=1e-6)
+
+
+def test_nircam_dropped_fraction_is_the_mass_outside_the_crop():
+    """Fails if the recorded crop loss is not the mass of the inverse outside 3 by 3.
+
+    NRCB4's file taps do not sum to one, so this separates the crop from the
+    normalization of the inverse.
+    """
+    _, centre, edge, corner = CRDS_IPC["NRCB4"]
+    kernel = np.zeros((64, 64))
+    kernel[:3, :3] = [
+        [corner, edge, corner],
+        [edge, centre, edge],
+        [corner, edge, corner],
+    ]
+    kernel = np.roll(kernel, (-1, -1), (0, 1))
+    inverse = np.fft.fftshift(np.real(np.fft.ifft2(1 / np.fft.fft2(kernel))))
+    crop = inverse[31:34, 31:34]
+    want = (inverse.sum() - crop.sum()) / inverse.sum()
+    got = NIRCamPixelResponse.from_detector("NRCB4").provenance["ipc_dropped_fraction"]
+    np.testing.assert_allclose(got, want, rtol=1e-4)
+
+
+@pytest.mark.parametrize(("channel", "detector", "arcsec", "scale"), [
+    ("SW", "NRCA1", 0.0062, 0.031),
+    ("LW", "NRCALONG", 0.018, 0.063),
+])  # fmt: skip
+def test_nircam_diffusion_width_is_the_stpsf_default_in_pixels(
+    channel, detector, arcsec, scale
+):
+    """Fails if the diffusion width or its conversion to detector pixels changes."""
+    response = NIRCamPixelResponse.from_detector(detector)
+    np.testing.assert_allclose(
+        float(response.diffusion_sigma_px), arcsec / scale, rtol=1e-6
+    )
+    assert response.provenance["diffusion_sigma_arcsec"] == arcsec
+    assert response.provenance["diffusion_pixel_scale_arcsec"] == scale
+
+
+def test_detector_rates_guards_geometry_and_forwards_conditions():
+    """Fails if the render path frames a mismatched grid or drops the conditions."""
+    selected = _selected(None)
+    kwargs = {"electron_rate": RATE_E_PER_S, "bandpass": BANDPASS}
+    for changes in ({"detector_npix": DET_NPIX - 2}, {"pixel_scale_arcsec": 2 * SCALE}):
+        config = dataclasses.replace(_config(), **changes)
+        with pytest.raises(ValueError, match="arcsec but the detector"):
+            nircam_detector_rates(config, _inputs(), _band(), selected, **kwargs)
+    with pytest.raises(NotImplementedError):
+        nircam_detector_rates(
+            _config(), _inputs(), _band(), selected, conditions=object(), **kwargs
+        )
+
+
+def test_detector_rates_shift_moves_content_down_and_right():
+    """Fails if the registration shift has the documented sign reversed.
+
+    A shift of one detector pixel in x moves the plain image one column right.
+    """
+    plain = np.asarray(_framed(None).planet[0])
+    shifted = np.asarray(_framed(None, shift_px=(0.0, 1.0)).planet[0])
+    atol = 1e-5 * np.abs(plain).max()
+    np.testing.assert_allclose(shifted[:, 1:], plain[:, :-1], rtol=0, atol=atol)
+
+
+def test_detector_rates_take_the_image_precision_for_a_wide_rate():
+    """Fails if a float64 rate scalar widens float32 pixels before the frame."""
+    wide = nircam_detector_rates(
+        _config(),
+        _inputs(),
+        _band(),
+        _selected(NIRCamPixelResponse.from_detector("NRCALONG")),
+        electron_rate=np.float64(RATE_E_PER_S),
+        bandpass=BANDPASS,
+    )
+    assert wide.planet.dtype == _framed(None).planet.dtype
+    assert int(wide.status) == 0

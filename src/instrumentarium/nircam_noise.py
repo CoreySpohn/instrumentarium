@@ -23,6 +23,8 @@ from optixstuff import (
 )
 from optixstuff.status import INFEASIBLE_RATE
 
+__all__ = ["NIRCamPipelineDetector"]
+
 # NIRCamPipelineDetector is importable from this module and deliberately not
 # exported from the package: its noise law has not been validated against
 # measured NIRCam calibration products yet.
