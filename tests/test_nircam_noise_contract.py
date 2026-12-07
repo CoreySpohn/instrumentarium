@@ -27,6 +27,7 @@ import pytest
 from hwoutils.epoch import Epoch
 from hwoutils.precision import PrecisionError
 from hwoutils.provenance import build_stamps, stamp_tree
+from optixstuff.testing import check_detector_contract, check_record_subclass
 
 import instrumentarium
 
@@ -133,6 +134,26 @@ def test_h1_detector_contract():
         info.factor(obs.observed)
     with pytest.raises(NotImplementedError):
         det.pixel_log_prob(obs, rate)
+
+
+@FLOAT64
+def test_pixel_response_takes_the_detector_frame():
+    """Fails if a score skips an installed pixel response, or the record is positional.
+
+    With a pixel response, the shared contract runs on detector-frame rates and
+    requires every score and the information to refuse raw electrons, naming
+    ``detector_frame``; the whitener refuses them too. The information record
+    adds its fields by keyword and inherits the status word.
+    """
+    identity = jnp.zeros((3, 3)).at[1, 1].set(1.0)
+    det = make_detector(pixel_response=ox.PixelResponse(ipc_kernel=identity))
+    plan = ox.RampPlan(1.0, 2, 3)
+    obs = det.bind(measurement(det, np.ones((1, *det.shape)), plan), plan)
+    framed = rates(obs.observed, frame="detector")
+    check_detector_contract(det, obs, framed, key=jax.random.key(0))
+    with pytest.raises(ValueError, match="detector_frame"):
+        det.whiten(obs, obs.observed, rates(obs.observed))
+    check_record_subclass(det.information(obs, framed), ox.AbstractInformation)
 
 
 def test_model_variance_source():

@@ -128,21 +128,21 @@ class _Retained(NamedTuple):
 class _ReadoutInformation(AbstractInformation):
     """Gaussian information at fixed rates and mask, using the Woodbury identity.
 
+    The inherited status word combines the input and model status.
+
     Attributes:
         readout: Row and column indicators.
         weight: Retained inverse diagonal variance, zero elsewhere.
         inverse: Inverse of the capacitance matrix.
         active: Pixels where the mean changes with rate.
         slope: Pixel variance derivative with respect to rate.
-        status: Combined input and model status.
     """
 
-    readout: _Readout
-    weight: Array
-    inverse: Array
-    active: Array
-    slope: Array
-    status: Array
+    readout: _Readout = eqx.field(kw_only=True)
+    weight: Array = eqx.field(kw_only=True)
+    inverse: Array = eqx.field(kw_only=True)
+    active: Array = eqx.field(kw_only=True)
+    slope: Array = eqx.field(kw_only=True)
 
     def product(self, d_rate, d_offset=None) -> tuple[Array, Array]:
         """Apply mean and covariance information to image tangents.
@@ -535,7 +535,12 @@ class NIRCamPipelineDetector(AbstractDetector):
             0.0,
         )
         return _ReadoutInformation(
-            base.readout, base.weight, inverse, base.active, slope, base.status
+            readout=base.readout,
+            weight=base.weight,
+            inverse=inverse,
+            active=base.active,
+            slope=slope,
+            status=base.status,
         )
 
     def whiten(self, observation, residual, rates, *, offset=None):
