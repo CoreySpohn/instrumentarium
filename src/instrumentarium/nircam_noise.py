@@ -276,7 +276,8 @@ class NIRCamPipelineDetector(AbstractDetector):
             Bound single-band observation on the detector grid.
 
         Raises:
-            ValueError: If an acquisition fact is missing or incompatible, or if
+            ValueError: If an acquisition fact is missing or incompatible, if
+                neither the data nor a zero_point records the conversion, or if
                 the exposure violates the detector binding requirements.
             StampMismatchError: If the conversion differs from the calibration.
         """
@@ -305,12 +306,21 @@ class NIRCamPipelineDetector(AbstractDetector):
             conversion = build_stamps(
                 zero_point_conversion=zero_point.conversion_digest()
             )
-        for provenance in (data.built_at, conversion):
-            check_stamps(
-                self.built_at,
-                provenance,
-                what="calibration",
-                labels=("zero_point_conversion",),
+        unverified = [
+            bool(
+                check_stamps(
+                    self.built_at,
+                    provenance,
+                    what="calibration",
+                    labels=("zero_point_conversion",),
+                )
+            )
+            for provenance in (data.built_at, conversion)
+        ]
+        if all(unverified):
+            raise ValueError(
+                "zero_point_conversion is not recorded on the data and no "
+                "zero_point was given, so the calibration cannot be verified"
             )
         return obs
 
