@@ -180,6 +180,10 @@ class _ReadoutInformation(AbstractInformation):
 class NIRCamPipelineDetector(AbstractDetector):
     """Gaussian rate image with independent pixel, row and column fluctuations.
 
+    This is the uncalibrated form of the noise law: it has not yet been
+    validated against measured NIRCam calibration products, so its scores are
+    provisional until that validation is reported.
+
     Calibration parameters are scalar leaves for one readout pattern and product
     level. A ramp averages independent integrations. The photon conversion has
     unit quantum efficiency, appropriate for an already calibrated response.
