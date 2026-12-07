@@ -406,8 +406,19 @@ prescription's last steps: the residual quadratic phase of a pupil not at the
 lens front focus, the detector orientation, and a damped-sinc zoom to the
 detector sampling that conserves amplitude.
 {func}`~instrumentarium.roman_full.polarization_maps` builds the
-primary-plane amplitude and phase for a polarization condition from the
-tabulated Zernike coefficients, as scalar maps (one run per condition).
+primary-plane amplitude and phase for one polarization condition from the
+tabulated Zernike coefficients, as scalar maps (one run per condition), where
+condition 10 averages the four pair maps to drive a single mean-aberration run.
+To form an unpolarized detector image as the incoherent sum of the four pair
+intensities, stack the four maps in `POLARIZATION_PAIRS` order
+`(-2, -1, 1, 2)` with
+{func}`~instrumentarium.roman_full.polarization_pair_maps`, resample or trim
+them to the model grid, and pass the stacked arrays to
+{func}`~instrumentarium.roman_full.unpolarized_intensity`. By default each pair
+receives weight `1/4`, which assumes each pair run is normalized to unit beam
+energy. Passing `weights=(0.0, 0.5, 0.5, 0.0)` or
+`weights=(0.5, 0.0, 0.0, 0.5)` selects a single output polarization channel by
+combining the two matching input pairs for that output direction.
 
 The schedule is fixed per wavelength, so the model is differentiable with
 respect to array values (DM heights, maps, mask transmissions) but not with
