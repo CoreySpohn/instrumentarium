@@ -404,7 +404,7 @@ def test_unpolarized_intensity_equal_maps_matches_single_run():
     runner showed 11 eps against it, the random walk ``sqrt(L) eps`` of the same
     levels.
     Fails if the default total weight differs from one (an O(1) peak error, about
-    ten orders above the bound), or if a pair map is applied out of order.
+    ten orders above the bound).
     """
     model, pair_arrays, _ = _pair_fixture(0.05)
     pupil_single = pair_arrays["pupil"][0]
