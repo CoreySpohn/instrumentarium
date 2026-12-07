@@ -64,8 +64,6 @@ DET_NPIX = 9
 OVERSAMPLE = 2
 J1_ZERO2 = float(scipy.special.jn_zeros(1, 2)[1])
 CORE_SIGMA = J1_ZERO2 / 0.6
-# The mean-gain estimate misses the truncated detector flux change by 19.03%.
-COMPANION_RELATIVE_DISAGREEMENT_LIMIT = 0.20
 
 
 def _coords():
@@ -853,8 +851,9 @@ def test_mask_modes_allow_free_focal_mask(mask_band):
     assert all(op.row_plan is None for op in model.path.stage("focal_mask").design.ops)
 
 
-def test_mask_modes_companion_flux_tracks_tensor_gain(mask_band):
-    """Fails if the tensor gain gives a different response from the plain mask."""
+@pytest.fixture(scope="module")
+def companion(mask_band):
+    """A one-node band with a point source at 0.8 of the box half width."""
     _, inputs, band, modes = mask_band
     wavelength_nm = band.wavelengths_nm[0]
     band = _band(nodes=(wavelength_nm,), weights=(1.0,), cube=None)
@@ -870,46 +869,164 @@ def test_mask_modes_companion_flux_tracks_tensor_gain(mask_band):
         mask_modes=modes,
     )
     model, source = build_nircam_band(config, inputs, band)
-    mask = model.path.stage("focal_mask")
-    design_op = mask.design.ops[0]
+    design_op = model.path.stage("focal_mask").design.ops[0]
     axis_arcsec = _mask_axis_arcsec(design_op, wavelength_nm)
-    basis = mask_basis(
-        modes,
-        (axis_arcsec,),
-        (wavelength_nm,),
-        center_arcsec=center_arcsec,
-        dtype=design_op.transmission.dtype,
-    )
     kx = modes.tensor_per_axis - 1
     ky = modes.tensor_per_axis // 2
-    coefficient = modes.radial + ky * modes.tensor_per_axis + kx
-    amplitude = mask.amplitude.at[coefficient].set(
-        0.05 * np.random.default_rng(1).normal()
+    row = modes.radial + ky * modes.tensor_per_axis
+    amplitude = (
+        model.path.stage("focal_mask")
+        .amplitude.at[row + kx]
+        .set(0.05 * np.random.default_rng(1).normal())
     )
-    gain = np.asarray(basis.map(amplitude, 0))
-
-    path = model.path.at_wavelength(wavelength_nm)
     entrance = _mask_node_field(model, source, wavelength_nm)
-    _, taps = path.propagate(entrance, taps=("inversion",))
+    _, taps = model.path.at_wavelength(wavelength_nm).propagate(
+        entrance, taps=("inversion",)
+    )
     pre_mask = design_op.transform.forward(taps["inversion"])
-    weights = np.asarray(pre_mask.intensity().data)
-    peak_sample = np.unravel_index(weights.argmax(), weights.shape)
-    assert design_op.transmission[peak_sample] > 0.999  # Outside the occulting core.
-    mean_gain = np.average(gain, weights=weights)
-    expected_change = float((1 + mean_gain) ** 2 - 1)
+    return {
+        "model": model,
+        "source": source,
+        "modes": modes,
+        "wavelength_nm": wavelength_nm,
+        "center_arcsec": center_arcsec,
+        "axis_arcsec": axis_arcsec,
+        "design_op": design_op,
+        "amplitude": amplitude,
+        "entrance": entrance,
+        "pupil_energy": float(jnp.sum(jnp.abs(taps["inversion"].data) ** 2)),
+        "weights": np.asarray(pre_mask.intensity().data),
+        "transposed": modes.radial + kx * modes.tensor_per_axis + ky,
+    }
+
+
+def _companion_gain(companion, amplitude, center_arcsec=None):
+    modes = companion["modes"]
+    basis = mask_basis(
+        modes,
+        (companion["axis_arcsec"],),
+        (companion["wavelength_nm"],),
+        center_arcsec=center_arcsec or companion["center_arcsec"],
+        dtype=companion["design_op"].transmission.dtype,
+    )
+    return np.asarray(basis.map(amplitude, 0))
+
+
+def _mask_output_energy(companion, model):
+    """Energy of the field leaving the mask stage, on the pupil array."""
+    path = model.path.at_wavelength(companion["wavelength_nm"])
+    _, taps = path.propagate(companion["entrance"], taps=("focal_mask",))
+    return float(jnp.sum(jnp.abs(taps["focal_mask"].data) ** 2))
+
+
+def _energy_law(companion):
+    """The PSF-weighted energy law and its a-priori tolerance.
+
+    Returns:
+        The reference change, its tolerance, the observed change function of a
+        model, and the unmodulated energy.
+    """
+    model, design_op = companion["model"], companion["design_op"]
+    weights = companion["weights"] * np.asarray(design_op.transmission) ** 2
+    gain = _companion_gain(companion, companion["amplitude"])
+    reference = float(np.average((1 + gain) ** 2 - 1, weights=weights))
+    # Parseval on the padded plane: the field after the mask carries
+    # c sum(I m0^2 (1 + a)^2), with c fixed by the unmasked field.
+    scale = companion["pupil_energy"] / float(companion["weights"].sum())
+    baseline = _mask_output_energy(companion, model)
+    design_leak = scale * float(weights.sum()) - baseline
+    perturbation = scale * float((weights * gain**2).sum())
+    # Out-of-array energy is that of u + v, u from the design mask and v from
+    # the modulation, with |v|^2 at most the perturbation energy.
+    leak_change = 2 * np.sqrt(abs(design_leak) * perturbation) + perturbation
+    tolerance = (abs(reference) * abs(design_leak) + leak_change) / baseline + float(
+        ulps(256, jnp.ones((), design_op.transmission.dtype))
+    )
+    return reference, tolerance, baseline
+
+
+def test_mask_modes_companion_energy_follows_the_weighted_gain_law(companion):
+    """Fails if the tensor gain acts on the wrong node, sign or position.
+
+    A point source at ``theta_p`` illuminates the mask with the focal-plane
+    intensity ``I``. The field after the mask is ``m0 (1 + a) F E``, and the
+    padded-plane transform is unitary, so the energy leaving the mask changes
+    by exactly ``sum(I m0^2 ((1 + a)^2 - 1)) / sum(I m0^2)``, the ``I m0^2``
+    weighted mean of ``(1 + a)^2 - 1``. The pupil array crops the modulated
+    field, so the energy seen on it differs by the change of the cropped
+    energy. That energy is ``|u + v|^2`` with ``u`` the part from the design
+    mask and ``v`` the part from ``a``, and ``|v|^2`` is at most
+    ``c sum(I m0^2 a^2)``. The tolerance is therefore
+    ``(|ref| L0 + 2 sqrt(L0 V) + V) / E0`` plus 256 ulp, with ``L0`` the
+    design-mask leak and ``V`` that bound, both from the weights and the
+    unmodulated output.
+
+    The earlier form of this check compared the detector flux with
+    ``(1 + <a>)^2 - 1`` at the ``I`` weighted mean ``<a>``. It disagreed by
+    19.0 percent for this fixture and coefficient (the mean-of-a form with
+    the ``I m0^2`` weights is 16.9 percent off the detector flux). The reference
+    change, 1.0466e-2, matches the energy leaving the mask (1.0444e-2) to 0.2
+    percent; the mean-of-a form differs from it by 0.17 percent, so it is the
+    same law to second order in the spread of ``a``. The rest is downstream:
+    the Lyot stop passes 69 percent of the energy and its throughput responds
+    to the modulation (post-stop change 1.158e-2), and the small detector
+    window adds another 0.07 percent of flux (1.223e-2). The detector flux is
+    checked against a propagation with the modified transmission in the next
+    test, not against an energy law.
+
+    Mutants of the implementation (opposite sign, a transposed coefficient,
+    the basis centred on the opposite side) change the energy by 1.0e-2 or
+    more against a tolerance near 6e-4 and must fail it.
+    """
+    reference, tolerance, baseline = _energy_law(companion)
+    model = companion["model"]
+
+    def change(amplitude, center_arcsec=None):
+        trial = eqx.tree_at(_mask_amplitude, model, amplitude)
+        if center_arcsec is not None:
+            basis = mask_basis(
+                companion["modes"],
+                (companion["axis_arcsec"],),
+                (companion["wavelength_nm"],),
+                center_arcsec=center_arcsec,
+                dtype=companion["design_op"].transmission.dtype,
+            )
+            trial = eqx.tree_at(
+                lambda m: m.path.stage("focal_mask").basis, trial, basis
+            )
+        return _mask_output_energy(companion, trial) / baseline - 1
+
+    amplitude = companion["amplitude"]
+    assert reference > 0
+    assert abs(change(amplitude) - reference) <= tolerance
+    transposed = (
+        jnp.zeros_like(amplitude).at[companion["transposed"]].set(amplitude.max())
+    )
+    center = companion["center_arcsec"]
+    for mutant in (
+        change(-amplitude),
+        change(transposed),
+        change(amplitude, (-center[0], center[1])),
+    ):
+        assert abs(mutant - reference) > 10 * tolerance
+
+
+def test_mask_modes_companion_flux_equals_the_modified_mask_propagation(companion):
+    """Fails if the detector flux differs from a propagation through the plain mask.
+
+    The detector flux after the Lyot stop and the detector window is not the
+    energy law of the previous test, so its reference is a propagation with the
+    design transmission multiplied by ``1 + a`` by hand and no parametric stage
+    (exact algebra, 1e-10 relative in float64).
+    """
+    model, source = companion["model"], companion["source"]
+    design_op = companion["design_op"]
+    amplitude = companion["amplitude"]
+    gain = _companion_gain(companion, amplitude)
     baseline_flux = float(model.image((source,)).data.sum())
     changed_flux = float(_render_mask_image(model, source, amplitude, None).sum())
     observed_change = changed_flux / baseline_flux - 1
-
-    assert expected_change > 0
-    relative_disagreement = abs(observed_change / expected_change - 1)
-    core_gain = gain[weights >= 0.5 * weights.max()]
-    assert relative_disagreement <= COMPANION_RELATIVE_DISAGREEMENT_LIMIT, (
-        f"{observed_change=:.9g}, {expected_change=:.9g}, "
-        f"{relative_disagreement=:.9g}, core gain [{core_gain.min():.9g}, "
-        f"{core_gain.max():.9g}]"
-    )
-
+    assert observed_change > 0
     if design_op.transmission.dtype == np.float64:
         plain_mask = FocalPlaneMask(
             design_op.transform, design_op.transmission * (1 + gain)
@@ -917,7 +1034,7 @@ def test_mask_modes_companion_flux_tracks_tensor_gain(mask_band):
         plain_model = eqx.tree_at(
             lambda m: m.path.stage("focal_mask"),
             model,
-            ChromaticTable((plain_mask,), band.wavelengths_nm),
+            ChromaticTable((plain_mask,), (companion["wavelength_nm"],)),
         )
         plain_change = (
             float(plain_model.image((source,)).data.sum()) / baseline_flux - 1
