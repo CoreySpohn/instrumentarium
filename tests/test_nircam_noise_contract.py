@@ -349,3 +349,130 @@ def test_calibration_conversion():
     )
     with pytest.raises(ValueError, match="zero_point_conversion"):
         det.bind(converted_elsewhere, plan, zero_point=point)
+
+
+def _point(gain):
+    return ox.ZeroPoint.build(
+        band=BANDS[0],
+        aperture=ox.ReferenceAperture(
+            kind="infinite",
+            radius_arcsec=None,
+            annulus_arcsec=None,
+            configuration="native",
+        ),
+        nodes_nm=jnp.array([4200.0, 4400.0, 4600.0]),
+        weights_nm=jnp.array([1.0, 1.0, 1.0]),
+        response=jnp.ones(3),
+        reference_node_fractions=jnp.ones(3),
+        pixel_solid_angle_sr=1.0e-13,
+        photmjsr=4.0,
+        gain=gain,
+    )
+
+
+@FLOAT64
+def test_h17_bound_record_keeps_the_verified_conversion():
+    """The bound exposure names its conversion, so a later gain change raises."""
+    point, other = _point(2.0), _point(4.0)
+    det = make_detector(
+        (1, 1), built_at=build_stamps(zero_point_conversion=point.conversion_digest())
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    facts = PRODUCT | {"zero_point_conversion": point.conversion_digest()}
+    obs = det.bind(
+        measurement(det, [[[2.0]]], plan, facts=facts), plan, zero_point=point
+    )
+    assert "zero_point_conversion" in dict(obs.built_at)
+    with pytest.raises(ValueError, match="zero_point_conversion"):
+        obs.check_zero_point(other)
+
+
+@FLOAT64
+def test_h17_plan_and_band_agree_with_the_exposure():
+    """A plan or a zero point that contradicts the exposure is refused."""
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 2, 1)
+    data = measurement(det, [[[1.0]]], plan)
+    with pytest.raises(ValueError, match="plan"):
+        det.bind(data, ox.RampPlan(1.0, 2, 20))
+    point = _point(2.0)
+    sky = ox.ExposureData(
+        replace(data.image, quantity="MJy", measure=ox.Measure.density("sr")),
+        replace(data.exposure, bands=(ox.Band(1000, 2000),)),
+        built_at=data.built_at,
+    )
+    with pytest.raises(ValueError, match="band"):
+        det.bind(sky, plan, zero_point=point)
+
+
+@FLOAT64
+def test_h12_traced_parameters_outside_their_domain_are_a_wall():
+    """A fit that leaves a>0, b>=0 or rms>=0 under jit is walled, not scored."""
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 2, 1)
+    obs = det.bind(measurement(det, [[[1.0]]], plan), plan)
+    rate = rates([[[2.0]]])
+
+    @jax.jit
+    def word(floor, slope, row):
+        d = eqx.tree_at(
+            lambda t: (
+                t.variance_floor_e2_per_s2,
+                t.variance_slope_e_per_s,
+                t.row_rms_e_per_s,
+            ),
+            det,
+            (floor, slope, row),
+        )
+        return d.status(obs, rate)
+
+    assert word(0.75, 0.5, 0.875) == 0
+    for args in ((-1.0, 0.5, 0.875), (0.75, -0.5, 0.875), (0.75, 0.5, -1.0)):
+        assert word(*args) == ox.INFEASIBLE_RATE
+
+
+@FLOAT64
+def test_h12_singular_capacitance_is_a_finite_gradient_wall():
+    """A common mode that swamps the white floor is a wall with a zero gradient."""
+    det = make_detector(
+        (1, 1),
+        variance_floor_e2_per_s2=2.0**-54,
+        variance_slope_e_per_s=0.0,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    obs = det.bind(measurement(det, [[[1.0]]], plan), plan)
+    value, grad = jax.value_and_grad(lambda x: det.log_prob(obs, rates(x)))(
+        jnp.ones((1, 1, 1))
+    )
+    assert value == -np.inf and np.all(grad == 0)
+    assert det.status(obs, rates([[[1.0]]])) == ox.INFEASIBLE_RATE
+
+
+@FLOAT64
+def test_h1_components_sum_at_scoring_precision():
+    """Moments and draws sum float32 components as the score does."""
+    det = make_detector((1, 1))
+    plan = ox.RampPlan(1.0, 2, 1)
+    big = jnp.full((1, 1, 1), 2.0**24, dtype=jnp.float32)
+    one = jnp.ones_like(big)
+    split = rates(big, star_leakage=one, thermal=-big)
+    mean, _ = det.mean_and_variance(split, plan)
+    assert mean.item() == 1.0
+    key = jax.random.key(1)
+    np.testing.assert_array_equal(
+        det.draw(key, split, plan), det.draw(key, rates(one), plan)
+    )
+
+
+@FLOAT64
+def test_h1_offset_reads_the_same_in_draw_and_score():
+    """A vector offset is a band vector for draws, as it is for scoring."""
+    det = make_detector((1, 2))
+    plan = ox.RampPlan(1.0, 2, 1)
+    rate = rates(jnp.ones((1, 1, 2)))
+    with pytest.raises(ValueError, match="offset"):
+        det.draw(jax.random.key(0), rate, plan, offset=jnp.array([1.0, 2.0]))
+    with pytest.raises(ValueError, match="offset"):
+        det.mean_and_variance(rate, plan, offset=jnp.array([1.0, 2.0]))
