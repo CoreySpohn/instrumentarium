@@ -1,5 +1,6 @@
 """Correlated Gaussian noise in single-band NIRCam detector-coordinate products."""
 
+from dataclasses import replace
 from typing import ClassVar, Literal, NamedTuple
 
 import equinox as eqx
@@ -8,7 +9,8 @@ import jax.numpy as jnp
 import jax.scipy.linalg as jsl
 import numpy as np
 from hwoutils.leaves import as_float_leaf, require_range
-from hwoutils.provenance import Stamps, build_stamps, check_stamps
+from hwoutils.precision import float_dtype
+from hwoutils.provenance import Stamps, build_stamps, check_stamps, merge_stamps
 from jaxtyping import Array
 from optixstuff import (
     AbstractDetector,
@@ -17,6 +19,7 @@ from optixstuff import (
     RampPlan,
     ZeroPoint,
 )
+from optixstuff.detector import _moment_total, _per_pixel_rate
 from optixstuff.status import INFEASIBLE_RATE
 
 __all__ = []
@@ -292,6 +295,10 @@ class NIRCamPipelineDetector(AbstractDetector):
                 raise ValueError(f"expected {field}={stamp}, got {facts.get(field)!r}")
         if len(data.exposure.bands) != 1:
             raise ValueError("bands must contain one calibrated band")
+        if isinstance(zero_point, ZeroPoint) and zero_point.band != next(
+            iter(data.exposure.bands)
+        ):
+            raise ValueError("zero_point band differs from the exposure band")
         obs = super().bind(
             data,
             plan,
@@ -299,6 +306,16 @@ class NIRCamPipelineDetector(AbstractDetector):
             zero_point=zero_point,
             pedestal=pedestal,
         )
+        recorded = data.exposure.plan
+        if type(recorded) is not type(plan) or not all(
+            np.array_equal(a, b)
+            for a, b in zip(
+                jax.tree_util.tree_leaves(recorded),
+                jax.tree_util.tree_leaves(plan),
+                strict=True,
+            )
+        ):
+            raise ValueError("plan differs from the plan recorded on the exposure")
         conversion = obs.built_at
         if zero_point is not None and "zero_point_conversion" not in dict(conversion):
             if not isinstance(zero_point, ZeroPoint):
@@ -322,7 +339,10 @@ class NIRCamPipelineDetector(AbstractDetector):
                 "zero_point_conversion is not recorded on the data and no "
                 "zero_point was given, so the calibration cannot be verified"
             )
-        return obs
+        known = (
+            ("zero_point_conversion", dict(self.built_at)["zero_point_conversion"]),
+        )
+        return replace(obs, built_at=merge_stamps(obs.built_at, known))
 
     def _rate_image(self, rates, variance, *, sampling=False):
         """Expand a single band of per-pixel electron rates onto the detector."""
@@ -332,13 +352,11 @@ class NIRCamPipelineDetector(AbstractDetector):
             raise ValueError("rates must be one band of integrated electron/s")
         if rates.n_pix is not None or rates.variance is not None:
             raise ValueError("rates must be per pixel")
+        # Components are summed at the scoring precision, as log_prob does.
         if sampling:
-            rates, bad = rates.floor()
-            image = eqx.error_if(
-                rates.planet, jnp.any(bad), "rates below the rate floor"
-            )
+            image = _per_pixel_rate(rates, dtype=float_dtype())
         else:
-            image = rates.total()
+            image = _moment_total(rates, dtype=float_dtype())
         if image.ndim not in (1, 3):
             raise ValueError("rates must broadcast to (band, ny, nx)")
         return jnp.broadcast_to(
@@ -356,6 +374,20 @@ class NIRCamPipelineDetector(AbstractDetector):
         return diagonal, _Readout(
             self.row_rms_e_per_s / root, self.column_rms_e_per_s / root
         )
+
+    def _electronic(self, rate, offset):
+        """Add an electronic pedestal the way scoring reads it."""
+        if offset is None:
+            return rate
+        offset = jnp.asarray(offset)
+        if offset.ndim == 1:
+            offset = offset.reshape((-1, 1, 1))
+        if jnp.broadcast_shapes(offset.shape, rate.shape) != rate.shape:
+            raise ValueError(
+                f"offset of shape {offset.shape} would enlarge the image of "
+                f"shape {rate.shape}; give a scalar, band or image offset"
+            )
+        return rate + offset
 
     def mean_and_variance(
         self, rates, plan, *, offset=None, variance=None, sum_bands=False
@@ -380,7 +412,7 @@ class NIRCamPipelineDetector(AbstractDetector):
             raise ValueError("sum_bands=True is unsupported for a calibrated band")
         rate = self._rate_image(rates, variance)
         diagonal, readout = self._noise(rate, plan)
-        mean = rate if offset is None else rate + jnp.broadcast_to(offset, rate.shape)
+        mean = self._electronic(rate, offset)
         return mean, diagonal + readout.row**2 + readout.column**2
 
     def draw(self, key, rates, plan, *, offset=None, variance=None):
@@ -400,7 +432,7 @@ class NIRCamPipelineDetector(AbstractDetector):
         diagonal, readout = self._noise(rate, plan)
         pixel_key, row_key, column_key = jax.random.split(key, 3)
         ny, nx = self.shape
-        mean = rate if offset is None else rate + jnp.broadcast_to(offset, rate.shape)
+        mean = self._electronic(rate, offset)
         return (
             mean
             + jnp.sqrt(diagonal) * jax.random.normal(pixel_key, rate.shape, rate.dtype)
@@ -419,7 +451,9 @@ class NIRCamPipelineDetector(AbstractDetector):
         diag, readout = self._noise(rate, observation.plan)
         residual = observed[0] - (rate + pedestal[0])
         bad = (
-            (diag <= 0)
+            ~((self.variance_floor_e2_per_s2 > 0) & (self.variance_slope_e_per_s >= 0))
+            | ~((self.row_rms_e_per_s >= 0) & (self.column_rms_e_per_s >= 0))
+            | (diag <= 0)
             | ~jnp.isfinite(diag)
             | ~jnp.isfinite(residual)
             | ~jnp.isfinite(readout.row**2 + readout.column**2)
@@ -453,7 +487,15 @@ class NIRCamPipelineDetector(AbstractDetector):
     def _joint_score(self, observation, rates, offset):
         """Use the matrix determinant lemma and the Woodbury quadratic form."""
         base = self._retained(observation, rates, offset)
-        chol = jnp.linalg.cholesky(base.capacitance)
+        # A capacitance matrix that rounds to singular is a wall. Factor an
+        # identity there so the value and gradient stay finite before the wall.
+        cap = base.capacitance
+        singular = ~jnp.all(
+            jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap)))
+        )
+        chol = jnp.linalg.cholesky(
+            jnp.where(singular, jnp.eye(cap.shape[0], dtype=cap.dtype), cap)
+        )
         modes = jsl.cho_solve(
             (chol, True), base.readout.project(base.weight * base.residual)
         )
@@ -466,7 +508,7 @@ class NIRCamPipelineDetector(AbstractDetector):
             quadratic + log_det + observation.valid.sum() * np.log(2 * np.pi)
         )
         return value, base.status | jnp.where(
-            jnp.isfinite(value), 0, jnp.int32(INFEASIBLE_RATE)
+            jnp.isfinite(value) & ~singular, 0, jnp.int32(INFEASIBLE_RATE)
         )
 
     def information(self, observation, rates, *, offset=None):
@@ -487,7 +529,8 @@ class NIRCamPipelineDetector(AbstractDetector):
         )
         slope = jnp.where(
             base.active & (base.rate > 0),
-            self.variance_slope_e_per_s / observation.plan.n_integrations.reshape(()),
+            self.variance_slope_e_per_s.astype(base.rate.dtype)
+            / observation.plan.n_integrations.astype(base.rate.dtype).reshape(()),
             0.0,
         )
         return _ReadoutInformation(
@@ -496,6 +539,10 @@ class NIRCamPipelineDetector(AbstractDetector):
 
     def whiten(self, observation, residual, rates, *, offset=None):
         """Apply (I + B B.T)^(-1/2) D^(-1/2), with B = D^(-1/2) U.
+
+        The result is a whitener W with W C W.T = I, equivalently
+        W.T W = C^-1. It is not the symmetric inverse square root of C, which
+        has no low-rank form when the pixel variances differ.
 
         For capacitance eigenvalue s, the correction in mode space uses
         1 / (sqrt(s) (sqrt(s) + 1)), including the null modes of B.
