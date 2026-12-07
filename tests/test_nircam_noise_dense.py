@@ -1,4 +1,12 @@
-"""Dense retained-covariance references for Gaussian scores and tangents."""
+"""N2, N3 and N5 of the noise-law spec against dense NumPy references.
+
+- N2: ``test_n2_density_against_dense`` (12 by 12, full and a masked third, and
+  the restricted-precision mutant)
+- N3: ``test_n3_information_against_dense_trace`` (flux, background and two
+  single-pixel directions, with a mask and the cross term)
+- N5: ``test_n5_two_masks_compile_once``, ``test_n5_independent_limit``; the
+  masked bright pixel is in ``test_nircam_noise_contract.py``
+"""
 
 from dataclasses import replace
 
@@ -51,19 +59,16 @@ def dense_score(matrix, residual, valid):
     )
 
 
-def test_density_and_fixed_shape(density_case, record_property):
+def test_n2_density_against_dense(density_case, record_property):
     """Allow a pixel reduction and two triangular solves of modal order."""
     det, obs, base, offset, mask = density_case
     matrix = covariance(det, base, 3)
     residual = np.asarray(obs.observed) - base - offset
-    traces = 0
-
-    @jax.jit
-    def score(valid):
-        nonlocal traces
-        traces += 1
-        return det.log_prob(replace(obs, valid=valid), rates(base), offset=offset)
-
+    score = jax.jit(
+        lambda valid: det.log_prob(
+            replace(obs, valid=valid), rates(base), offset=offset
+        )
+    )
     for name, valid in (("full", np.ones_like(mask)), ("retained", mask)):
         ref = dense_score(matrix, residual, valid)
         error = abs(float(score(valid)) - ref)
@@ -71,8 +76,6 @@ def test_density_and_fixed_shape(density_case, record_property):
         assert error <= tol
         record_property(f"{name}_density_error", error)
         print(f"{name} density absolute error {error:.12g}")
-    assert traces == 1
-    record_property("trace_count", traces)
     keep = mask.ravel()
     delta = residual.ravel()[keep]
     restricted = np.linalg.inv(matrix)[np.ix_(keep, keep)]
@@ -88,8 +91,38 @@ def test_density_and_fixed_shape(density_case, record_property):
     print("restricted precision gap", mutant_gap)
 
 
+def test_n5_two_masks_compile_once(density_case, record_property):
+    """Two masks of one shape share a compilation and each match the dense score."""
+    det, obs, base, offset, _ = density_case
+    matrix = covariance(det, base, 3)
+    residual = np.asarray(obs.observed) - base - offset
+    rng = np.random.default_rng(88)
+    masks = []
+    for fraction in (4, 2):
+        valid = np.ones(base.size, bool)
+        valid[rng.choice(base.size, base.size // fraction, replace=False)] = False
+        masks.append(valid.reshape(base.shape))
+    assert masks[0].shape == masks[1].shape and (masks[0] != masks[1]).any()
+    traces = 0
+
+    @jax.jit
+    def score(valid):
+        nonlocal traces
+        traces += 1
+        return det.log_prob(replace(obs, valid=valid), rates(base), offset=offset)
+
+    for valid in masks:
+        ref = dense_score(matrix, residual, valid)
+        error = abs(float(score(valid)) - ref)
+        assert error <= float(ulps(base.size + 2 * sum(det.shape), ref))
+        record_property(f"mask_{int(valid.sum())}_error", error)
+    assert traces == 1
+    assert score._cache_size() == 1
+    record_property("trace_count", traces)
+
+
 @pytest.mark.medium(reason="compiles information, score derivatives and whitening")
-def test_information_trace_and_whitener(record_property):
+def test_n3_information_against_dense_trace(record_property):
     """Compare rate/offset basis and mixed directions at a masked base."""
     det = make_detector((3, 4))
     plan = ox.RampPlan(0.75, 4, 3)
@@ -176,7 +209,7 @@ def test_information_trace_and_whitener(record_property):
     print("whitening error", whitening_error)
 
 
-def test_independent_limit(density_case, record_property):
+def test_n5_independent_limit(density_case, record_property):
     """Zero common mode amplitudes recover the independent Gaussian log density."""
     _, obs, base, offset, valid = density_case
     det = make_detector(base.shape[1:], row_rms_e_per_s=0.0, column_rms_e_per_s=0.0)

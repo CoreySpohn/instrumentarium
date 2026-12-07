@@ -1,4 +1,19 @@
-"""Public detector capabilities, normalization, masks and domain walls."""
+"""Detector head contract rows of the noise-law spec (N1) and its N5 limits.
+
+N1 runs the head rows H1, H2, H3, H6, H10, H12, H17 and H21 on this class:
+
+- H1: ``test_h1_documented_implementors``, ``test_h1_detector_contract``
+- H2: ``test_nircam_noise_draws.py`` (moment grid)
+- H3: ``test_h3_normalization``
+- H6: ``test_nircam_noise_dense.py`` (N3, dense expected information)
+- H10: ``test_h10_joint_mask_and_empty`` (and N5, the masked bright pixel)
+- H12: ``test_h12_h21_walls_and_vmap_lanes`` (nonpositive and nonfinite variance)
+- H17: ``test_h17_binding_refusals``
+- H21: ``test_h12_h21_walls_and_vmap_lanes``
+
+The optixstuff contract tests list their own detectors, so instrumentarium
+repeats the checks through the shared public API for the one class it owns.
+"""
 
 import inspect
 from dataclasses import replace
@@ -18,6 +33,7 @@ import instrumentarium
 BANDS = (ox.Band(4200, 4600),)
 PRODUCT = dict(product_level="cal", readout_pattern="RAPID", resampled=False)
 CONVERSION = stamp_tree(("MJy/sr", np.array(2.0)))
+RECORDED = PRODUCT | {"zero_point_conversion": CONVERSION}
 FLOAT64 = pytest.mark.float64_only(reason="bound detector likelihoods require float64")
 
 
@@ -60,12 +76,12 @@ def measurement(det, values, plan, *, facts=None, valid=None, **kwargs):
         image,
         exposure,
         valid=valid,
-        built_at=build_stamps(**(PRODUCT if facts is None else facts)),
+        built_at=build_stamps(**(RECORDED if facts is None else facts)),
         **kwargs,
     )
 
 
-def test_documented_heads():
+def test_h1_documented_implementors():
     classes = list(_classes(ox.AbstractDetector))
     assert len(classes) == 1
     (cls,) = classes
@@ -88,7 +104,7 @@ def test_documented_heads():
 
 
 @FLOAT64
-def test_bound_capabilities():
+def test_h1_detector_contract():
     det = make_detector()
     plan = ox.RampPlan(1.0, 2, 3)
     data = measurement(
@@ -130,7 +146,7 @@ def test_model_variance_source():
 
 
 @FLOAT64
-def test_normalization(record_property):
+def test_h3_normalization(record_property):
     det = make_detector((1, 1))
     plan = ox.RampPlan(1.0, 3, 2)
     obs = det.bind(measurement(det, [[[2.0]]], plan), plan)
@@ -153,7 +169,7 @@ def test_normalization(record_property):
 
 
 @FLOAT64
-def test_masked_nan_empty_and_bright_wall():
+def test_h10_joint_mask_and_empty():
     det = make_detector((1, 3))
     plan = ox.RampPlan(1.0, 2, 2)
     obs = det.bind(
@@ -179,10 +195,16 @@ def test_masked_nan_empty_and_bright_wall():
         rate = rates([[[-1e-3, bright, 1.5]]])
         assert det.status(obs, rate) == ox.INFEASIBLE_RATE
         assert det.log_prob(obs, rate) == -np.inf
+    # N5: a masked bright pixel neither creates a wall nor moves the score.
+    faint = rates([[[0.25, 0.0, 1.5]]])
+    for bright in (1e12, 1e300):
+        rate = rates([[[0.25, bright, 1.5]]])
+        assert det.status(obs, rate) == 0
+        np.testing.assert_array_equal(det.log_prob(obs, rate), det.log_prob(obs, faint))
 
 
 @FLOAT64
-def test_transformed_walls():
+def test_h12_h21_walls_and_vmap_lanes():
     det = make_detector((1, 1))
     plan = ox.RampPlan(1.0, 2, 1)
     obs = det.bind(measurement(det, [[[1.0]]], plan), plan)
@@ -197,9 +219,9 @@ def test_transformed_walls():
         return jax.value_and_grad(score, has_aux=True)(x)
 
     (values, words), grads = jax.jit(jax.vmap(lane))(
-        jnp.array([1.0, -1.0, 0.0, 0.0, 2.0, 1.0]),
-        jnp.array([1.0, 1.0, 0.0, -1.0, 1.0, 1.0]),
-        jnp.array([0, 0, 0, 0, 0, ox.OUT_OF_LINEAR_RANGE], dtype=jnp.int32),
+        jnp.array([1.0, -1.0, 0.0, 0.0, 2.0, 1.0, 1.0, 1.0]),
+        jnp.array([1.0, 1.0, 0.0, -1.0, 1.0, 1.0, np.inf, np.nan]),
+        jnp.array([0, 0, 0, 0, 0, ox.OUT_OF_LINEAR_RANGE, 0, 0], dtype=jnp.int32),
     )
     np.testing.assert_array_equal(
         words,
@@ -210,6 +232,8 @@ def test_transformed_walls():
             ox.INFEASIBLE_RATE,
             0,
             ox.OUT_OF_LINEAR_RANGE,
+            ox.INFEASIBLE_RATE,
+            ox.INFEASIBLE_RATE,
         ],
     )
     good = words == 0
@@ -218,7 +242,7 @@ def test_transformed_walls():
 
 
 @FLOAT64
-def test_binding_refusals():
+def test_h17_binding_refusals():
     det = make_detector((1, 1))
     plan = ox.RampPlan(1.0, 2, 1)
     data = measurement(det, [[[0.0]]], plan)
@@ -237,6 +261,8 @@ def test_binding_refusals():
             plan,
             variance=replace(data.image, quantity="standard_deviation"),
         )
+    with pytest.raises(ValueError, match="zero_point_conversion"):
+        det.bind(measurement(det, [[[0.0]]], plan, facts=PRODUCT), plan)
     for field, value in (
         ("readout_pattern", "DEEP8"),
         ("product_level", "rate"),
@@ -297,7 +323,7 @@ def test_calibration_conversion():
     det = make_detector(
         (1, 1), built_at=build_stamps(zero_point_conversion=point.conversion_digest())
     )
-    native = measurement(det, [[[2.0]]], plan)
+    native = measurement(det, [[[2.0]]], plan, facts=PRODUCT)
     delivered = ox.ExposureData(
         replace(native.image, quantity="MJy", measure=ox.Measure.density("sr")),
         native.exposure,
