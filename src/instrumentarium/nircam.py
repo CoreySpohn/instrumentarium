@@ -149,6 +149,7 @@ STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
 # checked against its recorded analytic parameters (float64 evaluation noise).
 MASK_CHECK_ATOL = 1e-12  # tol: algorithm, 1e-12 in amplitude transmission
 _WAVELENGTH_MATCH_RTOL = 1e-12  # tol: algorithm, 1e-12 of the metadata wavelength
+_FREE_STAGE_NAMES = ("focal_mask", "lyot_stop")
 
 
 def _fits():
@@ -313,8 +314,9 @@ class NIRCamConfig(eqx.Module):
             and raises beyond it. ``None`` (default) leaves the shift unbounded and
             sums the whole pupil. Needs ``lyot_stop``.
         free_stages: Names of band stages whose direct transmission edits can vary
-            outside the plan (``"focal_mask"``, ``"lyot_stop"``). The plan leaves a
-            free mask in its unpruned form and a free stop out of the science window.
+            outside the plan: ``"focal_mask"`` and ``"lyot_stop"``, each at most
+            once; any other name is refused at construction. The plan leaves a free
+            mask in its unpruned form and a free stop out of the science window.
             Only used when ``planned``.
         mask_modes: Shared angular modes for fractional amplitude and optional OPD
             in ``build_nircam_band``. Requires an applied focal mask with real design
@@ -345,7 +347,20 @@ class NIRCamConfig(eqx.Module):
     mask_modes: MaskModes | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
-        """Reject non-physical values at construction."""
+        """Validate physical and planning options at construction."""
+        unsupported = tuple(
+            name for name in self.free_stages if name not in _FREE_STAGE_NAMES
+        )
+        if unsupported:
+            raise ValueError(
+                f"free_stages contains unsupported names {unsupported!r}. "
+                f"The allowed names are {_FREE_STAGE_NAMES!r}."
+            )
+        repeated = tuple(
+            name for name in _FREE_STAGE_NAMES if self.free_stages.count(name) > 1
+        )
+        if repeated:
+            raise ValueError(f"free_stages contains repeated names {repeated!r}")
         if not self.planned and (
             self.lyot_max_shift_px is not None or self.free_stages
         ):

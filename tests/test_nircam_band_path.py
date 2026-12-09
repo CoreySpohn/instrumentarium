@@ -592,6 +592,23 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match="not a string"):
             _config(free_stages="lyot_stop")
 
+    @pytest.mark.parametrize("name", ["ote_opd", "lyot_stp"])
+    def test_free_stages_rejects_unsupported_names(self, name):
+        """Fails if a stage other than the focal mask or Lyot stop can be free.
+
+        Args:
+            name: An existing unsupported stage name or a misspelling.
+        """
+        with pytest.raises(
+            ValueError, match=rf"free_stages.*{name}.*allowed.*focal_mask.*lyot_stop"
+        ):
+            _config(free_stages=(name,))
+
+    def test_free_stages_rejects_repeated_names(self):
+        """Fails if a stage can be declared free twice."""
+        with pytest.raises(ValueError, match=r"free_stages.*repeated.*lyot_stop"):
+            _config(free_stages=("lyot_stop", "lyot_stop"))
+
     @pytest.mark.parametrize(
         "option", [{"lyot_max_shift_px": 2.0}, {"free_stages": ("lyot_stop",)}]
     )
