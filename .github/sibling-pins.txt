@@ -6,8 +6,8 @@ optixstuff @ git+https://github.com/CoreySpohn/optixstuff@283701ce29d9d24131d8cf
 yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@e5b2a49371f09554cabe3ba41f138a696ebcc9c2
 physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@451abbb723e0329a7edc81fc9137ca747b68542c
 chargedup @ git+https://github.com/CoreySpohn/chargedup@0285b912b56be529467034e9083466c8bbf06462
-photomancy @ git+https://github.com/CoreySpohn/photomancy@fc9dd2291f280ffc0f67dce0d0e606b2352a054f
+photomancy @ git+https://github.com/CoreySpohn/photomancy@ea75bd962f1b7987aa10fd53c8bd5766cc8ca7b6
 skyscapes @ git+https://github.com/CoreySpohn/skyscapes@b32b741d9cb57bf56add7657beb8f267b5f23409
-jaxedith @ git+https://github.com/CoreySpohn/jaxedith@60c8d91216263a572cada7ad226f5ef6d2bd7f1f
+jaxedith @ git+https://github.com/CoreySpohn/jaxedith@1314e785fe5e907ae5341ea6307aa0cfd6684fbd
 coronachrome @ git+https://github.com/CoreySpohn/coronachrome@30e3dd7173a6b501ecb9bf2d18e1ee1b96d26c0b
-coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@984e250951205031d6df65c9864a8583a511fdbf
+coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@8cf8fd5f1231acf1fbd1cfc7848f3856c368906a
