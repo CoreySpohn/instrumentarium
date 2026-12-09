@@ -86,7 +86,7 @@ Band and pixels: ``build_nircam_band`` propagates each wavelength node of a
 mask sampling and SI OPD) onto the one angular output grid set by the pixel
 scale, and sums the photon-weighted energy images. Detector pixels, charge
 diffusion, inter-pixel coupling and gain belong to ``chargedup``; the observation
-builder ``nircam_instrument`` (module ``instrumentarium.nircam_instrument``) hands the
+builder ``nircam_instrument`` (module ``instrumentarium.nircam_observation``) hands the
 band images to its ``IntegratingDetector``.
 
 Taps: ``OpticalPath.propagate(field, taps=...)`` records any stage output by
@@ -1479,8 +1479,8 @@ def build_nircam_band(config, inputs, band):
     Returns:
         ``(model, source)``: the ``PolychromaticPath`` (with the NIRCam y
         reflection as its ``entrance_from_detector``), planned when ``config.planned``,
-        and the ``PointSource`` that lands at the configured detector-frame position
-        (its entrance-frame position is the configured one times the reflection).
+        and the ``PointSource`` at the configured detector-frame position (the path
+        applies the reflection).
 
     Raises:
         ValueError: ``mask_modes`` is set and the focal mask is absent or has
@@ -1575,7 +1575,5 @@ def build_nircam_band(config, inputs, band):
         model = model.plan(
             PlanDomain(shift_bound_px=config.lyot_max_shift_px, free=config.free_stages)
         )
-    entrance_position = like(config.source_position_arcsec, zero_opd) @ like(
-        _RELAY_ENTRANCE_FROM_DETECTOR, zero_opd
-    )
-    return model, PointSource(entrance_position, flux=like(1.0, zero_opd))
+    position = like(config.source_position_arcsec, zero_opd)
+    return model, PointSource(position, flux=like(1.0, zero_opd))

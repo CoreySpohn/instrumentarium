@@ -36,7 +36,6 @@ from optixstuff import (
     SimplePupil,
     Telescope,
     TelescopeEpoch,
-    check_observation_optics,
 )
 from optixstuff.data import ExposureData
 from optixstuff.exposure import FramePlan
@@ -119,19 +118,17 @@ def _built(order, field_lod, kinked=True, lo=NODES_NM[0], hi=NODES_NM[1]):
 
 
 def _fractions(built, sources=((0.0, 0.0),), registration=(0.0, 0.0), grid=GRID):
-    """Node images of detector-frame offsets, reflected by the caller."""
+    """Node images of detector-frame offsets; the relay applies its own reflection."""
     optics = built.optics
-    relay = np.asarray(optics.entrance_from_detector)
-    entrance = np.asarray(sources, dtype=float) @ relay
     return optics.node_fractions(
         nodes_nm=built.quadrature.nodes_nm[0],
-        offsets_arcsec=jnp.asarray(entrance),
+        offsets_arcsec=jnp.asarray(sources, dtype=float),
         registration_arcsec=jnp.asarray(registration),
         grid=grid,
         margin_px=0,
         opd_nm=jnp.zeros(optics.pupil_xy_m.shape[1:]),
         si_coeffs=jnp.zeros(optics.n_si_coeffs),
-        state=built.nominal_state(),
+        state=optics.nominal_state(),
     )
 
 
@@ -170,7 +167,8 @@ def test_lyot_outline_contour_recovers_a_disk():
     exact = np.pi * (radius_px / 64 * DIAMETER_M) ** 2
     good = _outline_area(lyot_outline(coverage, DIAMETER_M))
     assert good == pytest.approx(exact, rel=CONTOUR_AREA_RTOL)
-    wrong_level = _outline_area(lyot_outline(coverage, DIAMETER_M, level=0.2))
+    # Raising every sample by 0.3 moves the half-transmission contour to level 0.2.
+    wrong_level = _outline_area(lyot_outline(coverage + 0.3, DIAMETER_M))
     assert abs(wrong_level / exact - 1.0) > 3 * CONTOUR_AREA_RTOL
     assert abs(good / exact - 1.0) < abs(wrong_level / exact - 1.0)
 
@@ -200,11 +198,14 @@ def test_lyot_outline_reproduces_the_public_raster():
 
 def test_optics_satisfy_the_observation_contract():
     built = _built(5, 0.0)
-    check_observation_optics(built.optics)
-    assert built.optics.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
+    assert built.optics.relay.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
     images = _fractions(built)
     ox.check_node_images(
-        images, n_sources=1, n_nodes=len(built.optics.nodes_nm), grid=GRID, margin_px=0
+        images,
+        n_sources=1,
+        n_nodes=len(built.optics.relay.wavelengths_nm),
+        grid=GRID,
+        margin_px=0,
     )
     assert float(images.data.sum()) > 0.0
     assert float(built.optics.response_at(built.quadrature.nodes_nm[0]).min()) > 0.0
@@ -214,7 +215,8 @@ def test_nodes_other_than_the_built_ones_are_refused():
     built = _built(5, 0.0)
     with pytest.raises(ValueError, match="built at the nodes"):
         built.optics.reference_node_fractions(
-            nodes_nm=built.quadrature.nodes_nm[0] * 1.01, state=built.nominal_state()
+            nodes_nm=built.quadrature.nodes_nm[0] * 1.01,
+            state=built.optics.nominal_state(),
         )
 
 
@@ -309,35 +311,53 @@ def _a4_errors(got_data, ref_data, kind):
     return float(total), float(worst)
 
 
-@pytest.mark.medium(reason="builds seven band rules of up to 32 nodes")
+def _converges(kind, field_lod, orders, dense_order, check_order=None):
+    """Rates of each rule in ``orders`` against the dense rule, and the edge mutant."""
+    dense = _node_data(dense_order, field_lod)
+    if check_order is not None:
+        total, _ = _a4_errors(dense, _node_data(check_order, field_lod), kind)
+        assert total < 1e-4, "the dense rule has not converged"
+    for order in orders:
+        total, pixel = _a4_errors(_node_data(order, field_lod), dense, kind)
+        assert total < A4_TOTAL_RTOL, (kind, order, total)
+        assert pixel < A4_PIXEL_RTOL, (kind, order, pixel)
+    width = NODES_NM[1] - NODES_NM[0]
+    shrunk = _node_data(
+        orders[-1],
+        field_lod,
+        NODES_NM[0] + 0.01 * width,
+        NODES_NM[1] - 0.01 * width,
+    )
+    total, _ = _a4_errors(shrunk, dense, kind)
+    assert total > 10 * A4_TOTAL_RTOL, (kind, total)
+
+
+@pytest.mark.parametrize("kind", ["blackbody", "steep", "flat"])
+def test_band_rule_keeps_the_band_edges_and_the_rate(kind):
+    """Quick tier of A4: order 5 against order 9, one on-axis source, ``field_lod`` 0.
+
+    Tolerance basis: spike (``A4_TOTAL_RTOL``, ``A4_PIXEL_RTOL``): measured on this
+    pupil, order 5 differs from order 9 by 3e-5 in the total rate and 1.6e-4 in the
+    brightest-radius pixels at worst, so the bounds leave a factor of 3. Fails if: the
+    edges of the band are left out of the rule (the mutant shrinks the band one percent
+    at each end): the total rate then errs by 1.6 percent (flat, blackbody) to 4.9
+    percent (steep). The full order ladder is the slow-tier case below.
+    """
+    _converges(kind, 0.0, (5,), 9)
+
+
+@pytest.mark.slow(reason="solution verification: builds seven band rules, to 32 nodes")
 @pytest.mark.parametrize("kind", ["blackbody", "steep", "flat"])
 def test_band_rule_converges_in_the_rate_and_the_brightest_pixels(kind):
-    """The default rule reproduces a dense rule's rate (A4).
+    """The default rule reproduces a dense rule's rate (A4), the full order ladder.
 
     Tolerance basis: spike (``A4_TOTAL_RTOL``, ``A4_PIXEL_RTOL``), the measured
     difference of orders 5 to 11 from a dense rule whose own change under doubling is
     below 1e-4. The rules use ``field_lod`` 4 and one on-axis source, so 14 to 26
     propagations. Fails if: the edges of the band are left out of the rule (the
-    mutant shrinks the band one percent at each end): the total rate then errs by
-    1.6 percent (flat, blackbody) to 4.9 percent (steep).
+    mutant shrinks the band one percent at each end), as in the quick-tier case.
     """
-    field_lod = 4.0
-    orders = (5, 7, 9, 11)
-    dense = _node_data(12, field_lod)
-    check = _node_data(16, field_lod)
-    total, _ = _a4_errors(dense, check, kind)
-    assert total < 1e-4, "the dense rule has not converged"
-    for order in orders:
-        built = _node_data(order, field_lod)
-        total, pixel = _a4_errors(built, dense, kind)
-        assert total < A4_TOTAL_RTOL, (kind, order, total)
-        assert pixel < A4_PIXEL_RTOL, (kind, order, pixel)
-    width = NODES_NM[1] - NODES_NM[0]
-    shrunk = _node_data(
-        11, field_lod, NODES_NM[0] + 0.01 * width, NODES_NM[1] - 0.01 * width
-    )
-    total, _ = _a4_errors(shrunk, dense, kind)
-    assert total > 10 * A4_TOTAL_RTOL, (kind, total)
+    _converges(kind, 4.0, (5, 7, 9, 11), 12, check_order=16)
 
 
 def test_the_band_rule_breaks_at_the_response_kink():
@@ -411,17 +431,14 @@ def _forward(header=NRCALONG_F444W_HEADER, *, detector_gain=None):
         reads=(),
     )
     epoch = TelescopeEpoch(built.ote_surface(), name="t0")
-    state = built.nominal_state("s0")
-    si = built.si_epoch(jnp.zeros(built.optics.n_si_coeffs), "i0")
-    rows = [
-        dict(
-            scene=0, sampling=0, epoch="t0", state="s0", instrument=name, si_epoch="i0"
-        )
-    ]
+    state = built.optics.nominal_state("s0")
+    si = ox.InstrumentEpoch(
+        jnp.zeros(built.optics.n_si_coeffs), instrument=name, name="i0"
+    )
+    rows = [dict(scene=0, sampling=0, epoch="t0", state="s0", si_epoch="i0")]
     table = ObservationTable.from_names(
         rows,
         telescope_epochs=(epoch,),
-        optics=(built.optics,),
         states=(state,),
         instrument_epochs=(si,),
     )

@@ -9,7 +9,7 @@ from instrumentarium.nircam import (
     build_nircam_band,
     mask_plane_field,
 )
-from instrumentarium.nircam_instrument import (
+from instrumentarium.nircam_observation import (
     NRCALONG_F444W_HEADER,
     NIRCamHeader,
     NIRCamInstrument,

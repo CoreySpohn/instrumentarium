@@ -246,8 +246,8 @@ def test_stage_names_and_zero_seams():
     assert not np.any(np.asarray(model.path.stage("lyot_stop").shift_px))
     np.testing.assert_array_equal(
         source.position_arcsec,
-        # The configured detector position (0.13, -0.07) times the relay reflection.
-        np.asarray([0.13, 0.07], dtype=source.position_arcsec.dtype),
+        # The configured detector position; the path applies the relay reflection.
+        np.asarray([0.13, -0.07], dtype=source.position_arcsec.dtype),
     )
 
 
@@ -365,13 +365,12 @@ def test_detector_plus_y_lands_on_plus_rows():
     config = _config(ote_opd=False, focal_mask=False, lyot_stop=False, si_wfe=False)
     model, _ = build_nircam_band(config, _inputs(), _band(cube=None))
     pitch = SCALE / OVERSAMPLE
-    relay = jnp.asarray(model.entrance_from_detector)
 
-    def entrance(detector_offset):
-        return PointSource(jnp.asarray(detector_offset) @ relay)
+    def at(detector_offset):
+        return PointSource(jnp.asarray(detector_offset))
 
-    on_axis = np.asarray(model.image((entrance([0.0, 0.0]),)).data)
-    shifted = np.asarray(model.image((entrance([0.0, m * pitch]),)).data)
+    on_axis = np.asarray(model.image((at([0.0, 0.0]),)).data)
+    shifted = np.asarray(model.image((at([0.0, m * pitch]),)).data)
     np.testing.assert_allclose(
         shifted[m:], on_axis[:-m], rtol=0, atol=float(ulps(2 * NPUP, on_axis.max()))
     )

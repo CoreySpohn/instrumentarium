@@ -2,11 +2,11 @@
 # Each pins the sibling's release head; delete a pin once PyPI carries that version.
 hwoutils @ git+https://github.com/CoreySpohn/hwoutils@d2098e497c77f7c471ffb70968d97cd2174202c8
 orbix @ git+https://github.com/CoreySpohn/orbix@193d94cee2ce0121b3bbafb33ab4d1e63da5f1ed
-optixstuff @ git+https://github.com/CoreySpohn/optixstuff@8efa1401eb85861d5eaeebe21f5e160f39ca016f
+optixstuff @ git+https://github.com/CoreySpohn/optixstuff@283701ce29d9d24131d8cf9137605e971f826260
 yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@e5b2a49371f09554cabe3ba41f138a696ebcc9c2
-physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@c8f2095990d2d12d31a797f4cf648223bfa0fbe1
-chargedup @ git+https://github.com/CoreySpohn/chargedup@95875f9ef873dd23f563ec69959585d98054081c
-photomancy @ git+https://github.com/CoreySpohn/photomancy@dddde5024ab20d36205c2538c14b1cb34e2e89c3
+physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@451abbb723e0329a7edc81fc9137ca747b68542c
+chargedup @ git+https://github.com/CoreySpohn/chargedup@0285b912b56be529467034e9083466c8bbf06462
+photomancy @ git+https://github.com/CoreySpohn/photomancy@fc9dd2291f280ffc0f67dce0d0e606b2352a054f
 skyscapes @ git+https://github.com/CoreySpohn/skyscapes@b32b741d9cb57bf56add7657beb8f267b5f23409
 jaxedith @ git+https://github.com/CoreySpohn/jaxedith@60c8d91216263a572cada7ad226f5ef6d2bd7f1f
 coronachrome @ git+https://github.com/CoreySpohn/coronachrome@30e3dd7173a6b501ecb9bf2d18e1ee1b96d26c0b

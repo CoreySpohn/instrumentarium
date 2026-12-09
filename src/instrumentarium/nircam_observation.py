@@ -4,11 +4,11 @@
 configuration, from public pieces and the values of an exposure header:
 
 - ``NIRCamOptics`` implements ``optixstuff.AbstractObservationOptics``. Its relay is the
-  band path of ``build_nircam_band`` with three stages swapped for the observation
-  contract: the Lyot stop becomes a ``PlacedStop`` of the stop ``Outline`` at the keyed
-  ``InstrumentState``, the OTE and SI wavefronts become screens that take the keyed
-  OPD and instrument coefficients, and the science stage becomes an
-  ``AffineFraunhofer`` evaluated on the exposure's own native grid.
+  band path of ``build_nircam_band`` with the keyed stages swapped in: the Lyot stop
+  becomes a ``PlacedStop`` of the stop ``Outline`` at the keyed ``InstrumentState``,
+  the OTE and SI wavefronts become screens that take the keyed OPD and instrument
+  coefficients, and the science stage is an ``AffineFraunhofer`` evaluated on the
+  exposure's own native grid, appended at each call.
 - ``NIRCamInstrument.instrument`` is an ``optixstuff.Instrument`` whose detector is a
   ``chargedup.IntegratingDetector`` (box and charge diffusion, inter-pixel coupling from
   the header ALPHA and BETA, gain) and whose zero point is built from the header
@@ -16,9 +16,9 @@ configuration, from public pieces and the values of an exposure header:
 
 Frames and signs, each stated once:
 
-- The relay reflects y once (the ``inversion`` stage). The optics declare it as
-  ``entrance_from_detector = diag(1, -1)``; the caller multiplies every detector-frame
-  source offset by it, and the optics apply no reflection of their own.
+- The relay reflects y once (the ``inversion`` stage). The relay path owns that map
+  (``entrance_from_detector = diag(1, -1)``) and applies it to the detector-frame
+  source offsets; neither the optics nor the caller reflect anything.
 - The detector basis has a rotation (the clock ``Q``) and a triangular part. Every
   pupil-plane array of this instrument (the entrance amplitude, the OTE and SI maps,
   the stop outline) lives in the clocked frame, the frame whose axes are the detector
@@ -55,7 +55,6 @@ from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff import (
     AbstractObservationOptics,
-    InstrumentEpoch,
     InstrumentState,
     Outline,
     Placement,
@@ -66,9 +65,12 @@ from optixstuff import (
 from optixstuff.grids import PixelGrid
 from physicaloptix.core import PlaneKind
 from physicaloptix.elements import (
+    GeometricStopRenderer,
+    ModeBasis,
+    PhaseScreen,
     PlacedStop,
-    RasterStopRenderer,
     TiltFreeBasis,
+    contour_loops,
     tilt_free_basis,
     zernike_basis,
 )
@@ -94,24 +96,14 @@ __all__ = [
 ]
 
 LYOT_FRAME = "lyot_exit"
-OTE_FRAME = "entrance"
 
 # NIRCam pixel pitch of the H2RG sensor chip assemblies, in micrometres.
 PIXEL_PITCH_UM = 18.0
+# STPSF 2.2.0 long-wavelength charge-diffusion width and plate scale, in arcseconds
+# (stpsf/constants.py, INSTRUMENT_DETECTOR_CHARGE_DIFFUSION_DEFAULT_PARAMETERS).
+STPSF_DIFFUSION_ARCSEC_LW = 0.018
+PLATE_SCALE_ARCSEC_LW = 0.063
 
-# Charge-diffusion width in arcseconds per channel, from the STPSF 2.2.0 defaults
-# (stpsf/constants.py, INSTRUMENT_DETECTOR_CHARGE_DIFFUSION_DEFAULT_PARAMETERS). STPSF
-# labels them placeholders fitted to preliminary empirical PSFs, so they are a heuristic
-# prior width, not a measured sensor constant; the width in micrometres is the width in
-# arcseconds over the plate scale below times the pixel pitch.
-STPSF_DIFFUSION_ARCSEC = {"SW": 0.0062, "LW": 0.018}
-PLATE_SCALE_ARCSEC = {"SW": 0.031, "LW": 0.063}
-
-# Level of the stop raster that the outline follows: half transmission.
-OUTLINE_LEVEL = 0.5
-# A contour vertex is dropped when it lies this close to the chord of its neighbours,
-# in samples.
-_COLLINEAR_TOL_SAMPLES = 1e-6  # tol: algorithm, 1 ppm of a squared sample step
 _NODE_MATCH_RTOL = 1e-6  # tol: algorithm, node match, float32 epsilon is 1.2e-7
 _CLOCK_MATCH_ATOL = 1e-9  # tol: algorithm, radians, two factorizations of one basis
 
@@ -126,7 +118,10 @@ class NIRCamHeader:
         gain_e_per_dn: Detector gain in electrons per data number.
         ipc_alpha: Nearest-neighbour inter-pixel coupling fraction (CRDS ``ALPHA``).
         ipc_beta: Diagonal-neighbour coupling fraction (CRDS ``BETA``).
+        diffusion_sigma_um: Charge-diffusion width in micrometres.
         pixel_pitch_um: Physical pixel pitch in micrometres.
+        read_noise_e_rms: Read noise in electrons per read.
+        dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
         bunit: Unit of the data, ``"MJy/sr"`` for a calibrated image.
         provenance: ``(key, source)`` pairs naming where each value came from.
     """
@@ -136,7 +131,10 @@ class NIRCamHeader:
     gain_e_per_dn: float
     ipc_alpha: float
     ipc_beta: float
+    diffusion_sigma_um: float
     pixel_pitch_um: float = PIXEL_PITCH_UM
+    read_noise_e_rms: float = 0.0
+    dark_current_e_per_pixel_s: float = 0.0
     bunit: str = "MJy/sr"
     provenance: tuple = ()
 
@@ -160,13 +158,24 @@ NRCALONG_F444W_HEADER = NIRCamHeader(
     gain_e_per_dn=1.82,
     ipc_alpha=0.0062037,
     ipc_beta=0.0003619,
+    diffusion_sigma_um=STPSF_DIFFUSION_ARCSEC_LW
+    / PLATE_SCALE_ARCSEC_LW
+    * PIXEL_PITCH_UM,
     provenance=(
         ("photmjsr", "jwst_nircam_photom_0168"),
         ("pixar_sr", "exposure header PIXAR_SR"),
         ("gain_e_per_dn", "jwst_nircam_gain_0097"),
         ("ipc_alpha", "jwst_nircam_ipc_0028 ALPHA"),
         ("ipc_beta", "jwst_nircam_ipc_0028 BETA"),
+        (
+            "diffusion_sigma_um",
+            "STPSF 2.2.0 long-wavelength default, 0.018 arcsec over the 0.063 arcsec "
+            "plate scale times the pitch; a placeholder STPSF fitted to preliminary "
+            "empirical PSFs, a heuristic prior and not a measured sensor constant",
+        ),
         ("pixel_pitch_um", "NIRCam H2RG sensor chip assembly pitch"),
+        ("read_noise_e_rms", "not modelled: zero"),
+        ("dark_current_e_per_pixel_s", "not modelled: zero"),
     ),
 )
 
@@ -194,172 +203,51 @@ def throughput_breaks_nm(wavelengths_nm, response, *, kink_rtol=1e-3):
     return x[1:-1][jump]
 
 
-def _contour_loops(values, level):
-    """Closed level-set loops of a padded raster, in (column, row) sample coordinates.
-
-    Marching squares with linear interpolation along the cell edges; an ambiguous cell
-    joins the transmitting corners when its centre value is above the level.
-
-    Args:
-        values: Host array ``(ny, nx)`` whose outer ring is below ``level``.
-        level: The contour level.
-
-    Returns:
-        List of ``(n, 2)`` host arrays of ``(column, row)`` vertices, each closed.
-    """
-    ny, nx = values.shape
-    inside = values > level
-    points = {}
-
-    def vertex(r0, c0, r1, c1):
-        key = (r0, c0, r1, c1) if (r0, c0) < (r1, c1) else (r1, c1, r0, c0)
-        if key not in points:
-            v0, v1 = values[r0, c0], values[r1, c1]
-            t = (level - v0) / (v1 - v0)
-            points[key] = (c0 + t * (c1 - c0), r0 + t * (r1 - r0))
-        return key
-
-    links = {}
-
-    def join(a, b):
-        links.setdefault(a, []).append(b)
-        links.setdefault(b, []).append(a)
-
-    for r in range(ny - 1):
-        for c in range(nx - 1):
-            tl, tr = inside[r, c], inside[r, c + 1]
-            bl, br = inside[r + 1, c], inside[r + 1, c + 1]
-            top = (r, c, r, c + 1) if tl != tr else None
-            right = (r, c + 1, r + 1, c + 1) if tr != br else None
-            bottom = (r + 1, c, r + 1, c + 1) if bl != br else None
-            left = (r, c, r + 1, c) if tl != bl else None
-            cut = [e for e in (top, right, bottom, left) if e is not None]
-            if len(cut) == 2:
-                join(vertex(*cut[0]), vertex(*cut[1]))
-            elif len(cut) == 4:
-                centre = 0.25 * (
-                    values[r, c]
-                    + values[r, c + 1]
-                    + values[r + 1, c]
-                    + values[r + 1, c + 1]
-                )
-                together = (centre > level) == bool(tl)
-                if together:
-                    join(vertex(*top), vertex(*left))
-                    join(vertex(*bottom), vertex(*right))
-                else:
-                    join(vertex(*top), vertex(*right))
-                    join(vertex(*bottom), vertex(*left))
-    loops, seen = [], set()
-    for start in links:
-        if start in seen:
-            continue
-        chain, previous, node = [start], None, start
-        seen.add(start)
-        while True:
-            nxt = [n for n in links[node] if n != previous]
-            node_next = nxt[0] if nxt else links[node][0]
-            if node_next == start:
-                break
-            if node_next in seen:
-                break
-            chain.append(node_next)
-            seen.add(node_next)
-            previous, node = node, node_next
-        loops.append(np.array([points[k] for k in chain], dtype=np.float64))
-    return loops
-
-
-def _simplify(loop):
-    """Drop the vertices of a closed polyline that lie on a neighbour chord."""
-    keep = []
-    n = len(loop)
-    for i in range(n):
-        p, q, r = loop[i - 1], loop[i], loop[(i + 1) % n]
-        cross = (q[0] - p[0]) * (r[1] - q[1]) - (q[1] - p[1]) * (r[0] - q[0])
-        if abs(cross) > _COLLINEAR_TOL_SAMPLES * max(
-            float(np.hypot(*(q - p))) * float(np.hypot(*(r - q))), 1.0
-        ):
-            keep.append(i)
-    return loop[keep]
-
-
-def _bilinear(values, col, row):
-    """Bilinear sample of a raster at fractional ``(col, row)`` (host)."""
-    ny, nx = values.shape
-    c0 = int(np.clip(np.floor(col), 0, nx - 2))
-    r0 = int(np.clip(np.floor(row), 0, ny - 2))
-    fc, fr = col - c0, row - r0
-    return (
-        values[r0, c0] * (1 - fc) * (1 - fr)
-        + values[r0, c0 + 1] * fc * (1 - fr)
-        + values[r0 + 1, c0] * (1 - fc) * fr
-        + values[r0 + 1, c0 + 1] * fc * fr
-    )
-
-
-def lyot_outline(
-    lyot_amplitude, pupil_diameter_m, *, frame=LYOT_FRAME, level=OUTLINE_LEVEL
-):
-    """The stop outline of a Lyot raster: its level-set contour, in meters.
+def lyot_outline(lyot_amplitude, pupil_diameter_m):
+    """The stop outline of a Lyot raster: its level-one-half contour, in meters.
 
     This is a declared reconstruction. The raster is the only public description of the
-    stop, so the outline is its ``level`` contour, with linear interpolation of the
-    sample values along the cell edges; a graded raster (area coverage) therefore gives
-    the edge to a fraction of a sample, and a binary raster gives its staircase to half
-    a sample. Loops are oriented with the transmitting side on the left (outer loops
-    counterclockwise, holes clockwise), and vertices that lie on the chord of their
-    neighbours are dropped.
+    stop, so the outline is its half-transmission contour as
+    ``physicaloptix.contour_loops`` draws it, with linear interpolation of the sample
+    values along the cell edges; a graded raster (area coverage) therefore gives the
+    edge to a fraction of a sample, and a binary raster gives its staircase to half a
+    sample. Loops run with the transmitting side on the left (outer loops
+    counterclockwise, holes clockwise).
 
     Args:
         lyot_amplitude: Host-readable array ``(n, n)`` of the stop transmission on the
             pupil grid of ``NIRCamInputs``, in the exit frame.
         pupil_diameter_m: Pupil diameter in meters, the extent of the raster.
-        frame: Name of the outline frame; a state's placement carries the same name.
-        level: Contour level between zero and one.
 
     Returns:
-        The ``optixstuff.Outline`` in meters.
+        The ``optixstuff.Outline`` in meters, in the ``"lyot_exit"`` frame.
 
     Raises:
-        ValueError: The raster is not square or holds no contour at ``level``.
+        ValueError: The raster is not square or holds no contour.
     """
     raster = np.asarray(lyot_amplitude, dtype=np.float64)
     if raster.ndim != 2 or raster.shape[0] != raster.shape[1]:
         # check (invariant)
         raise ValueError(f"the stop raster must be square, got {raster.shape}")
     n = raster.shape[0]
-    padded = np.pad(raster, 1)
-    loops = _contour_loops(padded, level)
+    loops = contour_loops(np.pad(raster, 1))
     if not loops:
         # check (invariant)
-        raise ValueError(f"the stop raster has no contour at level {level}")
+        raise ValueError("the stop raster has no contour at half transmission")
     grid = PixelGrid.pupil(n)
-    (a, b), (c, d) = grid.basis
+    (a, b), (c, d) = grid.basis  # the identity scaled by 1 / n: it keeps orientation
     to_m = float(pupil_diameter_m)
-    placed = []
+    edges = []
     for loop in loops:
-        loop = _simplify(loop)
-        col, row = loop[:, 0] - 1.0, loop[:, 1] - 1.0  # undo the pad
-        dx, dy = col - grid.center_x, row - grid.center_y
+        dx, dy = loop[:, 0] - 1.0 - grid.center_x, loop[:, 1] - 1.0 - grid.center_y
         xy = np.stack([to_m * (a * dx + b * dy), to_m * (c * dx + d * dy)], axis=1)
-        step = xy[1] - xy[0]
-        mid = 0.5 * (xy[0] + xy[1])
-        left = np.array([-step[1], step[0]]) / np.hypot(*step)
-        probe = mid + 0.1 * to_m / n * left
-        # Back to sample coordinates through the inverse basis, then look up the side.
-        inverse = np.linalg.inv(np.array([[a, b], [c, d]]))
-        pc, pr = inverse @ (probe / to_m)
-        value = _bilinear(raster, pc + grid.center_x, pr + grid.center_y)
-        placed.append(xy if value > level else xy[::-1])
-    edges = [
-        [
-            Segment(tuple(p), tuple(q))
-            for p, q in zip(xy, np.roll(xy, -1, axis=0), strict=True)
-        ]
-        for xy in placed
-    ]
-    return Outline.from_loops(edges, unit="m", frame=frame)
+        edges.append(
+            [
+                Segment(tuple(p), tuple(q))
+                for p, q in zip(xy, np.roll(xy, -1, axis=0), strict=True)
+            ]
+        )
+    return Outline.from_loops(edges, unit="m", frame=LYOT_FRAME)
 
 
 def _interp_cube(wavelengths_nm, cube, nodes_nm):
@@ -381,18 +269,6 @@ def _interp_cube(wavelengths_nm, cube, nodes_nm):
     return out
 
 
-def _clock_of(basis, pupil_grid, pupil_diameter_m):
-    """The static clock of a native basis (the rotation of its QR split)."""
-    probe = PixelGrid(
-        (2, 2),
-        0.0,
-        0.0,
-        tuple(tuple(float(v) for v in row) for row in basis),
-        "arcsec",
-    )
-    return AffineFraunhofer(pupil_grid, probe, pupil_diameter_m).clock_rad
-
-
 class NIRCamOptics(AbstractObservationOptics):
     """The NIRCam builder of the observation forward model.
 
@@ -408,11 +284,13 @@ class NIRCamOptics(AbstractObservationOptics):
         pupil_xy_m: Coordinates ``(2, n, n)`` in meters of the pupil samples the
             telescope surfaces are evaluated on.
         path: Identifier of the optical train the zero point was built for.
-        entrance_from_detector: The relay reflection, ``((1, 0), (0, -1))``.
+        placement_qualified: The placement coordinates the stop renderer has passed a
+            reference test for (its ``qualified`` list).
         ote_weight_digest: Stamp of the nominal entrance amplitude the OTE basis uses.
         n_si_coeffs: Number of instrument residual coefficients.
-        relay: The band path with the keyed stages in place of the fixed ones.
-        nodes_nm: The wavelength nodes the relay and the zero point were built at.
+        relay: The band path with the keyed stages in place of the fixed ones; it ends
+            at the SI stage, and its ``wavelengths_nm`` are the nodes the relay and the
+            zero point were built at.
         oversample: Integer refinement of the node images over the native grid.
         clock_rad: Static clock of the detector basis, radians.
         si_basis: Tilt-free SI modes ``(n_si_coeffs, n, n)`` in nanometers.
@@ -425,16 +303,32 @@ class NIRCamOptics(AbstractObservationOptics):
     parity: int = eqx.field(static=True)
     pupil_xy_m: Array
     path: str = eqx.field(static=True)
-    entrance_from_detector: tuple = eqx.field(static=True)
+    placement_qualified: tuple = eqx.field(static=True)
     ote_weight_digest: str = eqx.field(static=True)
     n_si_coeffs: int = eqx.field(static=True)
     relay: PolychromaticPath
-    nodes_nm: tuple = eqx.field(static=True)
     oversample: int = eqx.field(static=True)
     clock_rad: float = eqx.field(static=True)
     si_basis: Array
     throughput_nm: tuple = eqx.field(static=True)
     throughput_response: tuple = eqx.field(static=True)
+
+    def nominal_state(self, name="nominal"):
+        """The stop state at zero placement and zero edge offset.
+
+        Args:
+            name: Key name of the state.
+
+        Returns:
+            The ``InstrumentState``.
+        """
+        outline = self.outline
+        return InstrumentState(
+            Placement(frame=outline.frame),
+            instrument=self.name,
+            outline_digest=outline.digest,
+            name=name,
+        )
 
     def response_at(self, nodes_nm):
         """The declared response table, linearly interpolated at the nodes.
@@ -458,24 +352,18 @@ class NIRCamOptics(AbstractObservationOptics):
             nodes = np.asarray(nodes_nm, dtype=np.float64)
         except (TypeError, jnp.exceptions.TracerArrayConversionError):
             return  # traced nodes cannot be compared; the relay's own are used
-        if nodes.shape != (len(self.nodes_nm),) or not np.allclose(
-            nodes, self.nodes_nm, rtol=_NODE_MATCH_RTOL, atol=0
+        built = self.relay.wavelengths_nm
+        if nodes.shape != (len(built),) or not np.allclose(
+            nodes, built, rtol=_NODE_MATCH_RTOL, atol=0
         ):
             # check (seam: nodes of the call against the nodes the relay was built at)
             raise ValueError(
                 "the optics were built at the nodes "
-                f"{self.nodes_nm} nm and are called with {tuple(nodes.tolist())}"
+                f"{built} nm and are called with {tuple(nodes.tolist())}"
             )
 
     def _stage_ops(self, *, state, opd_nm=None, si_opd_nm=None):
         """The relay path with the stop at ``state`` and the keyed wavefronts."""
-        if state.outline_digest != self.outline.digest:
-            # check (seam: the keyed state against the outline of this instrument)
-            raise ValueError(
-                f"the state {state.name!r} places the outline "
-                f"{state.outline_digest!r}, not this instrument's "
-                f"{self.outline.digest!r}"
-            )
         stages = []
         for stage in self.relay.path.stages:
             op = stage.op
@@ -492,8 +380,6 @@ class NIRCamOptics(AbstractObservationOptics):
 
     def _si_opd(self, si_coeffs, like_array):
         coeffs = jnp.asarray(si_coeffs, dtype=like_array.dtype)
-        if self.n_si_coeffs == 0:
-            return jnp.zeros(self.pupil_xy_m.shape[1:], like_array.dtype)
         return jnp.tensordot(coeffs, self.si_basis.astype(like_array.dtype), axes=1)
 
     def node_fractions(
@@ -512,12 +398,12 @@ class NIRCamOptics(AbstractObservationOptics):
 
         The final stage is the affine evaluator on ``grid.refined(oversample,
         margin_px)``: the exposure's own basis, with the header mask centre as the
-        optical axis and the registration as a traced displacement. The offsets are
-        already on the entrance frame; the relay rotates them into the clocked frame.
+        optical axis and the registration as a traced displacement. The offsets are on
+        the detector frame; the relay applies its own reflection and the clock.
 
         Args:
             nodes_nm: Wavelength nodes in nm; they must be the nodes of the relay.
-            offsets_arcsec: Entrance-frame source offsets, shape ``(S, 2)``.
+            offsets_arcsec: Detector-frame source offsets, shape ``(S, 2)``.
             registration_arcsec: Detector displacement of the image, shape ``(2,)``.
             grid: The native exposure grid, crop-local.
             margin_px: Native pixels of real field beyond the crop on every side.
@@ -529,8 +415,8 @@ class NIRCamOptics(AbstractObservationOptics):
             Integral ``Image`` over ``("source", "node")`` on the refined grid.
 
         Raises:
-            ValueError: The nodes differ from the relay's, the state places another
-                outline, or the grid's clock is not the clock of this instrument.
+            ValueError: The nodes differ from the relay's or the grid's clock is not the
+                clock of this instrument.
         """
         self._check_nodes(nodes_nm)
         fine = grid.refined(self.oversample, margin_px)
@@ -552,7 +438,7 @@ class NIRCamOptics(AbstractObservationOptics):
             opd_nm=jnp.asarray(opd_nm, dtype),
             si_opd_nm=self._si_opd(si_coeffs, jnp.zeros((), dtype)),
         )
-        stages[-1] = Stage(stages[-1].name, evaluator)
+        stages.append(Stage("science_focal", evaluator))
         model = dataclasses.replace(self.relay, path=OpticalPath(tuple(stages)))
         sources = [PointSource(offsets[i]) for i in range(offsets.shape[0])]
         return model.node_fractions(
@@ -577,7 +463,7 @@ class NIRCamOptics(AbstractObservationOptics):
         return reference_node_fractions(
             OpticalPath(tuple(stages)),
             self.relay.entrance,
-            np.asarray(self.nodes_nm),
+            np.asarray(self.relay.wavelengths_nm),
             through=through,
             without=without,
         )
@@ -610,23 +496,6 @@ class NIRCamInstrument:
         step = float(self.optics.relay.pupil_diameter_m) / n
         return PixelGrid.regular((n, n), step, "meter")
 
-    def nominal_state(self, name="nominal"):
-        """The stop state at zero placement and zero edge offset.
-
-        Args:
-            name: Key name of the state.
-
-        Returns:
-            The ``InstrumentState``.
-        """
-        outline = self.optics.outline
-        return InstrumentState(
-            Placement(frame=outline.frame),
-            instrument=self.optics.name,
-            outline_digest=outline.digest,
-            name=name,
-        )
-
     def ote_surface(self, coeffs=None):
         """A stamped OTE surface on the meter grid: tilt-free modes with ``coeffs``.
 
@@ -637,12 +506,10 @@ class NIRCamInstrument:
             A ``physicaloptix.elements.PhaseScreen`` that can be a ``TelescopeEpoch``
             surface.
         """
-        from physicaloptix.elements import PhaseScreen
-
         return PhaseScreen(
             self.ote_basis.mode_basis(coeffs),
             self._meter_grid(),
-            wavelength_nm=self.optics.nodes_nm[0],
+            wavelength_nm=self.optics.relay.wavelengths_nm[0],
         )
 
     def baseline_surface(self):
@@ -654,29 +521,15 @@ class NIRCamInstrument:
         """
         if self.baseline_opd_nm is None:
             return None
-        from physicaloptix.elements import ModeBasis, PhaseScreen
-
         basis = ModeBasis(
             B=self.baseline_opd_nm[None],
             coeffs=jnp.ones(1, dtype=self.baseline_opd_nm.dtype),
             weight_digest=self.optics.ote_weight_digest,
         )
         return PhaseScreen(
-            basis, self._meter_grid(), wavelength_nm=self.optics.nodes_nm[0]
-        )
-
-    def si_epoch(self, coeffs, name):
-        """An instrument epoch with ``coeffs`` on the SI basis.
-
-        Args:
-            coeffs: Coefficients, shape ``(n_si_coeffs,)``.
-            name: Key name of the epoch.
-
-        Returns:
-            The ``InstrumentEpoch``.
-        """
-        return InstrumentEpoch(
-            jnp.asarray(coeffs), instrument=self.optics.name, name=name
+            basis,
+            self._meter_grid(),
+            wavelength_nm=self.optics.relay.wavelengths_nm[0],
         )
 
 
@@ -704,12 +557,7 @@ def nircam_instrument(
     si_map=None,
     n_ote_modes=11,
     n_si_modes=11,
-    channel="LW",
-    diffusion_sigma_um=None,
     readout=None,
-    readout_mode="",
-    read_noise_e_rms=0.0,
-    dark_current_e_per_pixel_s=0.0,
     stop_oversample=4,
 ):
     """Build the NIRCam optics, detector and zero point for one band.
@@ -719,7 +567,8 @@ def nircam_instrument(
             baseline OTE OPD, focal mask, Lyot raster and SI support. A Lyot raster is
             required: the stop outline is built from it (``lyot_outline``).
         band: The observed ``optixstuff.Band``.
-        header: The ``NIRCamHeader`` of calibration values.
+        header: The ``NIRCamHeader`` of calibration values, including the detector's
+            diffusion width, read noise and dark current.
         config: ``NIRCamConfig`` for the mask sampling and stage choices; its
             wavelength, source position, OTE toggle and plan options are overridden.
         throughput: ``(wavelengths_nm, response)`` of the relative system response over
@@ -741,13 +590,8 @@ def nircam_instrument(
             is taken as achromatic OPD.
         n_ote_modes: Noll modes of the OTE basis before piston, tip and tilt go.
         n_si_modes: Noll modes of the SI basis before piston, tip and tilt go.
-        channel: ``"SW"`` or ``"LW"``, which picks the default diffusion width.
-        diffusion_sigma_um: Charge-diffusion width in micrometres; the STPSF default of
-            the channel when None.
-        readout: A chargedup readout law; ``CoaddedReadout`` when None.
-        readout_mode: Label of the readout configuration the gain was measured for.
-        read_noise_e_rms: Read noise in electrons per read.
-        dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
+        readout: A chargedup readout law; ``CoaddedReadout`` when None. Its label is
+            stamped on the zero point.
         stop_oversample: Coverage sub-samples per axis when rasterizing the outline.
 
     Returns:
@@ -810,14 +654,19 @@ def nircam_instrument(
     model, _ = build_nircam_band(config, inputs, band_nodes)
 
     outline = lyot_outline(inputs.lyot_amplitude, diameter_m)
-    renderer = RasterStopRenderer.from_outline(
+    renderer = GeometricStopRenderer.from_outline(
         outline, pupil_grid, pupil_diameter_m=diameter_m, oversample=stop_oversample
     )
-    clock = _clock_of(basis, pupil_grid, diameter_m)
-    placeholder = PixelGrid((2, 2), 0.0, 0.0, tuple(map(tuple, basis)), "arcsec")
+    # One probe evaluator on a one-pixel grid of the real basis: it states the static
+    # clock and checks the sampling now; the science stage is appended per call.
+    probe_grid = PixelGrid((2, 2), 0.0, 0.0, tuple(map(tuple, basis)), "arcsec")
+    probe = AffineFraunhofer(pupil_grid, probe_grid.refined(oversample, 0), diameter_m)
+    clock = probe.clock_rad
     stages = []
     for stage in model.path.stages:
         op = stage.op
+        if stage.name == "science_focal":
+            continue
         if stage.name == "lyot_stop":
             op = PlacedStop(
                 renderer,
@@ -826,18 +675,11 @@ def nircam_instrument(
                 pupil_grid,
                 plane=PlaneKind.PUPIL,
             )
-        elif stage.name == "science_focal":
-            op = AffineFraunhofer(pupil_grid, placeholder, diameter_m)
         stages.append(Stage(stage.name, op))
     relay = dataclasses.replace(model, path=OpticalPath(tuple(stages)))
 
-    # The AffineFraunhofer needs a placeholder grid only to be a valid stage; check the
-    # sampling now, on a one-pixel grid of the real basis.
-    probe = placeholder.refined(oversample, 0)
     cutoffs = [
-        AffineFraunhofer(pupil_grid, probe, diameter_m)
-        .at_wavelength(float(w))
-        .optical_cutoff_cycles_per_pixel()
+        probe.at_wavelength(float(w)).optical_cutoff_cycles_per_pixel()
         for w in (nodes.min(), nodes.max())
     ]
     if not np.all(np.max(cutoffs, axis=0) < 0.5):
@@ -882,11 +724,10 @@ def nircam_instrument(
         parity=parity,
         pupil_xy_m=jnp.asarray(xy_m),
         path=train,
-        entrance_from_detector=_RELAY_ENTRANCE_FROM_DETECTOR,
+        placement_qualified=tuple(renderer.qualified),
         ote_weight_digest=ote_basis.weight_digest,
         n_si_coeffs=int(si_tilt_free.B.shape[0]),
         relay=relay,
-        nodes_nm=tuple(float(w) for w in nodes),
         oversample=int(oversample),
         clock_rad=float(clock),
         si_basis=si_tilt_free.B,
@@ -894,33 +735,21 @@ def nircam_instrument(
         throughput_response=tuple(float(v) for v in response),
     )
 
-    if diffusion_sigma_um is None:
-        diffusion_sigma_um = (
-            STPSF_DIFFUSION_ARCSEC[channel]
-            / PLATE_SCALE_ARCSEC[channel]
-            * header.pixel_pitch_um
-        )
     ipc = InterpixelCapacitance.from_kernel(header.coupling_kernel())
     detector = IntegratingDetector(
         pixel_scale_arcsec=pixel_scale,
         shape=tuple(detector_shape),
         qe=1.0,
-        response=ChargeResponse(diffusion_sigma_um),
+        response=ChargeResponse(header.diffusion_sigma_um),
         pixel_pitch_um=(header.pixel_pitch_um, header.pixel_pitch_um),
         ipc=ipc,
         gain_e_per_dn=header.gain_e_per_dn,
-        readout_mode=readout_mode,
         readout=CoaddedReadout() if readout is None else readout,
-        read_noise_e_rms=read_noise_e_rms,
-        dark_current_e_per_pixel_s=dark_current_e_per_pixel_s,
+        read_noise_e_rms=header.read_noise_e_rms,
+        dark_current_e_per_pixel_s=header.dark_current_e_per_pixel_s,
     )
 
-    nominal = InstrumentState(
-        Placement(frame=outline.frame),
-        instrument=name,
-        outline_digest=outline.digest,
-        name="nominal",
-    )
+    nominal = optics.nominal_state()
     r_k = np.asarray(
         optics.reference_node_fractions(nodes_nm=nodes, state=nominal),
         dtype=np.float64,
@@ -934,11 +763,11 @@ def nircam_instrument(
         reference_node_fractions=r_k,
         pixel_solid_angle_sr=header.pixar_sr,
         photmjsr=header.photmjsr,
-        gain=header.gain_e_per_dn,
+        gain=detector.gain_e_per_dn,
         data_unit=header.bunit,
         provenance=tuple((str(k), str(v)) for k, v in header.provenance),
         path=train,
-        readout=readout_mode,
+        readout=detector.readout.label,
     )
     instrument = ox.Instrument(name, detector=detector, zero_points=(zero_point,))
     baseline = (

@@ -228,19 +228,20 @@ all from public pieces and the values of an exposure header.
 
 | Piece | Built from |
 |-------|------------|
-| `NIRCamOptics` | the band path of `build_nircam_band`, with the Lyot stop as a placed outline, the OTE and SI wavefronts as keyed screens, and the science stage evaluated on the exposure's own grid |
+| `NIRCamOptics` | the band path of `build_nircam_band`, with the Lyot stop as a placed outline, the OTE and SI wavefronts as keyed screens, and the science stage evaluated on the exposure's own grid at each call |
 | stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy |
 | wavefront bases | Noll Zernike modes made tilt free under the nominal entrance amplitude (OTE) and under the stop and SI support (SI) |
 | band rule | Gauss-Legendre pieces split at the kinks of the response table |
 | detector | a `chargedup.IntegratingDetector`: pixel box, charge diffusion, inter-pixel coupling from the header `ALPHA` and `BETA`, gain |
 | zero point | `PHOTMJSR`, `PIXAR_SR` and the gain of the header, on the infinite aperture |
 
-The relay reflects y once. The optics declare that as
-`entrance_from_detector`, and the caller multiplies every detector-frame offset by
-it; the optics apply no reflection of their own. The clock of the detector basis
-is a static fact of the SIAF map and is checked against every grid the optics are
-called with. The charge-diffusion widths are the STPSF defaults, a heuristic prior
-and not a measured sensor constant.
+The relay reflects y once. The relay path owns that map as
+`entrance_from_detector` and applies it to the detector-frame source offsets, so
+neither the optics nor the caller reflect anything. The clock of the detector
+basis is a static fact of the SIAF map and is checked against every grid the
+optics are called with. The charge-diffusion width, read noise and dark current
+are fields of `NIRCamHeader`; the width of `NRCALONG_F444W_HEADER` is the STPSF
+default, a heuristic prior and not a measured sensor constant.
 
 ## Validation
 
