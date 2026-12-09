@@ -64,19 +64,23 @@ def test_every_destination_imports(module, name):
 
 
 def test_public_names_are_the_instrument_exports():
-    """The optical models and the NIRCam pixel response are package exports."""
+    """The optical models are package exports."""
     assert instrumentarium.__all__ == [
+        "NRCALONG_F444W_HEADER",
         "NIRCamBand",
         "NIRCamConfig",
+        "NIRCamHeader",
         "NIRCamInputs",
-        "NIRCamPixelResponse",
+        "NIRCamInstrument",
+        "NIRCamOptics",
         "RomanCompact",
         "RomanFull",
         "build_nircam",
         "build_nircam_band",
         "compile_train",
+        "lyot_outline",
         "mask_plane_field",
-        "nircam_detector_rates",
+        "nircam_instrument",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
 

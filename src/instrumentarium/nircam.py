@@ -84,14 +84,10 @@ mask and Lyot losses are kept.
 Band and pixels: ``build_nircam_band`` propagates each wavelength node of a
 ``NIRCamBand`` independently (its own lambda/D scale, OPD phase, source tilt,
 mask sampling and SI OPD) onto the one angular output grid set by the pixel
-scale, and sums the photon-weighted energy images.
-``integrate_detector_pixels`` then integrates detector pixels once, by summing
-the ``oversample x oversample`` samples inside each pixel (the composite
-midpoint rule, STPSF's ``DET_SAMP`` rule); no further pixel kernel may be
-applied afterwards. ``nircam_detector_rates`` is the detector route: it passes
-the detector's charge-diffusion kernel to the pixel integral and the electron
-rates through ``SelectedInstrument.detector_frame``, which applies the
-inter-pixel coupling (``NIRCamPixelResponse``).
+scale, and sums the photon-weighted energy images. Detector pixels, charge
+diffusion, inter-pixel coupling and gain belong to ``chargedup``; the observation
+builder ``nircam_instrument`` (module ``instrumentarium.nircam_instrument``) hands the
+band images to its ``IntegratingDetector``.
 
 Taps: ``OpticalPath.propagate(field, taps=...)`` records any stage output by
 name (``entrance_pupil``, ``ote_opd``, ``inversion``, ``focal_mask`` = the
@@ -112,12 +108,11 @@ from typing import NamedTuple
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import m2nm, two_pi
+from hwoutils.constants import arcsec2mas, m2nm, two_pi
 from hwoutils.conversions import arcsec_to_lambda_d, lambda_d_to_arcsec
 from hwoutils.precision import complex_of, like
 from hwoutils.radial import get_center
 from jaxtyping import Array
-from optixstuff import PixelResponse, Rates
 from optixstuff.grids import Frame, PixelGrid
 from physicaloptix.core import ChromaticTable, Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
@@ -127,6 +122,7 @@ from physicaloptix.elements import (
     FocalPlaneMask,
     GeometricStop,
     MaskModes,
+    MaskRegion,
     ModeBasis,
     ParametricFocalMask,
     PhaseScreen,
@@ -142,12 +138,17 @@ from physicaloptix.elements import (
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
-from physicaloptix.sources import PointSource, integrate_detector_pixels, point_source
+from physicaloptix.sources import PointSource, point_source
 from physicaloptix.transforms import Fraunhofer
 
 STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
 # How the Lyot stop is rendered at a shift (NIRCamConfig.lyot_render).
 LYOT_RENDERS = ("bilinear", "geometric")
+
+# The NIRCam relay reflects y once (the ``inversion`` stage), so a detector-frame offset
+# s_d reaches the entrance as E s_d with E = diag(1, -1): the one declaration of that
+# reflection, read by PolychromaticPath and by the observation optics.
+_RELAY_ENTRANCE_FROM_DETECTOR = ((1.0, 0.0), (0.0, -1.0))
 # Largest |analytic - sampled| accepted when a bundle's sampled focal mask is
 # checked against its recorded analytic parameters (float64 evaluation noise).
 MASK_CHECK_ATOL = 1e-12  # tol: algorithm, 1e-12 in amplitude transmission
@@ -914,6 +915,31 @@ class NIRCamInputs(eqx.Module):
         )
 
 
+# A region edge the bundle leaves open is placed far beyond any mask window.
+_OPEN_EDGE_ARCSEC = 1.0e3
+
+
+def mask_region(x_lo, x_hi, y_lo, y_hi, amplitude):
+    """A rectangular mask region from bounds in arcsec, a bound of None left open.
+
+    Args:
+        x_lo: Left edge in arcsec relative to the mask centre, or None.
+        x_hi: Right edge in arcsec, or None.
+        y_lo: Lower edge in arcsec, or None.
+        y_hi: Upper edge in arcsec, or None.
+        amplitude: Amplitude transmission inside the region.
+
+    Returns:
+        The ``physicaloptix.elements.MaskRegion`` of the rectangle; an open edge sits
+        at ``_OPEN_EDGE_ARCSEC``.
+    """
+    edges = [
+        (-_OPEN_EDGE_ARCSEC if i % 2 == 0 else _OPEN_EDGE_ARCSEC) if v is None else v
+        for i, v in enumerate((x_lo, x_hi, y_lo, y_hi))
+    ]
+    return MaskRegion.box(*(float(e) * arcsec2mas for e in edges), amplitude)
+
+
 def _read_focal_mask(read, entry):
     """Build the analytic round mask from a bundle entry and verify it.
 
@@ -938,7 +964,13 @@ def _read_focal_mask(read, entry):
         x_range = region.get("x_range") or (None, None)
         y_range = region.get("y_range") or (None, None)
         regions.append(
-            (x_range[0], x_range[1], y_range[0], y_range[1], float(region["amplitude"]))
+            mask_region(
+                x_range[0],
+                x_range[1],
+                y_range[0],
+                y_range[1],
+                float(region["amplitude"]),
+            )
         )
     mask = BandLimitedRoundMask(
         sigma_per_arcsec=float(analytic["sigma_per_arcsec"]),
@@ -962,20 +994,21 @@ def _read_focal_mask(read, entry):
     npix = sampled.shape[0]
     x = (np.arange(npix) - float(header["CENTERX"])) * step
     y = (np.arange(npix) - float(header["CENTERY"])) * step
-    diff = float(
-        np.abs(mask.transmission(x[np.newaxis, :], y[:, np.newaxis]) - sampled).max()
-    )
-    if not diff <= MASK_CHECK_ATOL:
+    analytic_values = mask.transmission(x[np.newaxis, :], y[:, np.newaxis])
+    diff = float(np.abs(np.asarray(analytic_values) - sampled).max())
+    # The profile evaluates at the working precision; the file check cannot be tighter.
+    atol = max(MASK_CHECK_ATOL, 64.0 * float(jnp.finfo(analytic_values.dtype).eps))
+    if not diff <= atol:
         raise ValueError(
             f"the analytic focal mask does not reproduce the sampled mask: "
-            f"max |analytic - sampled| = {diff:.3e} > {MASK_CHECK_ATOL:.0e}"
+            f"max |analytic - sampled| = {diff:.3e} > {atol:.0e}"
         )
     check = {
         "max_abs_diff_analytic_vs_sampled": diff,
         "sampled_npix": npix,
         "sampled_pixscale_arcsec": step,
         "sampled_wavelength_m": header.get("WAVELEN"),
-        "atol": MASK_CHECK_ATOL,
+        "atol": atol,
     }
     return mask, check
 
@@ -1444,8 +1477,9 @@ def build_nircam_band(config, inputs, band):
 
     Returns:
         ``(model, source)``: the ``PolychromaticPath`` (with the NIRCam y
-        reflection as its source parity), planned when ``config.planned``, and the
-        ``PointSource`` at the configured position.
+        reflection as its ``entrance_from_detector``), planned when ``config.planned``,
+        and the ``PointSource`` that lands at the configured detector-frame position
+        (its entrance-frame position is the configured one times the reflection).
 
     Raises:
         ValueError: ``mask_modes`` is set and the focal mask is absent or has
@@ -1523,7 +1557,7 @@ def build_nircam_band(config, inputs, band):
         nodes,
         band.weights,
         inputs.pupil_diameter_m,
-        source_parity=(1, -1),
+        entrance_from_detector=_RELAY_ENTRANCE_FROM_DETECTOR,
     )
     if config.planned:
         if config.lyot_max_shift_px is not None and _LYOT_STOP_STAGE not in first:
@@ -1540,254 +1574,7 @@ def build_nircam_band(config, inputs, band):
         model = model.plan(
             PlanDomain(shift_bound_px=config.lyot_max_shift_px, free=config.free_stages)
         )
-    return model, PointSource(
-        like(config.source_position_arcsec, zero_opd), flux=like(1.0, zero_opd)
+    entrance_position = like(config.source_position_arcsec, zero_opd) @ like(
+        _RELAY_ENTRANCE_FROM_DETECTOR, zero_opd
     )
-
-
-# Inter-pixel capacitance of the ten NIRCam detectors, as the JWST calibration
-# reference files record it: the deconvolution kernel that undoes the coupling,
-# symmetric about the centre, as (file, centre, edge, corner) with the edge and
-# corner taps negative. Context jwst_1584.pmap, reftype IPC, pedigree GROUND,
-# USEAFTER 2015-10-01, one file per detector (no filter dependence).
-_IPC_DECONVOLUTION = {
-    "NRCA1": (
-        "jwst_nircam_ipc_0026.fits",
-        1.021422028541565,
-        -0.005186453927308321,
-        -0.0001690462086116895,
-    ),
-    "NRCA2": (
-        "jwst_nircam_ipc_0025.fits",
-        1.0228941440582275,
-        -0.00551206897944212,
-        -0.0002114643284585327,
-    ),
-    "NRCA3": (
-        "jwst_nircam_ipc_0030.fits",
-        1.0248963832855225,
-        -0.005992230959236622,
-        -0.0002318660554010421,
-    ),
-    "NRCA4": (
-        "jwst_nircam_ipc_0021.fits",
-        1.0247453451156616,
-        -0.005941002629697323,
-        -0.00024534622207283974,
-    ),
-    "NRCALONG": (
-        "jwst_nircam_ipc_0028.fits",
-        1.027340292930603,
-        -0.006536541040986776,
-        -0.00029853315209038556,
-    ),
-    "NRCB1": (
-        "jwst_nircam_ipc_0029.fits",
-        1.0224826335906982,
-        -0.005417980719357729,
-        -0.00020268384832888842,
-    ),
-    "NRCB2": (
-        "jwst_nircam_ipc_0024.fits",
-        1.0204411745071411,
-        -0.004935708828270435,
-        -0.00017459297669120133,
-    ),
-    "NRCB3": (
-        "jwst_nircam_ipc_0022.fits",
-        1.023924469947815,
-        -0.005763490218669176,
-        -0.00021762942196801305,
-    ),
-    "NRCB4": (
-        "jwst_nircam_ipc_0027.fits",
-        1.0249489545822144,
-        -0.0060067144222557545,
-        -0.00023051087919156998,
-    ),
-    "NRCBLONG": (
-        "jwst_nircam_ipc_0023.fits",
-        1.024877667427063,
-        -0.005936294794082642,
-        -0.00028312651556916535,
-    ),
-}
-# Gaussian charge-diffusion width in arcseconds per channel, from the STPSF 2.2.0
-# defaults (stpsf/constants.py,
-# INSTRUMENT_DETECTOR_CHARGE_DIFFUSION_DEFAULT_PARAMETERS). STPSF labels them
-# placeholders fitted to preliminary empirical PSFs, so they are a heuristic
-# width, not a measured sensor constant. The width in detector pixels divides by
-# the nominal NIRCam plate scale of the channel below (STPSF itself divides by
-# the plate scale of the image it convolves).
-_DIFFUSION_ARCSEC = {"SW": 0.0062, "LW": 0.018}
-_PIXEL_SCALE_ARCSEC = {"SW": 0.031, "LW": 0.063}
-
-
-def _ipc_coupling_kernel(centre, edge, corner):
-    """Invert a symmetric 3 by 3 deconvolution kernel into a coupling kernel.
-
-    The inverse is taken on a periodic 64 by 64 grid, where the wrap-around is
-    far below roundoff for these kernels, then cropped to 3 by 3 and
-    normalized to unit sum.
-
-    Returns:
-        ``(taps, dropped)``: the ``(3, 3)`` unit-sum taps and the charge
-        fraction the crop removed before normalizing.
-    """
-    n = 64
-    deconvolution = np.zeros((n, n))
-    deconvolution[:3, :3] = [
-        [corner, edge, corner],
-        [edge, centre, edge],
-        [corner, edge, corner],
-    ]
-    deconvolution = np.roll(deconvolution, (-1, -1), (0, 1))
-    full = np.real(np.fft.ifft2(1 / np.fft.fft2(deconvolution)))
-    taps = np.roll(full, (1, 1), (0, 1))[:3, :3]
-    return taps / taps.sum(), float((full.sum() - taps.sum()) / full.sum())
-
-
-class NIRCamPixelResponse(PixelResponse):
-    """The sensor response of one NIRCam detector, with where its values came from.
-
-    ``from_detector`` is the NIRCam builder of ``PixelResponse``. Install it on the
-    detector the NIRCam builder returns (``pixel_response=`` of the detector), so
-    that ``SelectedInstrument.detector_frame`` and the pixel integral of
-    ``nircam_detector_rates`` apply it.
-
-    Attributes:
-        provenance: The public sources of the values and how they were reduced.
-    """
-
-    provenance: Mapping = eqx.field(
-        static=True, default_factory=dict, converter=_Provenance, kw_only=True
-    )
-
-    @classmethod
-    def from_detector(cls, detector, *, diffusion=True):
-        """Build the response of one NIRCam detector from public documentation.
-
-        The coupling kernel is the inverse of the JWST CRDS NIRCam IPC
-        deconvolution kernel of the detector, cropped to 3 by 3 and normalized
-        (the recorded ``ipc_dropped_fraction`` is what the crop removed). The
-        charge-diffusion width is the STPSF 2.2.0 default of the detector's
-        channel, in detector pixels. Neither is a calibrated flight value: the
-        IPC file has ground pedigree and the diffusion width is a heuristic.
-
-        Args:
-            detector: CRDS detector name, ``NRCA1`` to ``NRCA4``, ``NRCALONG``,
-                ``NRCB1`` to ``NRCB4`` or ``NRCBLONG``.
-            diffusion: Set the diffusion width; False leaves it None.
-
-        Returns:
-            The response, with its sources in ``provenance``.
-
-        Raises:
-            ValueError: The detector name is not a NIRCam detector.
-        """
-        if detector not in _IPC_DECONVOLUTION:
-            raise ValueError(
-                f"unknown NIRCam detector {detector!r}; use one of "
-                f"{sorted(_IPC_DECONVOLUTION)}"
-            )
-        file, centre, edge, corner = _IPC_DECONVOLUTION[detector]
-        taps, dropped = _ipc_coupling_kernel(centre, edge, corner)
-        channel = "LW" if detector.endswith("LONG") else "SW"
-        sigma_px = _DIFFUSION_ARCSEC[channel] / _PIXEL_SCALE_ARCSEC[channel]
-        provenance = {
-            "detector": detector,
-            "ipc_source": "JWST CRDS NIRCam IPC reference file (deconvolution kernel)",
-            "ipc_file": file,
-            "ipc_context": "jwst_1584.pmap",
-            "ipc_pedigree": "GROUND",
-            "ipc_useafter": "2015-10-01T00:00:00",
-            "ipc_deconvolution_centre": centre,
-            "ipc_deconvolution_edge": edge,
-            "ipc_deconvolution_corner": corner,
-            "ipc_reduction": "inverse on a periodic grid, cropped to 3 by 3, unit sum",
-            "ipc_dropped_fraction": dropped,
-        }
-        if diffusion:
-            provenance |= {
-                "diffusion_source": "STPSF 2.2.0 constants, charge diffusion default",
-                "diffusion_sigma_arcsec": _DIFFUSION_ARCSEC[channel],
-                "diffusion_pixel_scale_arcsec": _PIXEL_SCALE_ARCSEC[channel],
-                "diffusion_pixel_scale_note": "nominal channel plate scale",
-                "diffusion_status": "placeholder fitted to preliminary empirical PSFs",
-            }
-        return cls(
-            diffusion_sigma_px=sigma_px if diffusion else None,
-            ipc_kernel=taps,
-            provenance=provenance,
-        )
-
-
-def nircam_detector_rates(
-    config,
-    inputs,
-    band,
-    selected,
-    *,
-    electron_rate,
-    bandpass,
-    shift_px=None,
-    conditions=None,
-):
-    """Render one source through the detector of a selected instrument.
-
-    The band image (``build_nircam_band``) is integrated over detector pixels
-    with the installed response's charge-diffusion kernel and the detector
-    registration ``shift_px``, scaled by the source's electron rate, and
-    passed through ``SelectedInstrument.detector_frame``, which applies the
-    inter-pixel coupling. With no ``pixel_response`` installed it is the plain
-    pixel sum.
-
-    Args:
-        config: The NIRCam configuration (its ``oversample`` sets the kernel).
-        inputs: The prescription.
-        band: The nodes and weights.
-        selected: The ``SelectedInstrument`` whose detector frames the rates.
-        electron_rate: Total source rate in electron/s; the image is the
-            fraction of that rate per sample.
-        bandpass: The ``optixstuff.Band`` the rates are labelled with.
-        shift_px: Optional ``(dy, dx)`` displacement of the image content in
-            detector pixels; positive moves content down and right, as in
-            ``physicaloptix.sources.integrate_detector_pixels``.
-        conditions: Exposure coordinates for the installed pixel records,
-            passed to ``detector_frame``.
-
-    Returns:
-        Detector-frame electron ``Rates`` with the source in ``planet``,
-        shaped ``(1, ny, nx)``.
-
-    Raises:
-        ValueError: The configuration's detector shape or pixel scale differs
-            from the selected detector's.
-    """
-    detector = selected.detector
-    if (config.detector_npix, config.detector_npix) != tuple(detector.shape) or not (
-        math.isclose(
-            config.pixel_scale_arcsec,
-            detector.pixel_scale_arcsec,
-            rel_tol=1e-9,
-            abs_tol=0.0,
-        )
-    ):
-        raise ValueError(
-            f"the configuration renders {config.detector_npix} pixels at "
-            f"{config.pixel_scale_arcsec} arcsec but the detector is "
-            f"{tuple(detector.shape)} at {detector.pixel_scale_arcsec} arcsec"
-        )
-    model, source = build_nircam_band(config, inputs, band)
-    image = model.image(source)
-    response = detector.pixel_response
-    kernel = None if response is None else response.subpixel_kernel(config.oversample)
-    pixels = integrate_detector_pixels(
-        image, config.oversample, kernel=kernel, shift_px=shift_px
-    )
-    rates = Rates(
-        (bandpass,),
-        "electron",
-        planet=jnp.asarray(electron_rate, dtype=pixels.data.dtype) * pixels.data[None],
-    )
-    return selected.detector_frame(rates, conditions=conditions)
+    return model, PointSource(entrance_position, flux=like(1.0, zero_opd))

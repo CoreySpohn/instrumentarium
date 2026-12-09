@@ -1,0 +1,474 @@
+"""``nircam_instrument``: the observation optics, detector and zero point of NIRCam.
+
+Truth sources and tolerance bases:
+
+- The stop outline reproduces the raster it was contoured from. A graded coverage
+  raster of a disk and a box contours back to the analytic area to a spike-measured
+  fraction (basis: ``spike``, the sub-sample accuracy of a linear contour); a wrong
+  contour level or a half-sample shift fails it (basis: ``mutation``).
+- The frame chain places a point source where the SIAF-style basis says: the detector
+  offset, times the relay reflection, through the clock, lands the image centroid at
+  the pixel ``B^-1 offset`` (basis: ``spike``, the centroid discretization).
+- A4, band-quadrature convergence: the integrated rate and the per-pixel rate at the
+  brightest radii of the image agree between the default rule and a dense rule to a
+  stated fraction, for a blackbody, a steep and a flat spectrum (basis: ``spike``);
+  omitting the edges of the band fails the steep spectrum (basis: ``mutation``).
+- A real ``chargedup.IntegratingDetector`` through photomancy's keyed forward: a
+  header gain consistent between the detector and the zero point leaves the
+  calibrated image unchanged (basis: ``exact-algebra``), and a mismatch is refused.
+"""
+
+import dataclasses
+import functools
+
+import coronagraphoto as cp
+import equinox as eqx
+import jax.numpy as jnp
+import numpy as np
+import optixstuff as ox
+import pytest
+from hwoutils.constants import Mearth2kg, Msun2kg
+from hwoutils.epoch import Epoch
+from hwoutils.planck import planck_photon_radiance
+from hwoutils.testing import ulps
+from optixstuff import (
+    Observatory,
+    SimplePupil,
+    Telescope,
+    TelescopeEpoch,
+    check_observation_optics,
+)
+from optixstuff.data import ExposureData
+from optixstuff.exposure import FramePlan
+from optixstuff.grids import Image, Measure, PixelGrid
+from physicaloptix.elements.stop_renderer import outline_coverage
+from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
+from test_nircam_band_path import (
+    DIAMETER_M,
+    NODES_NM,
+    NPUP,
+    SCALE,
+    _config,
+    _inputs,
+    _lyot,
+    _si_cube,
+)
+
+from instrumentarium import (
+    NRCALONG_F444W_HEADER,
+    NIRCamHeader,
+    lyot_outline,
+    nircam_instrument,
+)
+
+BAND = ox.Band(*NODES_NM)
+BASIS = ((SCALE, 0.0), (0.0, SCALE))
+# A table with a kink at 3300 nm: the band rule must break there.
+KINKED = ((2900.0, 3300.0, 3700.0), (0.4, 0.8, 0.5))
+FLAT = ((2900.0, 3700.0), (0.7, 0.7))
+GRID = PixelGrid((21, 21), 10.0, 10.0, BASIS, "arcsec")
+EPOCH = Epoch(2451545.0)
+
+# Contour accuracy (basis: spike). A disk of 13 samples radius contoured from its
+# coverage raster agrees in area to 0.4 percent when measured; the bound leaves a
+# factor of two, and a contour level of 0.3 or a half-sample shift moves the area
+# by more than 3 percent.
+CONTOUR_AREA_RTOL = 8e-3
+# Frame chain (basis: spike): centroid of a diffraction-limited image to a tenth of
+# a native pixel.
+CENTROID_ATOL_PX = 0.1
+# A4 (basis: spike): rates between a rule of order 5 to 11 and the dense rule of order
+# 12. Measured on this pupil with field_lod 4 (14 to 26 nodes, one source each): total
+# rate to 1.1e-5 and the brightest-radius pixels to 5.7e-5 at worst, the dense rule
+# moving 6e-6 under a change to order 16. The bounds are about ten times these.
+A4_TOTAL_RTOL = 1e-4
+A4_PIXEL_RTOL = 5e-4
+
+
+def _si_map():
+    return ((2900.0, 3700.0), np.asarray(_si_cube()))
+
+
+def build(throughput=KINKED, *, order=7, field_lod=0.0, band=BAND, **extra):
+    """The instrument on the test pupil, with the focal mask off for on-axis tests."""
+    config = _config(**extra.pop("config", {}))
+    return nircam_instrument(
+        _inputs(),
+        band,
+        header=extra.pop("header", NRCALONG_F444W_HEADER),
+        config=config,
+        throughput=throughput,
+        basis_arcsec=extra.pop("basis", BASIS),
+        detector_shape=(24, 24),
+        si_map=extra.pop("si_map", _si_map()),
+        order=order,
+        field_lod=field_lod,
+        **extra,
+    )
+
+
+@functools.cache
+def _built(order, field_lod, kinked=True, lo=NODES_NM[0], hi=NODES_NM[1]):
+    return build(
+        KINKED if kinked else FLAT,
+        order=order,
+        field_lod=field_lod,
+        band=ox.Band(lo, hi),
+    )
+
+
+def _fractions(built, sources=((0.0, 0.0),), registration=(0.0, 0.0), grid=GRID):
+    """Node images of detector-frame offsets, reflected by the caller."""
+    optics = built.optics
+    relay = np.asarray(optics.entrance_from_detector)
+    entrance = np.asarray(sources, dtype=float) @ relay
+    return optics.node_fractions(
+        nodes_nm=built.quadrature.nodes_nm[0],
+        offsets_arcsec=jnp.asarray(entrance),
+        registration_arcsec=jnp.asarray(registration),
+        grid=grid,
+        margin_px=0,
+        opd_nm=jnp.zeros(optics.pupil_xy_m.shape[1:]),
+        si_coeffs=jnp.zeros(optics.n_si_coeffs),
+        state=built.nominal_state(),
+    )
+
+
+# ---------------------------------------------------------------- the stop outline
+
+
+def _disk_raster(radius_px, n=64, centre=None):
+    grid = PixelGrid.pupil(n)
+    outline_r = radius_px / n * DIAMETER_M
+    from optixstuff import Outline, Segment
+
+    angles = np.linspace(0, 2 * np.pi, 721)[:-1]
+    ring = [(outline_r * np.cos(a), outline_r * np.sin(a)) for a in angles]
+    loop = [Segment(p, q) for p, q in zip(ring, ring[1:] + ring[:1], strict=True)]
+    shape = Outline.from_loops([loop], unit="m", frame="lyot_exit")
+    return grid, shape, outline_coverage(shape, grid, DIAMETER_M, oversample=8)
+
+
+def _outline_area(outline):
+    total = 0.0
+    for loop in outline.boundary(n_arc=64):
+        x, y = np.asarray(loop).T
+        total += 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    return total
+
+
+def test_lyot_outline_contour_recovers_a_disk():
+    """A coverage raster of a disk contours back to the disk's area.
+
+    Tolerance basis: spike (``CONTOUR_AREA_RTOL``). Fails if: the contour level is
+    wrong (0.3 shifts the edge 0.2 samples out), or the contour is shifted half a
+    sample.
+    """
+    radius_px = 13.0
+    _, _, coverage = _disk_raster(radius_px)
+    exact = np.pi * (radius_px / 64 * DIAMETER_M) ** 2
+    good = _outline_area(lyot_outline(coverage, DIAMETER_M))
+    assert good == pytest.approx(exact, rel=CONTOUR_AREA_RTOL)
+    wrong_level = _outline_area(lyot_outline(coverage, DIAMETER_M, level=0.2))
+    assert abs(wrong_level / exact - 1.0) > 3 * CONTOUR_AREA_RTOL
+    assert abs(good / exact - 1.0) < abs(wrong_level / exact - 1.0)
+
+
+def test_lyot_outline_reproduces_the_public_raster():
+    """Rasterized back, the outline of the shipped raster matches it.
+
+    The shipped raster is binary, so its contour cuts each corner by up to a quarter
+    sample: the area-weighted match is bounded by the boundary fraction.
+    Tolerance basis: spike. Fails if: the outline is taken from another raster (the
+    mutant flips the raster in y) or its orientation is reversed.
+    """
+    raster = _lyot()
+    outline = lyot_outline(raster, DIAMETER_M)
+    grid = PixelGrid.pupil(NPUP)
+    back = outline_coverage(outline, grid, DIAMETER_M, oversample=8)
+    assert np.abs(back - raster).mean() < 0.02
+    assert np.abs(back.sum() - raster.sum()) < 0.01 * raster.sum()
+    flipped = outline_coverage(
+        lyot_outline(raster[:, ::-1], DIAMETER_M), grid, DIAMETER_M, oversample=8
+    )
+    assert np.abs(flipped - raster).mean() > 3 * np.abs(back - raster).mean()
+
+
+# ---------------------------------------------------------------------- protocol
+
+
+def test_optics_satisfy_the_observation_contract():
+    built = _built(5, 0.0)
+    check_observation_optics(built.optics)
+    assert built.optics.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
+    images = _fractions(built)
+    ox.check_node_images(
+        images, n_sources=1, n_nodes=len(built.optics.nodes_nm), grid=GRID, margin_px=0
+    )
+    assert float(images.data.sum()) > 0.0
+    assert float(built.optics.response_at(built.quadrature.nodes_nm[0]).min()) > 0.0
+
+
+def test_nodes_other_than_the_built_ones_are_refused():
+    built = _built(5, 0.0)
+    with pytest.raises(ValueError, match="built at the nodes"):
+        built.optics.reference_node_fractions(
+            nodes_nm=built.quadrature.nodes_nm[0] * 1.01, state=built.nominal_state()
+        )
+
+
+# ------------------------------------------------------------------ the frame chain
+
+
+def _centroid(image):
+    data = np.asarray(image, dtype=np.float64)
+    ny, nx = data.shape
+    rows, cols = np.mgrid[:ny, :nx]
+    total = data.sum()
+    return (cols * data).sum() / total, (rows * data).sum() / total
+
+
+@pytest.mark.parametrize("rotation_deg", [0.0, 13.0])
+def test_point_source_lands_where_the_basis_places_it(rotation_deg):
+    """Detector offsets map through ``B^-1`` for a rotated, scaled and sheared basis.
+
+    Tolerance basis: spike (``CENTROID_ATOL_PX``). Fails if: the relay reflection is
+    dropped (the image lands at the mirrored row) or the clock is applied to the
+    source and not the registration.
+    """
+    t = np.deg2rad(rotation_deg)
+    rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    basis = rot @ np.array([[SCALE, 0.012], [0.0, SCALE * 1.04]])
+    grid = PixelGrid((21, 21), 10.0, 10.0, tuple(map(tuple, basis)), "arcsec")
+    built = build(config={"focal_mask": False}, basis=basis, order=3, si_map=None)
+    offset = np.array([0.12, -0.08])
+    expected = np.array([10.0, 10.0]) + np.linalg.solve(basis, offset)
+    for placed in (
+        _fractions(built, sources=(tuple(offset),), grid=grid),
+        _fractions(built, registration=tuple(offset), grid=grid),
+    ):
+        fine = np.asarray(placed.data[0].sum(axis=0))
+        factor = fine.shape[0] // 21
+        native = fine.reshape(21, factor, 21, factor).sum(axis=(1, 3))
+        col, row = _centroid(native)
+        assert col == pytest.approx(expected[0], abs=CENTROID_ATOL_PX)
+        assert row == pytest.approx(expected[1], abs=CENTROID_ATOL_PX)
+    mirrored = np.array([10.0, 10.0]) + np.linalg.solve(basis, offset * [1, -1])
+    assert np.abs(mirrored - expected).max() > 5 * CENTROID_ATOL_PX
+
+
+# ---------------------------------------------------------------------------- A4
+
+
+def _spectrum(kind, nodes):
+    nodes = np.asarray(nodes, dtype=np.float64)
+    x = (nodes - NODES_NM[0]) / (NODES_NM[1] - NODES_NM[0])
+    if kind == "blackbody":
+        return np.asarray(planck_photon_radiance(nodes, 3000.0))
+    if kind == "steep":
+        return np.exp(-6.0 * x)
+    return np.ones_like(x)
+
+
+@functools.cache
+def _node_data(order, field_lod, lo=NODES_NM[0], hi=NODES_NM[1]):
+    """Nodes, weights, response and the node images of an on-axis source, per rule."""
+    built = _built(order, field_lod, True, lo, hi)
+    nodes = np.asarray(built.quadrature.nodes_nm[0])
+    return (
+        nodes,
+        np.asarray(built.quadrature.weights_nm[0]),
+        np.asarray(built.optics.response_at(jnp.asarray(nodes))),
+        np.asarray(_fractions(built).data[0]),
+    )
+
+
+def _rate_image(data, kind):
+    """Band image of an on-axis source: sum_k w_k R_k S_k f_k, on the fine grid."""
+    nodes, weights, response, images = data
+    return np.tensordot(weights * response * _spectrum(kind, nodes), images, axes=1)
+
+
+def _bright_radii(image, n_radii=3):
+    ny, nx = image.shape
+    rows, cols = np.mgrid[:ny, :nx]
+    radius = np.hypot(rows - (ny - 1) / 2, cols - (nx - 1) / 2).astype(int)
+    profile = np.array([image[radius == r].mean() for r in range(radius.max() + 1)])
+    return radius, np.argsort(profile)[::-1][:n_radii]
+
+
+def _a4_errors(got_data, ref_data, kind):
+    got, ref = _rate_image(got_data, kind), _rate_image(ref_data, kind)
+    total = abs(got.sum() - ref.sum()) / ref.sum()
+    radius, brightest = _bright_radii(ref)
+    worst = 0.0
+    for r in brightest:
+        ring = radius == r
+        worst = max(worst, np.abs(got - ref)[ring].max() / ref[ring].max())
+    return float(total), float(worst)
+
+
+@pytest.mark.medium(reason="builds seven band rules of up to 32 nodes")
+@pytest.mark.parametrize("kind", ["blackbody", "steep", "flat"])
+def test_band_rule_converges_in_the_rate_and_the_brightest_pixels(kind):
+    """The default rule reproduces a dense rule's rate (A4).
+
+    Tolerance basis: spike (``A4_TOTAL_RTOL``, ``A4_PIXEL_RTOL``), the measured
+    difference of orders 5 to 11 from a dense rule whose own change under doubling is
+    below 1e-4. The rules use ``field_lod`` 4 and one on-axis source, so 14 to 26
+    propagations. Fails if: the edges of the band are left out of the rule (the
+    mutant shrinks the band one percent at each end): the total rate then errs by
+    1.6 percent (flat, blackbody) to 4.9 percent (steep).
+    """
+    field_lod = 4.0
+    orders = (5, 7, 9, 11)
+    dense = _node_data(12, field_lod)
+    check = _node_data(16, field_lod)
+    total, _ = _a4_errors(dense, check, kind)
+    assert total < 1e-4, "the dense rule has not converged"
+    for order in orders:
+        built = _node_data(order, field_lod)
+        total, pixel = _a4_errors(built, dense, kind)
+        assert total < A4_TOTAL_RTOL, (kind, order, total)
+        assert pixel < A4_PIXEL_RTOL, (kind, order, pixel)
+    width = NODES_NM[1] - NODES_NM[0]
+    shrunk = _node_data(
+        11, field_lod, NODES_NM[0] + 0.01 * width, NODES_NM[1] - 0.01 * width
+    )
+    total, _ = _a4_errors(shrunk, dense, kind)
+    assert total > 10 * A4_TOTAL_RTOL, (kind, total)
+
+
+def test_the_band_rule_breaks_at_the_response_kink():
+    """A kink of the response table splits the band, so no piece straddles it."""
+    kinked = _built(5, 0.0, True).quadrature
+    smooth = _built(5, 0.0, False).quadrature
+    assert kinked.nodes_nm.shape[1] == 2 * smooth.nodes_nm.shape[1]
+    assert kinked.pieces[0][0][1] == pytest.approx(3300.0)
+
+
+# ------------------------------------------------- a real detector through photomancy
+
+
+def _scene():
+    model = GridPhysicalModel(
+        jnp.array([2800.0, 3200.0, 3800.0]),
+        jnp.array([0.0, 90.0, 180.0]),
+        jnp.full((1, 3, 3), 1e-4),
+    )
+    zeros = jnp.zeros(1)
+    return Scene.from_classical(
+        FlatStar(flux_phot_per_nm_m2=1e6),
+        (Planet(jnp.ones(1), model),),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=Mearth2kg / Msun2kg,
+        dist_pc=10.0,
+        epoch=EPOCH,
+        ra_deg=100.0,
+        dec_deg=-20.0,
+        a_AU=jnp.array([1.0]),
+        e=zeros,
+        W_rad=zeros,
+        i_rad=zeros,
+        w_rad=zeros,
+        M0_rad=zeros,
+        epoch_d=0.0,
+        order=(0,),
+    )
+
+
+def _forward(header=NRCALONG_F444W_HEADER, *, detector_gain=None):
+    from photomancy.image import ImageModel, ObservationForward, ObservationTable
+
+    built = _built(3, 0.0, False)
+    if header is not NRCALONG_F444W_HEADER:
+        built = build(FLAT, order=3, header=header)
+    instrument = built.instrument
+    if detector_gain is not None:
+        instrument = eqx.tree_at(
+            lambda i: i.detector.gain_e_per_dn, instrument, jnp.asarray(detector_gain)
+        )
+    name = built.optics.name
+    observatory = Observatory(
+        Telescope(
+            SimplePupil(circumscribed_diameter_m=DIAMETER_M, collecting_area_m2=25.0),
+            surface=built.baseline_surface(),
+        ),
+        (instrument,),
+        None,
+    )
+    scene = _scene()
+    exposure = cp.build_exposure(
+        (BAND,),
+        epoch=EPOCH,
+        instrument=name,
+        time_d=0.0,
+        plan=FramePlan(frame_time_s=100.0, n_frames=1),
+    )
+    sampling = dataclasses.replace(
+        cp.build_sampling(observatory, exposure, scene=scene, order=3, field_lod=0.0),
+        reads=(),
+    )
+    epoch = TelescopeEpoch(built.ote_surface(), name="t0")
+    state = built.nominal_state("s0")
+    si = built.si_epoch(jnp.zeros(built.optics.n_si_coeffs), "i0")
+    rows = [
+        dict(
+            scene=0, sampling=0, epoch="t0", state="s0", instrument=name, si_epoch="i0"
+        )
+    ]
+    table = ObservationTable.from_names(
+        rows,
+        telescope_epochs=(epoch,),
+        optics=(built.optics,),
+        states=(state,),
+        instrument_epochs=(si,),
+    )
+    model = ImageModel(
+        (scene,),
+        observatory,
+        (exposure,),
+        (sampling,),
+        optics=(built.optics,),
+        table=table,
+        telescope_epochs=(epoch,),
+        states=(state,),
+        instrument_epochs=(si,),
+    )
+    grid = PixelGrid((11, 11), 5.0, 5.0, BASIS, "arcsec")
+    image = Image(jnp.zeros((1, 11, 11)), grid, ("band",), Measure.density("sr"), "MJy")
+    data = ExposureData(image, exposure, variance=jnp.full((1, 11, 11), 0.01))
+    forward = ObservationForward.from_exposure_data(model, (0,), (data,))
+    return np.asarray(forward(model))[0, 0], built
+
+
+def test_real_integrating_detector_runs_through_the_keyed_forward():
+    """A header-built ``IntegratingDetector`` serves the keyed forward on a small crop.
+
+    The calibrated image is finite and positive, the star's core dominates, and a
+    header gain consistent between the detector and the zero point leaves it
+    unchanged (basis: exact-algebra, DN = e / gain and MJy/sr = DN x PHOTMJSR cancel
+    the gain). Fails if: the detector gain differs from the zero point gain (the
+    forward refuses), or the inter-pixel coupling is dropped (the core rate rises).
+    """
+    image, built = _forward()
+    assert image.shape == (11, 11)
+    assert np.all(np.isfinite(image)) and image.max() > 0
+    assert np.unravel_index(image.argmax(), image.shape) == (5, 5)
+
+    other_header = dataclasses.replace(NRCALONG_F444W_HEADER, gain_e_per_dn=3.64)
+    doubled, _ = _forward(other_header)
+    np.testing.assert_allclose(doubled, image, rtol=float(ulps(256, 1.0)), atol=0)
+    with pytest.raises(ValueError, match="gain"):
+        _forward(detector_gain=3.64)
+
+    uncoupled, _ = _forward(
+        dataclasses.replace(NRCALONG_F444W_HEADER, ipc_alpha=0.0, ipc_beta=0.0)
+    )
+    assert uncoupled.max() > image.max()
+    kernel_centre = (
+        1.0 - 4 * NRCALONG_F444W_HEADER.ipc_alpha - 4 * NRCALONG_F444W_HEADER.ipc_beta
+    )
+    assert image.max() / uncoupled.max() > kernel_centre - 0.5 * (1 - kernel_centre)
+    assert isinstance(built.header, NIRCamHeader)

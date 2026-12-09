@@ -19,6 +19,7 @@ classifiers = [
 # astropy (FITS) is a direct import of the NIRCam prescription-bundle reader.
 dependencies = [
     "astropy>=6.1",
+    "chargedup>=0.1.0",
     "equinox>=0.13.2",
     "hwoutils[jax]>=4.0.0",
     "jax>=0.8.1",
@@ -52,6 +53,10 @@ test = [
     "pytest-timeout>=1.3.1",
     "pytest-fail-slow>=0.1.0",
     "scipy>=1.13",
+    # Observation-forward tests run a real detector through the keyed forward model.
+    "coronagraphoto>=8.0.0",
+    "photomancy>=0.1.0",
+    "skyscapes>=7.0.0",
 ]
 
 [project.urls]

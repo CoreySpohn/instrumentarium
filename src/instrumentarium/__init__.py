@@ -5,25 +5,35 @@ from instrumentarium.nircam import (
     NIRCamBand,
     NIRCamConfig,
     NIRCamInputs,
-    NIRCamPixelResponse,
     build_nircam,
     build_nircam_band,
     mask_plane_field,
-    nircam_detector_rates,
+)
+from instrumentarium.nircam_instrument import (
+    NRCALONG_F444W_HEADER,
+    NIRCamHeader,
+    NIRCamInstrument,
+    NIRCamOptics,
+    lyot_outline,
+    nircam_instrument,
 )
 from instrumentarium.roman import RomanCompact
 from instrumentarium.roman_full import RomanFull, compile_train
 
 __all__ = [
+    "NRCALONG_F444W_HEADER",
     "NIRCamBand",
     "NIRCamConfig",
+    "NIRCamHeader",
     "NIRCamInputs",
-    "NIRCamPixelResponse",
+    "NIRCamInstrument",
+    "NIRCamOptics",
     "RomanCompact",
     "RomanFull",
     "build_nircam",
     "build_nircam_band",
     "compile_train",
+    "lyot_outline",
     "mask_plane_field",
-    "nircam_detector_rates",
+    "nircam_instrument",
 ]

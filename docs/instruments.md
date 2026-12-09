@@ -220,6 +220,28 @@ energies, whereas {func}`physicaloptix.ifs.pixel_integrate` returns the window
 mean of an intensity: on aligned windows the first is `oversample**2` times
 the second.
 
+## The observation instrument
+
+{func}`~instrumentarium.nircam_instrument` assembles what a keyed forward model
+reads of one NIRCam configuration: the optics, the detector and the zero point,
+all from public pieces and the values of an exposure header.
+
+| Piece | Built from |
+|-------|------------|
+| `NIRCamOptics` | the band path of `build_nircam_band`, with the Lyot stop as a placed outline, the OTE and SI wavefronts as keyed screens, and the science stage evaluated on the exposure's own grid |
+| stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy |
+| wavefront bases | Noll Zernike modes made tilt free under the nominal entrance amplitude (OTE) and under the stop and SI support (SI) |
+| band rule | Gauss-Legendre pieces split at the kinks of the response table |
+| detector | a `chargedup.IntegratingDetector`: pixel box, charge diffusion, inter-pixel coupling from the header `ALPHA` and `BETA`, gain |
+| zero point | `PHOTMJSR`, `PIXAR_SR` and the gain of the header, on the infinite aperture |
+
+The relay reflects y once. The optics declare that as
+`entrance_from_detector`, and the caller multiplies every detector-frame offset by
+it; the optics apply no reflection of their own. The clock of the detector basis
+is a static fact of the SIAF map and is checked against every grid the optics are
+called with. The charge-diffusion widths are the STPSF defaults, a heuristic prior
+and not a measured sensor constant.
+
 ## Validation
 
 Data-free tests pin the conventions (signed tilt and OPD anchors on even and

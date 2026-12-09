@@ -45,6 +45,7 @@ from instrumentarium import (
     build_nircam,
     mask_plane_field,
 )
+from instrumentarium.nircam import mask_region
 
 ARCSEC_TO_RAD = np.pi / (180.0 * 3600.0)
 NM_TO_M = 1e-9
@@ -576,7 +577,8 @@ def _exit_si_opd_nm(npup):
 
 
 def _occulter(**kwargs):
-    return BandLimitedRoundMask(sigma_per_arcsec=CORE_SIGMA, **kwargs)
+    regions = tuple(mask_region(*region) for region in kwargs.pop("regions", ()))
+    return BandLimitedRoundMask(sigma_per_arcsec=CORE_SIGMA, regions=regions, **kwargs)
 
 
 def _masked_inputs(*, mask=None, opd_nm=None, si_opd_nm=None, support=None):
@@ -1181,7 +1183,7 @@ class TestRoundMaskProfile:
         )
         got = mask.transmission(x, y)
         want = _reference_mask(x, y, center=center, regions=regions)
-        np.testing.assert_allclose(got, want, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(got, want, rtol=0, atol=float(ulps(8, 1.0)))
         assert got[0] == 0.0  # exactly on the (shifted) center
         assert got[2] == 1.0  # beyond the clip radius
         assert got[3] == 0.5  # later region overrides the earlier one
@@ -1232,12 +1234,16 @@ def _pupil_cards(npix, *, content, bunit, plane):
 
 MASK_NPIX = 64
 MASK_PIXSCALE = 0.05
+# Region edges of the bundle mask sit between samples (the file samples are multiples
+# of MASK_PIXSCALE), where the working-precision profile and the reference agree on
+# which side a sample lies.
+BUNDLE_BOX = ((0.12, 0.52, 0.22, None, 0.3),)
 
 
 def _sampled_mask():
     theta = (np.arange(MASK_NPIX) - MASK_NPIX / 2) * MASK_PIXSCALE
     return _reference_mask(
-        theta[np.newaxis, :], theta[:, np.newaxis], regions=BOX_REGION
+        theta[np.newaxis, :], theta[:, np.newaxis], regions=BUNDLE_BOX
     )
 
 
@@ -1297,8 +1303,8 @@ def _write_masked_bundle(directory, *, si_opd_m=None, sampled_mask=None):
             "regions_in_application_order": [
                 {
                     "name": "box",
-                    "x_range": [0.1, 0.5],
-                    "y_range": [0.2, None],
+                    "x_range": [0.12, 0.52],
+                    "y_range": [0.22, None],
                     "amplitude": 0.3,
                 }
             ],
@@ -1336,14 +1342,20 @@ class TestFromBundleMasked:
         mask = inputs.focal_mask
         assert mask.sigma_per_arcsec == CORE_SIGMA
         assert mask.clip == J1_ZERO2
-        assert mask.regions == BOX_REGION
+        want = [mask_region(*region) for region in BUNDLE_BOX]
+        assert [r.outline.digest for r in mask.regions] == [
+            r.outline.digest for r in want
+        ]
+        assert [float(r.amplitude) for r in mask.regions] == [
+            float(r.amplitude) for r in want
+        ]
         assert mask.center_arcsec == (0.0, 0.0)
         check = inputs.provenance["focal_mask_check"]
-        assert check["max_abs_diff_analytic_vs_sampled"] <= 1e-14
+        assert check["max_abs_diff_analytic_vs_sampled"] <= float(ulps(64, 1.0))
 
     def test_sampled_mask_that_disagrees_with_analytic_fails(self, tmp_path):
         sampled = _sampled_mask()
-        sampled[10, 12] += 1e-6
+        sampled[10, 12] += 1e-3  # far above the float32 profile tolerance
         with pytest.raises(ValueError, match="analytic"):
             NIRCamInputs.from_bundle(
                 _write_masked_bundle(tmp_path, sampled_mask=sampled)
