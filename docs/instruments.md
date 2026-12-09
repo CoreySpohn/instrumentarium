@@ -168,6 +168,15 @@ a Lyot stop that is present once `"auto"` resolves). `lyot_max_shift_px` and
 model can be planned again with different `free` stages, for example
 `model.plan(PlanDomain(bound, free=("lyot_stop",)))`.
 
+`NIRCamConfig.lyot_render` chooses how the Lyot stop is rendered at its `shift_px`.
+`"bilinear"` (default) shifts the sampled stop by bilinear interpolation, which puts a
+kink in a loss at every integer shift. `"geometric"` builds a
+`physicaloptix.GeometricStop` from the sampled stop: the signed distance to its 0.5
+contour, shifted by a cubic B-spline and mapped through a C2 edge three samples wide, so
+a loss is twice differentiable in the shift everywhere. The geometric render equals the
+sampled stop only three or more samples from its edge, and it limits no science window,
+so `lyot_max_shift_px` then neither narrows the sum nor is checked against its shift.
+
 ## The prescription bundle
 
 `NIRCamInputs.from_bundle(path)` reads a self-describing directory:

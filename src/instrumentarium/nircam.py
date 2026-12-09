@@ -125,6 +125,7 @@ from physicaloptix.elements import (
     BandLimitedRoundMask,
     CoordinateInversion,
     FocalPlaneMask,
+    GeometricStop,
     MaskModes,
     ModeBasis,
     ParametricFocalMask,
@@ -145,6 +146,8 @@ from physicaloptix.sources import PointSource, integrate_detector_pixels, point_
 from physicaloptix.transforms import Fraunhofer
 
 STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
+# How the Lyot stop is rendered at a shift (NIRCamConfig.lyot_render).
+LYOT_RENDERS = ("bilinear", "geometric")
 # Largest |analytic - sampled| accepted when a bundle's sampled focal mask is
 # checked against its recorded analytic parameters (float64 evaluation noise).
 MASK_CHECK_ATOL = 1e-12  # tol: algorithm, 1e-12 in amplitude transmission
@@ -311,7 +314,21 @@ class NIRCamConfig(eqx.Module):
             science MFT sums only over the bounding box of the nonzero stop grown by
             ``ceil(lyot_max_shift_px)`` samples; the stop checks the bound at run time
             and raises beyond it. ``None`` (default) leaves the shift unbounded and
-            sums the whole pupil. Needs ``lyot_stop``.
+            sums the whole pupil. Needs ``lyot_stop``. A ``"geometric"`` stop limits no
+            window (``lyot_render``), so the bound then neither narrows the sum nor
+            is checked against its shift.
+        lyot_render: How the Lyot stop is rendered at its ``shift_px``.
+            ``"bilinear"`` (default) is the ``SampledOptic`` of
+            ``inputs.lyot_amplitude`` shifted by bilinear interpolation, which has a
+            kink in a loss at every integer shift. ``"geometric"`` is the
+            ``physicaloptix.GeometricStop`` built from it: the signed distance to the
+            stop's 0.5 contour, shifted by a cubic B-spline and mapped through a C2
+            edge three samples wide, so a loss is twice differentiable in the shift at
+            every shift. The geometric render is not the sampled array: it equals it
+            only three or more samples from the edge, a binary stop places its edge
+            only to a sample, and interior values below one render at one. It needs
+            a real Lyot stop with values in ``[0, 1]`` that cross 0.5, built once per
+            node on the host, and an applied ``lyot_stop``.
         free_stages: Names of band stages whose direct transmission edits can vary
             outside the plan (``"focal_mask"``, ``"lyot_stop"``). The plan leaves a
             free mask in its unpruned form and a free stop out of the science window.
@@ -339,6 +356,7 @@ class NIRCamConfig(eqx.Module):
     mask_transform: str = eqx.field(static=True, default="auto")
     planned: bool = eqx.field(static=True, default=True)
     lyot_max_shift_px: float | None = eqx.field(static=True, default=None)
+    lyot_render: str = eqx.field(static=True, default="bilinear")
     free_stages: tuple[str, ...] = eqx.field(
         static=True, default=(), converter=_stage_names
     )
@@ -392,6 +410,15 @@ class NIRCamConfig(eqx.Module):
                 flag == "auto" if isinstance(flag, str) else isinstance(flag, bool)
             ):
                 raise ValueError(f"{name} must be True, False or 'auto', got {flag!r}")
+        if self.lyot_render not in LYOT_RENDERS:
+            raise ValueError(
+                f"lyot_render must be one of {LYOT_RENDERS}, got {self.lyot_render!r}"
+            )
+        if self.lyot_render != "bilinear" and self.lyot_stop is False:
+            raise ValueError(
+                f"lyot_render={self.lyot_render!r} renders the Lyot stop, which "
+                "lyot_stop=False skips"
+            )
         if self.mask_transform not in ("auto", "fft", "mft"):
             raise ValueError(
                 f"mask_transform must be auto, fft or mft, got {self.mask_transform!r}"
@@ -1059,17 +1086,20 @@ def build_nircam(
         stages.append(
             Stage("focal_mask", _focal_mask_stage(config, inputs, pupil_grid))
         )
-    if flags["lyot_stop"]:
-        stages.append(
-            Stage(
-                "lyot_stop",
-                SampledOptic(
-                    transmission=like(inputs.lyot_amplitude, amplitude),
-                    grid=pupil_grid,
-                    plane=PlaneKind.PUPIL,
-                ),
-            )
+    if config.lyot_render != "bilinear" and not flags["lyot_stop"]:
+        raise ValueError(
+            f"lyot_render={config.lyot_render!r} is set but lyot_stop resolves to "
+            "absent: the inputs carry no Lyot stop to render"
         )
+    if flags["lyot_stop"]:
+        lyot = like(inputs.lyot_amplitude, amplitude)
+        if config.lyot_render == "geometric":
+            stop = GeometricStop.from_sampled(lyot, pupil_grid, PlaneKind.PUPIL)
+        else:
+            stop = SampledOptic(
+                transmission=lyot, grid=pupil_grid, plane=PlaneKind.PUPIL
+            )
+        stages.append(Stage("lyot_stop", stop))
     if flags["si_wfe"]:
         if not np.isclose(
             inputs.si_wavelength_nm, wavelength_nm, rtol=_WAVELENGTH_MATCH_RTOL, atol=0
@@ -1371,7 +1401,9 @@ def build_nircam_band(config, inputs, band):
     - ``si_offset``: ``SampledPhaseScreen`` OPD map in the exit pupil (post
       mask), nanometers, same frame as the SI OPD.
     - ``lyot_stop`` (when applied): ``shift_px`` ``(x, y)``, a rigid shift of the
-      stop in samples (order 1; see ``SampledOptic``).
+      stop in samples: bilinear (order 1; see ``SampledOptic``) by default, or the
+      C2 render of ``physicaloptix.GeometricStop`` with
+      ``config.lyot_render="geometric"``.
 
     Select them for fitting by stage name, for example
     ``lambda m: m.path.stage("ote_offset").opd_nm``. The returned
