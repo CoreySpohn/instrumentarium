@@ -609,6 +609,18 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match=r"free_stages.*repeated.*lyot_stop"):
             _config(free_stages=("lyot_stop", "lyot_stop"))
 
+    @pytest.mark.parametrize("name", ["lyot_stop", "focal_mask"])
+    def test_free_stages_refuses_a_stage_that_is_off(self, name):
+        """Fails if a free stage is accepted when explicitly switched off.
+
+        Args:
+            name: The stage whose toggle is being checked.
+        """
+        # The builder resolves "auto" from the presence of the stage input.
+        assert _config(free_stages=(name,), **{name: "auto"}).free_stages == (name,)
+        with pytest.raises(ValueError, match="free_stages"):
+            _config(free_stages=(name,), **{name: False})
+
     @pytest.mark.parametrize(
         "option", [{"lyot_max_shift_px": 2.0}, {"free_stages": ("lyot_stop",)}]
     )

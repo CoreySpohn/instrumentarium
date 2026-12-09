@@ -149,7 +149,6 @@ STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
 # checked against its recorded analytic parameters (float64 evaluation noise).
 MASK_CHECK_ATOL = 1e-12  # tol: algorithm, 1e-12 in amplitude transmission
 _WAVELENGTH_MATCH_RTOL = 1e-12  # tol: algorithm, 1e-12 of the metadata wavelength
-_FREE_STAGE_NAMES = ("focal_mask", "lyot_stop")
 
 
 def _fits():
@@ -314,10 +313,10 @@ class NIRCamConfig(eqx.Module):
             and raises beyond it. ``None`` (default) leaves the shift unbounded and
             sums the whole pupil. Needs ``lyot_stop``.
         free_stages: Names of band stages whose direct transmission edits can vary
-            outside the plan: ``"focal_mask"`` and ``"lyot_stop"``, each at most
-            once; any other name is refused at construction. The plan leaves a free
-            mask in its unpruned form and a free stop out of the science window.
-            Only used when ``planned``.
+            outside the plan. Allowed names are ``"focal_mask"`` and ``"lyot_stop"``,
+            each at most once, with its toggle set to ``True`` or ``"auto"``. The
+            plan leaves a free mask in its unpruned form and a free stop out of
+            the science window. Only used when ``planned``.
         mask_modes: Shared angular modes for fractional amplitude and optional OPD
             in ``build_nircam_band``. Requires an applied focal mask with real design
             transmission. The default plan includes every mode-support row, so
@@ -361,6 +360,9 @@ class NIRCamConfig(eqx.Module):
         )
         if repeated:
             raise ValueError(f"free_stages contains repeated names {repeated!r}")
+        for name in self.free_stages:
+            if getattr(self, name) is False:
+                raise ValueError(f"free_stages contains {name!r} but {name}=False")
         if not self.planned and (
             self.lyot_max_shift_px is not None or self.free_stages
         ):
@@ -1012,6 +1014,11 @@ def _stage_flags(config, inputs):
     }
 
 
+_FOCAL_MASK_STAGE = "focal_mask"
+_LYOT_STOP_STAGE = "lyot_stop"
+_FREE_STAGE_NAMES = (_FOCAL_MASK_STAGE, _LYOT_STOP_STAGE)
+
+
 def build_nircam(
     config: NIRCamConfig, inputs: NIRCamInputs
 ) -> tuple[OpticalPath, Field]:
@@ -1072,12 +1079,12 @@ def build_nircam(
     stages.append(Stage("inversion", CoordinateInversion(grid=pupil_grid, axis="y")))
     if flags["focal_mask"]:
         stages.append(
-            Stage("focal_mask", _focal_mask_stage(config, inputs, pupil_grid))
+            Stage(_FOCAL_MASK_STAGE, _focal_mask_stage(config, inputs, pupil_grid))
         )
     if flags["lyot_stop"]:
         stages.append(
             Stage(
-                "lyot_stop",
+                _LYOT_STOP_STAGE,
                 SampledOptic(
                     transmission=like(inputs.lyot_amplitude, amplitude),
                     grid=pupil_grid,
@@ -1152,14 +1159,14 @@ def mask_plane_field(path, taps):
         ValueError: The path has no focal mask or the tap is missing.
     """
     ops = {stage.name: stage.op for stage in path.stages}
-    if "focal_mask" not in ops:
+    if _FOCAL_MASK_STAGE not in ops:
         raise ValueError("the path has no focal_mask stage")
     if "inversion" not in taps:
         raise ValueError(
             "tap 'inversion' (the field entering the focal mask) is needed to "
             "form the mask-plane field"
         )
-    return ops["focal_mask"].mask_plane(taps["inversion"])
+    return ops[_FOCAL_MASK_STAGE].mask_plane(taps["inversion"])
 
 
 def _node_tuple(values):
@@ -1444,8 +1451,8 @@ def build_nircam_band(config, inputs, band):
         stages.append(Stage("ote_opd", first["ote_opd"]))
     stages.append(Stage("ote_offset", SampledPhaseScreen(zero_opd, pupil_grid)))
     stages.append(Stage("inversion", first["inversion"]))
-    if "focal_mask" in first:
-        mask = table("focal_mask")
+    if _FOCAL_MASK_STAGE in first:
+        mask = table(_FOCAL_MASK_STAGE)
         if config.mask_modes is not None:
             if any(jnp.iscomplexobj(op.transmission) for op in mask.ops):
                 raise ValueError("mask_modes needs a real design transmission")
@@ -1461,13 +1468,13 @@ def build_nircam_band(config, inputs, band):
                 dtype=mask.ops[0].transmission.dtype,
             )
             mask = ParametricFocalMask(mask, basis)
-        stages.append(Stage("focal_mask", mask))
-    if "lyot_stop" in first:
+        stages.append(Stage(_FOCAL_MASK_STAGE, mask))
+    if _LYOT_STOP_STAGE in first:
         stages.append(
             Stage(
-                "lyot_stop",
+                _LYOT_STOP_STAGE,
                 dataclasses.replace(
-                    first["lyot_stop"], shift_px=jnp.zeros(2, dtype=zero_opd.dtype)
+                    first[_LYOT_STOP_STAGE], shift_px=jnp.zeros(2, dtype=zero_opd.dtype)
                 ),
             )
         )
@@ -1484,7 +1491,7 @@ def build_nircam_band(config, inputs, band):
         source_parity=(1, -1),
     )
     if config.planned:
-        if config.lyot_max_shift_px is not None and "lyot_stop" not in first:
+        if config.lyot_max_shift_px is not None and _LYOT_STOP_STAGE not in first:
             raise ValueError(
                 "lyot_max_shift_px is set but lyot_stop resolves to absent: the "
                 "inputs carry no Lyot stop, so there is nothing to bound"
