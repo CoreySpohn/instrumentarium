@@ -165,7 +165,7 @@ def test_h3_normalization(record_property):
         grid = np.linspace(mean - 12 * np.sqrt(var), mean + 12 * np.sqrt(var), n)
         errors.append(abs(np.trapezoid(density(grid), grid) - 1))
     assert max(errors) <= 1e-12
-    record_property("normalization_error", max(errors))
+    record_property("normalization_error", float(max(errors)))
     print("normalization error", max(errors))
 
 

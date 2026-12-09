@@ -31,20 +31,6 @@ settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "quick"))
 set_platform("cpu")
 
 
-@pytest.fixture
-def record_property(record_property):
-    """The built-in fixture with NumPy values as Python ones.
-
-    xdist cannot send a NumPy scalar or array in a test report, so a worker that
-    recorded one dies; the values are converted before they are recorded.
-    """
-
-    def record(name, value):
-        record_property(name, value.tolist() if hasattr(value, "tolist") else value)
-
-    return record
-
-
 def as_image(data):
     """Per-pixel energy fixture on a declared unit arcsecond grid."""
     data = jnp.asarray(data)

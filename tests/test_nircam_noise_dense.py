@@ -74,7 +74,7 @@ def test_n2_density_against_dense(density_case, record_property):
         error = abs(float(score(valid)) - ref)
         tol = float(ulps(base.size + 2 * sum(det.shape), ref))
         assert error <= tol
-        record_property(f"{name}_density_error", error)
+        record_property(f"{name}_density_error", float(error))
         print(f"{name} density absolute error {error:.12g}")
     keep = mask.ravel()
     delta = residual.ravel()[keep]
@@ -87,7 +87,7 @@ def test_n2_density_against_dense(density_case, record_property):
         )
     )
     assert mutant_gap > tol
-    record_property("restricted_precision_gap", mutant_gap)
+    record_property("restricted_precision_gap", float(mutant_gap))
     print("restricted precision gap", mutant_gap)
 
 
@@ -115,7 +115,7 @@ def test_n5_two_masks_compile_once(density_case, record_property):
         ref = dense_score(matrix, residual, valid)
         error = abs(float(score(valid)) - ref)
         assert error <= float(ulps(base.size + 2 * sum(det.shape), ref))
-        record_property(f"mask_{int(valid.sum())}_error", error)
+        record_property(f"mask_{int(valid.sum())}_error", float(error))
     assert traces == 1
     assert score._cache_size() == 1
     record_property("trace_count", traces)
@@ -174,7 +174,7 @@ def test_n3_information_against_dense_trace(record_property):
         ("pixel_cross", actual[2, 3]),
         ("variance_cross", cross),
     ):
-        record_property(key, value)
+        record_property(key, float(value))
         print(key, value)
 
     # Differentiate the actual score at the same base. The Gaussian score
@@ -205,7 +205,7 @@ def test_n3_information_against_dense_trace(record_property):
     w = transform[np.ix_(keep, keep)]
     whitening_error = np.max(abs(w @ cov @ w.T - np.eye(keep.sum())))
     assert whitening_error <= tol
-    record_property("whitening_error", whitening_error)
+    record_property("whitening_error", float(whitening_error))
     print("whitening error", whitening_error)
 
 
@@ -223,7 +223,7 @@ def test_n5_independent_limit(density_case, record_property):
     ref = -0.5 * np.sum(e**2 / diag[valid] + np.log(2 * np.pi * diag[valid]))
     error = abs(float(det.log_prob(obs, rate, offset=offset)) - ref)
     assert error <= ulps(len(e) + 6, ref)
-    record_property("independent_density_error", error)
+    record_property("independent_density_error", float(error))
     print("independent limit error", error)
     with pytest.raises(ValueError, match="sum_bands"):
         det.mean_and_variance(rate, obs.plan, sum_bands=True)
