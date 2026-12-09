@@ -129,6 +129,7 @@ def test_h1_detector_contract():
     assert status.dtype == np.int32 and status == 0
     info = det.information(obs, rate)
     assert isinstance(info, ox.AbstractInformation)
+    assert info.status == 0
     assert all(x.shape == obs.valid.shape for x in info.product(obs.observed))
     with pytest.raises(NotImplementedError):
         info.factor(obs.observed)
@@ -469,6 +470,244 @@ def test_h12_singular_capacitance_is_a_finite_gradient_wall():
     )
     assert value == -np.inf and np.all(grad == 0)
     assert det.status(obs, rates([[[1.0]]])) == ox.INFEASIBLE_RATE
+
+
+@FLOAT64
+def test_h12_singular_capacitance_has_finite_information():
+    """Fails if a singular capacitance leaves information feasible or nonfinite."""
+    det = make_detector(
+        (1, 1),
+        variance_floor_e2_per_s2=2.0**-54,
+        variance_slope_e_per_s=0.0,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    unit = jnp.ones((1, 1, 1))
+    obs = det.bind(measurement(det, unit, plan), plan)
+
+    info = det.information(obs, rates(unit))
+    assert info.status == ox.INFEASIBLE_RATE
+    assert jnp.all(jnp.isfinite(info.inverse))
+    assert all(jnp.all(jnp.isfinite(part)) for part in info.product(unit))
+
+
+@FLOAT64
+def test_whiten_gradient_is_finite_at_repeated_capacitance_eigenvalues():
+    """Fails if repeated unit eigenvalues corrupt the whitened energy gradient."""
+    det = make_detector((3, 4))
+    plan = ox.RampPlan(1.0, 2, 1)
+    base = jnp.arange(1.0, 13.0).reshape(1, *det.shape)
+    residual = jnp.linspace(-2.0, 1.0, base.size).reshape(base.shape)
+    valid = np.ones(base.shape, dtype=bool)
+    valid[0, 0, :] = False
+    valid[0, :, -1] = False
+    obs = det.bind(measurement(det, base, plan, valid=valid), plan)
+
+    whitened = det.whiten(obs, residual, rates(base))
+    assert np.all(whitened[~valid] == 0)
+    grad = jax.grad(lambda x: jnp.sum(det.whiten(obs, residual, rates(x)) ** 2))(base)
+    assert np.all(np.isfinite(grad))
+    assert np.all(grad[~valid] == 0)
+
+    row, col = np.nonzero(valid[0])
+    white, readout = det._noise(base[valid], plan)
+    cov = (
+        np.diag(white)
+        + float(readout.row) ** 2 * (row[:, None] == row)
+        + float(readout.column) ** 2 * (col[:, None] == col)
+    )
+    # For q = C^-1 r, the derivative of the energy is -q.T (dC) q.
+    q = np.linalg.solve(cov, residual[valid])
+    expected = -float(det.variance_slope_e_per_s) / plan.n_integrations.item() * q**2
+    # tol: allow 32 condition-scaled float64 epsilons for the solves and reductions.
+    tol = 32 * np.linalg.cond(cov) * np.finfo(float).eps
+    np.testing.assert_allclose(grad[valid], expected, atol=tol, rtol=tol)
+
+
+@FLOAT64
+def test_whiten_singular_capacitance_is_a_zero_placeholder():
+    """Fails if a rounded singular capacitance leaves a nonzero image or gradient."""
+    det = make_detector(
+        (1, 1),
+        variance_floor_e2_per_s2=2.0**-55,
+        variance_slope_e_per_s=2.0**-55,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    residual = jnp.ones((1, 1, 1), dtype=jnp.float64)
+    x = jnp.ones_like(residual)
+    obs = det.bind(measurement(det, x + residual, plan), plan)
+    # One integration at unit rate gives white variance (2**-55 + 2**-55) / 1
+    # = 2**-54. Both readout amplitudes are 1, so all capacitance entries round
+    # to 2**54 in float64, including the diagonal entries 1 + 2**54.
+    assert int(det.status(obs, rates(x))) & ox.INFEASIBLE_RATE
+    whitened = det.whiten(obs, residual, rates(x))
+    grad = jax.grad(lambda x: det.whiten(obs, residual, rates(x)).sum())(x)
+    np.testing.assert_array_equal(whitened, np.zeros_like(residual))
+    assert np.all(np.isfinite(grad))
+    np.testing.assert_array_equal(grad, np.zeros_like(x))
+
+
+@FLOAT64
+def test_whiten_is_equivariant_under_transposition():
+    """Fails if exchanging the row and column modes changes the whitened pixels."""
+    det = make_detector((3, 4))
+    transposed_det = make_detector(
+        det.shape[::-1],
+        row_rms_e_per_s=det.column_rms_e_per_s,
+        column_rms_e_per_s=det.row_rms_e_per_s,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    rng = np.random.default_rng(0)
+    base = rng.uniform(0.5, 2.0, size=(1, *det.shape))
+    residual = rng.uniform(0.25, 1.5, size=base.shape)
+    valid = np.ones(base.shape, dtype=bool)
+    valid[0, 1, 2] = False
+    obs = det.bind(measurement(det, base + residual, plan, valid=valid), plan)
+    axes = (0, 2, 1)
+    base_t, residual_t, valid_t = (x.transpose(axes) for x in (base, residual, valid))
+    obs_t = transposed_det.bind(
+        measurement(transposed_det, base_t + residual_t, plan, valid=valid_t), plan
+    )
+
+    whitened = det.whiten(obs, residual, rates(base))
+    whitened_t = transposed_det.whiten(obs_t, residual_t, rates(base_t))
+    # tol: allow 64 float64 epsilons for both evaluations with seven modes and
+    # order-one inputs.
+    tol = 64 * np.finfo(np.float64).eps
+    np.testing.assert_allclose(whitened_t, whitened.transpose(axes), atol=tol, rtol=0)
+
+
+@FLOAT64
+def test_whiten_matches_the_symmetric_standardization():
+    """Fails if whitening rotates the symmetrically standardized residual."""
+    det = make_detector((3, 4))
+    white_det = make_detector(det.shape, row_rms_e_per_s=0.0, column_rms_e_per_s=0.0)
+    plan = ox.RampPlan(1.0, 2, 1)
+    rng = np.random.default_rng(0)
+    base = rng.uniform(0.5, 2.0, size=(1, *det.shape))
+    residual = rng.normal(size=base.shape)
+    valid = np.ones(base.shape, dtype=bool)
+    valid[0, 1, 2] = False
+    obs = det.bind(measurement(det, base + residual, plan, valid=valid), plan)
+    rate = rates(base)
+
+    _, white_variance = white_det.mean_and_variance(rate, plan)
+    inv_std = 1 / np.sqrt(np.asarray(white_variance)[valid])
+    row, col = np.nonzero(valid[0])
+    row_rms = float(det.row_rms_e_per_s)
+    column_rms = float(det.column_rms_e_per_s)
+    # C - D is the readout covariance. One integration leaves its RMS unscaled.
+    readout_cov = row_rms**2 * (row[:, None] == row) + column_rms**2 * (
+        col[:, None] == col
+    )
+    scaled_cov = np.eye(row.size) + inv_std[:, None] * readout_cov * inv_std
+    eigenvalues, eigenvectors = np.linalg.eigh(scaled_cov)
+    standardized = inv_std * residual[valid]
+    expected = eigenvectors @ ((eigenvectors.T @ standardized) / np.sqrt(eigenvalues))
+
+    # tol: allow 64 condition-scaled float64 epsilons for the small eigensolve
+    # and matrix-vector products.
+    tol = 64 * (eigenvalues[-1] / eigenvalues[0]) * np.finfo(np.float64).eps
+    np.testing.assert_allclose(
+        det.whiten(obs, residual, rate)[valid], expected, atol=tol, rtol=0
+    )
+
+
+@FLOAT64
+@pytest.mark.parametrize("shape", [(3, 4), (6, 5)])
+def test_whiten_is_finite_where_eigh_rounds_below_the_identity(shape):
+    """Fails if a feasible capacitance near 1 / eps gives a NaN whitened image.
+
+    The capacitance is the identity plus a Gram matrix, so its eigenvalues are at
+    least 1. At a white variance of 2**-51 the gauge eigenvalue 1 sits below the
+    rounding of ``eigh``, which returns it as zero or negative for some draws,
+    while the Cholesky flag still reports a feasible rate.
+
+    Args:
+        shape: Detector shape.
+    """
+    det = make_detector(
+        shape,
+        variance_floor_e2_per_s2=2.0**-51,
+        variance_slope_e_per_s=2.0**-51,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+
+    def energy(x, obs, residual):
+        return jnp.sum(det.whiten(obs, residual, rates(x)) ** 2)
+
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        base = jnp.asarray(rng.uniform(0.5, 2.0, size=(1, *shape)))
+        residual = jnp.asarray(rng.normal(size=base.shape))
+        obs = det.bind(measurement(det, base + residual, plan), plan)
+        assert not int(det.status(obs, rates(base))) & ox.INFEASIBLE_RATE
+        value, grad = jax.value_and_grad(energy)(base, obs, residual)
+        assert np.isfinite(value), seed
+        assert np.all(np.isfinite(grad)), seed
+
+
+@FLOAT64
+def test_whiten_jvp_matches_a_central_difference_per_pixel():
+    """Fails if a whitened pixel's tangent disagrees with its finite difference."""
+    det = make_detector((3, 4))
+    plan = ox.RampPlan(1.0, 2, 1)
+    rng = np.random.default_rng(1)
+    base = jnp.asarray(rng.uniform(0.5, 2.0, size=(1, *det.shape)))
+    residual = jnp.asarray(rng.normal(size=base.shape))
+    direction = jnp.asarray(rng.normal(size=base.shape))
+    obs = det.bind(measurement(det, base + residual, plan), plan)
+
+    def whitened(x):
+        return det.whiten(obs, residual, rates(x))
+
+    _, tangent = jax.jvp(whitened, (base,), (direction,))
+    step = 1e-5
+    central = (
+        whitened(base + step * direction) - whitened(base - step * direction)
+    ) / (2 * step)
+    # tol: the central difference has O(step**2) truncation and O(eps / step)
+    # rounding, both far below 1e-7 for this smooth, order-one map.
+    np.testing.assert_allclose(tangent, central, rtol=0, atol=1e-7)
+
+
+@FLOAT64
+@pytest.mark.parametrize("gap", [1.5, 1e-9, 0.0])
+def test_whitening_correction_jvp_matches_a_central_difference(gap):
+    """Fails if the divided-difference JVP is wrong at distinct or close eigenvalues.
+
+    Args:
+        gap: Separation of the second and third capacitance eigenvalues.
+    """
+    rng = np.random.default_rng(2)
+    basis, _ = np.linalg.qr(rng.normal(size=(5, 5)))
+    eigenvalues = np.array([1.0, 2.5, 2.5 + gap, 4.0, 7.0])
+    cap = (basis * eigenvalues) @ basis.T
+    cap = 0.5 * (cap + cap.T)
+    noise = rng.normal(size=cap.shape)
+    d_cap = 0.5 * (noise + noise.T)
+
+    def reference(matrix):
+        values, vectors = np.linalg.eigh(matrix)
+        return (vectors / (values + np.sqrt(values))) @ vectors.T
+
+    _, tangent = jax.jvp(
+        instrumentarium.nircam_noise._whitening_correction,
+        (jnp.asarray(cap),),
+        (jnp.asarray(d_cap),),
+    )
+    step = 1e-5
+    central = (reference(cap + step * d_cap) - reference(cap - step * d_cap)) / (
+        2 * step
+    )
+    # tol: the matrix function is smooth even where eigenvalues meet, so the
+    # central difference is accurate to O(step**2) plus O(eps / step).
+    np.testing.assert_allclose(tangent, central, rtol=0, atol=1e-8)
 
 
 @FLOAT64

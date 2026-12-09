@@ -592,6 +592,51 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match="not a string"):
             _config(free_stages="lyot_stop")
 
+    @pytest.mark.parametrize("name", ["ote_opd", "lyot_stp"])
+    def test_free_stages_rejects_unsupported_names(self, name):
+        """Fails if a stage other than the focal mask or Lyot stop can be free.
+
+        Args:
+            name: An existing unsupported stage name or a misspelling.
+        """
+        with pytest.raises(
+            ValueError, match=rf"free_stages.*{name}.*allowed.*focal_mask.*lyot_stop"
+        ):
+            _config(free_stages=(name,))
+
+    def test_free_stages_rejects_repeated_names(self):
+        """Fails if a stage can be declared free twice."""
+        with pytest.raises(ValueError, match=r"free_stages.*repeated.*lyot_stop"):
+            _config(free_stages=("lyot_stop", "lyot_stop"))
+
+    @pytest.mark.parametrize("name", ["lyot_stop", "focal_mask"])
+    def test_free_stages_refuses_a_stage_that_is_off(self, name):
+        """Fails if a free stage is accepted when explicitly switched off.
+
+        Args:
+            name: The stage whose toggle is being checked.
+        """
+        # The builder resolves "auto" from the presence of the stage input.
+        assert _config(free_stages=(name,), **{name: "auto"}).free_stages == (name,)
+        with pytest.raises(ValueError, match="free_stages"):
+            _config(free_stages=(name,), **{name: False})
+
+    @pytest.mark.parametrize(
+        ("name", "absent"),
+        [("lyot_stop", "lyot_amplitude"), ("focal_mask", "focal_mask")],
+    )
+    def test_a_free_stage_needs_a_stage_that_resolves_to_present(self, name, absent):
+        """Fails if the band plans a free stage that "auto" resolved to absent.
+
+        Args:
+            name: The free stage.
+            absent: The input field removed so that the stage resolves to absent.
+        """
+        inputs = dataclasses.replace(_inputs(), **{absent: None})
+        config = _config(free_stages=(name,), **{name: "auto"})
+        with pytest.raises(ValueError, match=rf"free_stages.*{name}.*absent"):
+            build_nircam_band(config, inputs, _band())
+
     @pytest.mark.parametrize(
         "option", [{"lyot_max_shift_px": 2.0}, {"free_stages": ("lyot_stop",)}]
     )

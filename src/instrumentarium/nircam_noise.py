@@ -99,6 +99,74 @@ class _Readout(eqx.Module):
         )
 
 
+def _weighted_capacitance(readout, diagonal, use):
+    """Return weights and capacitance given unit variances on excluded pixels."""
+    weight = jnp.where(use, 1.0 / diagonal, 0.0)
+    cap = jnp.eye(sum(weight.shape), dtype=weight.dtype) + readout.gram(weight)
+    return weight, cap
+
+
+def _capacitance_is_singular(cap):
+    """Return whether Cholesky factorization fails at the working precision."""
+    return ~jnp.all(jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap))))
+
+
+def _guarded_cholesky(cap):
+    """Factor the capacitance, or the identity where it rounds to singular.
+
+    A capacitance that rounds to singular is a wall: factoring the identity
+    there keeps values and gradients finite, and the flag lets the caller mark
+    the result infeasible.
+
+    Args:
+        cap: Symmetric positive definite capacitance matrix.
+
+    Returns:
+        ``(chol, singular)``: the lower Cholesky factor and whether the
+        capacitance was replaced by the identity.
+    """
+    singular = _capacitance_is_singular(cap)
+    identity = jnp.eye(cap.shape[0], dtype=cap.dtype)
+    return jnp.linalg.cholesky(jnp.where(singular, identity, cap)), singular
+
+
+def _whitening_spectrum(cap):
+    """Evaluate the mode correction and retain its spectral factors for the JVP.
+
+    The capacitance is the identity plus a positive semidefinite Gram matrix,
+    so every exact eigenvalue is at least 1. Rounding in ``eigh`` can return a
+    smaller value, even a negative one, when the capacitance is large, so the
+    eigenvalues are clamped at 1.
+    """
+    values, vectors = jnp.linalg.eigh(cap)
+    values = jnp.maximum(values, 1.0)
+    roots = jnp.sqrt(values)
+    factors = 1.0 / (values + roots)
+    return (vectors * factors) @ vectors.T, vectors, roots, factors
+
+
+@jax.custom_jvp
+def _whitening_correction(cap):
+    """Apply f(s) = 1 / (s + sqrt(s)) to the capacitance eigenvalues.
+
+    Since (sqrt(a) - sqrt(b)) / (a - b) = 1 / (sqrt(a) + sqrt(b)), the
+    divided difference of f is -f(a) f(b) (1 + 1 / (sqrt(a) + sqrt(b))).
+    """
+    return _whitening_spectrum(cap)[0]
+
+
+@_whitening_correction.defjvp
+def _whitening_correction_jvp(primals, tangents):
+    """Differentiate the matrix function, including at repeated eigenvalues."""
+    (cap,), (d_cap,) = primals, tangents
+    correction, vectors, roots, factors = _whitening_spectrum(cap)
+    phi = -(factors[:, None] * factors[None, :]) * (
+        1.0 + 1.0 / (roots[:, None] + roots[None, :])
+    )
+    projected = vectors.T @ (0.5 * (d_cap + d_cap.T)) @ vectors
+    return correction, vectors @ (phi * projected) @ vectors.T
+
+
 class _Retained(NamedTuple):
     """Finite inputs on the detector grid, with zero weight outside the mask.
 
@@ -469,12 +537,11 @@ class NIRCamPipelineDetector(AbstractDetector):
         )
         use = valid & (word == 0)
         diag = jnp.where(use, diag, 1.0)
-        w = jnp.where(use, 1.0 / diag, 0.0)
         readout = _Readout(
             jnp.where(jnp.any(use), readout.row, 0.0),
             jnp.where(jnp.any(use), readout.column, 0.0),
         )
-        capacitance = jnp.eye(sum(self.shape), dtype=w.dtype) + readout.gram(w)
+        w, capacitance = _weighted_capacitance(readout, diag, use)
         return _Retained(
             readout,
             capacitance,
@@ -491,13 +558,7 @@ class NIRCamPipelineDetector(AbstractDetector):
         base = self._retained(observation, rates, offset)
         # A capacitance matrix that rounds to singular is a wall. Factor an
         # identity there so the value and gradient stay finite before the wall.
-        cap = base.capacitance
-        singular = ~jnp.all(
-            jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap)))
-        )
-        chol = jnp.linalg.cholesky(
-            jnp.where(singular, jnp.eye(cap.shape[0], dtype=cap.dtype), cap)
-        )
+        chol, singular = _guarded_cholesky(base.capacitance)
         modes = jsl.cho_solve(
             (chol, True), base.readout.project(base.weight * base.residual)
         )
@@ -522,13 +583,15 @@ class NIRCamPipelineDetector(AbstractDetector):
             offset: Base electronic pedestal.
 
         Returns:
-            Information operator on rate and offset image tangents.
+            Information operator on rate and offset image tangents. If the
+            capacitance rounds to singular, the status word includes
+            ``INFEASIBLE_RATE`` and the operator uses an identity factor as a
+            placeholder.
         """
         base = self._retained(observation, rates, offset)
         cap = base.capacitance
-        inverse = jsl.cho_solve(
-            (jnp.linalg.cholesky(cap), True), jnp.eye(cap.shape[0], dtype=cap.dtype)
-        )
+        chol, singular = _guarded_cholesky(cap)
+        inverse = jsl.cho_solve((chol, True), jnp.eye(cap.shape[0], dtype=cap.dtype))
         slope = jnp.where(
             base.active & (base.rate > 0),
             self.variance_slope_e_per_s.astype(base.rate.dtype)
@@ -541,18 +604,14 @@ class NIRCamPipelineDetector(AbstractDetector):
             inverse=inverse,
             active=base.active,
             slope=slope,
-            status=base.status,
+            status=base.status | jnp.where(singular, jnp.int32(INFEASIBLE_RATE), 0),
         )
 
     def whiten(self, observation, residual, rates, *, offset=None):
-        """Apply (I + B B.T)^(-1/2) D^(-1/2), with B = D^(-1/2) U.
+        """Apply the symmetric standardization W = (I + B B.T)^(-1/2) D^(-1/2).
 
-        The result is a whitener W with W C W.T = I, equivalently
-        W.T W = C^-1. It is not the symmetric inverse square root of C, which
-        has no low-rank form when the pixel variances differ.
-
-        For capacitance eigenvalue s, the correction in mode space uses
-        1 / (sqrt(s) (sqrt(s) + 1)), including the null modes of B.
+        With B = D^(-1/2) U, W.T W = C^-1 on retained pixels and W is
+        invariant to the ordering of the readout modes.
 
         Args:
             observation: Bound single-band exposure.
@@ -561,15 +620,21 @@ class NIRCamPipelineDetector(AbstractDetector):
             offset: Base electronic pedestal.
 
         Returns:
-            Dimensionless whitened image with zeros on excluded pixels.
+            Dimensionless whitened image with zeros on excluded pixels. If the
+            capacitance rounds to singular, the values are a zero placeholder
+            with zero gradient. The caller must check ``status()``, which carries
+            ``INFEASIBLE_RATE`` there.
         """
         base = self._retained(observation, rates, offset)
-        w = base.weight
-        inv_std = jnp.sqrt(w)
-        standardized = inv_std * jnp.where(w > 0, residual, 0.0).reshape(w.shape)
-        values, vectors = jnp.linalg.eigh(base.capacitance)
-        root = jnp.sqrt(values)
-        modes = vectors.T @ base.readout.project(inv_std * standardized)
-        correction = vectors @ (modes / (root * (1 + root)))
+        singular = _capacitance_is_singular(base.capacitance)
+        keep = (base.weight > 0) & ~singular
+        # Use unit variances before differentiating reciprocals on the wall.
+        # The zero weights then give an identity capacitance for the eigensolve.
+        diagonal = jnp.where(keep, base.diagonal, 1.0)
+        _, cap = _weighted_capacitance(base.readout, diagonal, keep)
+        inv_std = jnp.where(keep, jax.lax.rsqrt(diagonal), 0.0)
+        standardized = inv_std * jnp.where(keep, residual, 0.0).reshape(keep.shape)
+        modes = base.readout.project(inv_std * standardized)
+        correction = _whitening_correction(cap) @ modes
         image = base.readout.expand(correction, self.shape[0])
-        return (standardized - inv_std * image)[None]
+        return jnp.where(keep, standardized - inv_std * image, 0.0)[None]
