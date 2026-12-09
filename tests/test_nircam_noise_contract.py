@@ -617,6 +617,100 @@ def test_whiten_matches_the_symmetric_standardization():
 
 
 @FLOAT64
+@pytest.mark.parametrize("shape", [(3, 4), (6, 5)])
+def test_whiten_is_finite_where_eigh_rounds_below_the_identity(shape):
+    """Fails if a feasible capacitance near 1 / eps gives a NaN whitened image.
+
+    The capacitance is the identity plus a Gram matrix, so its eigenvalues are at
+    least 1. At a white variance of 2**-51 the gauge eigenvalue 1 sits below the
+    rounding of ``eigh``, which returns it as zero or negative for some draws,
+    while the Cholesky flag still reports a feasible rate.
+
+    Args:
+        shape: Detector shape.
+    """
+    det = make_detector(
+        shape,
+        variance_floor_e2_per_s2=2.0**-51,
+        variance_slope_e_per_s=2.0**-51,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+
+    def energy(x, obs, residual):
+        return jnp.sum(det.whiten(obs, residual, rates(x)) ** 2)
+
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        base = jnp.asarray(rng.uniform(0.5, 2.0, size=(1, *shape)))
+        residual = jnp.asarray(rng.normal(size=base.shape))
+        obs = det.bind(measurement(det, base + residual, plan), plan)
+        assert not int(det.status(obs, rates(base))) & ox.INFEASIBLE_RATE
+        value, grad = jax.value_and_grad(energy)(base, obs, residual)
+        assert np.isfinite(value), seed
+        assert np.all(np.isfinite(grad)), seed
+
+
+@FLOAT64
+def test_whiten_jvp_matches_a_central_difference_per_pixel():
+    """Fails if a whitened pixel's tangent disagrees with its finite difference."""
+    det = make_detector((3, 4))
+    plan = ox.RampPlan(1.0, 2, 1)
+    rng = np.random.default_rng(1)
+    base = jnp.asarray(rng.uniform(0.5, 2.0, size=(1, *det.shape)))
+    residual = jnp.asarray(rng.normal(size=base.shape))
+    direction = jnp.asarray(rng.normal(size=base.shape))
+    obs = det.bind(measurement(det, base + residual, plan), plan)
+
+    def whitened(x):
+        return det.whiten(obs, residual, rates(x))
+
+    _, tangent = jax.jvp(whitened, (base,), (direction,))
+    step = 1e-5
+    central = (
+        whitened(base + step * direction) - whitened(base - step * direction)
+    ) / (2 * step)
+    # tol: the central difference has O(step**2) truncation and O(eps / step)
+    # rounding, both far below 1e-7 for this smooth, order-one map.
+    np.testing.assert_allclose(tangent, central, rtol=0, atol=1e-7)
+
+
+@FLOAT64
+@pytest.mark.parametrize("gap", [1.5, 1e-9, 0.0])
+def test_whitening_correction_jvp_matches_a_central_difference(gap):
+    """Fails if the divided-difference JVP is wrong at distinct or close eigenvalues.
+
+    Args:
+        gap: Separation of the second and third capacitance eigenvalues.
+    """
+    rng = np.random.default_rng(2)
+    basis, _ = np.linalg.qr(rng.normal(size=(5, 5)))
+    eigenvalues = np.array([1.0, 2.5, 2.5 + gap, 4.0, 7.0])
+    cap = (basis * eigenvalues) @ basis.T
+    cap = 0.5 * (cap + cap.T)
+    noise = rng.normal(size=cap.shape)
+    d_cap = 0.5 * (noise + noise.T)
+
+    def reference(matrix):
+        values, vectors = np.linalg.eigh(matrix)
+        return (vectors / (values + np.sqrt(values))) @ vectors.T
+
+    _, tangent = jax.jvp(
+        instrumentarium.nircam_noise._whitening_correction,
+        (jnp.asarray(cap),),
+        (jnp.asarray(d_cap),),
+    )
+    step = 1e-5
+    central = (reference(cap + step * d_cap) - reference(cap - step * d_cap)) / (
+        2 * step
+    )
+    # tol: the matrix function is smooth even where eigenvalues meet, so the
+    # central difference is accurate to O(step**2) plus O(eps / step).
+    np.testing.assert_allclose(tangent, central, rtol=0, atol=1e-8)
+
+
+@FLOAT64
 def test_h1_components_sum_at_scoring_precision():
     """Moments and draws sum float32 components as the score does."""
     det = make_detector((1, 1))

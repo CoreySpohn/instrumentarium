@@ -131,8 +131,15 @@ def _guarded_cholesky(cap):
 
 
 def _whitening_spectrum(cap):
-    """Evaluate the mode correction and retain its spectral factors for the JVP."""
+    """Evaluate the mode correction and retain its spectral factors for the JVP.
+
+    The capacitance is the identity plus a positive semidefinite Gram matrix,
+    so every exact eigenvalue is at least 1. Rounding in ``eigh`` can return a
+    smaller value, even a negative one, when the capacitance is large, so the
+    eigenvalues are clamped at 1.
+    """
     values, vectors = jnp.linalg.eigh(cap)
+    values = jnp.maximum(values, 1.0)
     roots = jnp.sqrt(values)
     factors = 1.0 / (values + roots)
     return (vectors * factors) @ vectors.T, vectors, roots, factors
