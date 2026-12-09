@@ -129,6 +129,7 @@ def test_h1_detector_contract():
     assert status.dtype == np.int32 and status == 0
     info = det.information(obs, rate)
     assert isinstance(info, ox.AbstractInformation)
+    assert info.status == 0
     assert all(x.shape == obs.valid.shape for x in info.product(obs.observed))
     with pytest.raises(NotImplementedError):
         info.factor(obs.observed)
@@ -469,6 +470,78 @@ def test_h12_singular_capacitance_is_a_finite_gradient_wall():
     )
     assert value == -np.inf and np.all(grad == 0)
     assert det.status(obs, rates([[[1.0]]])) == ox.INFEASIBLE_RATE
+
+
+@FLOAT64
+def test_h12_singular_capacitance_has_finite_information():
+    """Fails if a singular capacitance leaves information feasible or nonfinite."""
+    det = make_detector(
+        (1, 1),
+        variance_floor_e2_per_s2=2.0**-54,
+        variance_slope_e_per_s=0.0,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    unit = jnp.ones((1, 1, 1))
+    obs = det.bind(measurement(det, unit, plan), plan)
+
+    info = det.information(obs, rates(unit))
+    assert info.status == ox.INFEASIBLE_RATE
+    assert jnp.all(jnp.isfinite(info.inverse))
+    assert all(jnp.all(jnp.isfinite(part)) for part in info.product(unit))
+
+
+@FLOAT64
+def test_whiten_gradient_is_finite_at_repeated_capacitance_eigenvalues():
+    """Fails if repeated unit eigenvalues corrupt the whitened energy gradient."""
+    det = make_detector((3, 4))
+    plan = ox.RampPlan(1.0, 2, 1)
+    base = jnp.arange(1.0, 13.0).reshape(1, *det.shape)
+    residual = jnp.linspace(-2.0, 1.0, base.size).reshape(base.shape)
+    valid = np.ones(base.shape, dtype=bool)
+    valid[0, 0, :] = False
+    valid[0, :, -1] = False
+    obs = det.bind(measurement(det, base, plan, valid=valid), plan)
+
+    whitened = det.whiten(obs, residual, rates(base))
+    assert np.all(whitened[~valid] == 0)
+    grad = jax.grad(lambda x: jnp.sum(det.whiten(obs, residual, rates(x)) ** 2))(base)
+    assert np.all(np.isfinite(grad))
+    assert np.all(grad[~valid] == 0)
+
+    row, col = np.nonzero(valid[0])
+    white, readout = det._noise(base[valid], plan)
+    cov = (
+        np.diag(white)
+        + float(readout.row) ** 2 * (row[:, None] == row)
+        + float(readout.column) ** 2 * (col[:, None] == col)
+    )
+    # For q = C^-1 r, the derivative of the energy is -q.T (dC) q.
+    q = np.linalg.solve(cov, residual[valid])
+    expected = -float(det.variance_slope_e_per_s) / plan.n_integrations.item() * q**2
+    # tol: allow 32 condition-scaled float64 epsilons for the solves and reductions.
+    tol = 32 * np.linalg.cond(cov) * np.finfo(float).eps
+    np.testing.assert_allclose(grad[valid], expected, atol=tol, rtol=tol)
+
+
+@FLOAT64
+def test_whiten_singular_capacitance_is_finite():
+    """Fails if a rounded singular capacitance spoils the value or gradient."""
+    det = make_detector(
+        (1, 1),
+        variance_floor_e2_per_s2=2.0**-54,
+        variance_slope_e_per_s=0.0,
+        row_rms_e_per_s=1.0,
+        column_rms_e_per_s=1.0,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    residual = jnp.ones((1, 1, 1))
+    obs = det.bind(measurement(det, residual, plan), plan)
+    value, grad = jax.value_and_grad(
+        lambda x: det.whiten(obs, residual, rates(x)).reshape(())
+    )(jnp.ones_like(residual))
+    assert np.isfinite(value) and np.all(np.isfinite(grad))
 
 
 @FLOAT64

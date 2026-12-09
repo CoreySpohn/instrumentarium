@@ -99,6 +99,25 @@ class _Readout(eqx.Module):
         )
 
 
+def _guarded_cholesky(cap):
+    """Factor the capacitance, or the identity where it rounds to singular.
+
+    A capacitance that rounds to singular is a wall: factoring the identity
+    there keeps values and gradients finite, and the flag lets the caller mark
+    the result infeasible.
+
+    Args:
+        cap: Symmetric positive definite capacitance matrix.
+
+    Returns:
+        ``(chol, singular)``: the lower Cholesky factor and whether the
+        capacitance was replaced by the identity.
+    """
+    singular = ~jnp.all(jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap))))
+    identity = jnp.eye(cap.shape[0], dtype=cap.dtype)
+    return jnp.linalg.cholesky(jnp.where(singular, identity, cap)), singular
+
+
 class _Retained(NamedTuple):
     """Finite inputs on the detector grid, with zero weight outside the mask.
 
@@ -491,13 +510,7 @@ class NIRCamPipelineDetector(AbstractDetector):
         base = self._retained(observation, rates, offset)
         # A capacitance matrix that rounds to singular is a wall. Factor an
         # identity there so the value and gradient stay finite before the wall.
-        cap = base.capacitance
-        singular = ~jnp.all(
-            jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap)))
-        )
-        chol = jnp.linalg.cholesky(
-            jnp.where(singular, jnp.eye(cap.shape[0], dtype=cap.dtype), cap)
-        )
+        chol, singular = _guarded_cholesky(base.capacitance)
         modes = jsl.cho_solve(
             (chol, True), base.readout.project(base.weight * base.residual)
         )
@@ -522,13 +535,15 @@ class NIRCamPipelineDetector(AbstractDetector):
             offset: Base electronic pedestal.
 
         Returns:
-            Information operator on rate and offset image tangents.
+            Information operator on rate and offset image tangents. If the
+            capacitance rounds to singular, the status word includes
+            ``INFEASIBLE_RATE`` and the operator uses an identity factor as a
+            placeholder.
         """
         base = self._retained(observation, rates, offset)
         cap = base.capacitance
-        inverse = jsl.cho_solve(
-            (jnp.linalg.cholesky(cap), True), jnp.eye(cap.shape[0], dtype=cap.dtype)
-        )
+        chol, singular = _guarded_cholesky(cap)
+        inverse = jsl.cho_solve((chol, True), jnp.eye(cap.shape[0], dtype=cap.dtype))
         slope = jnp.where(
             base.active & (base.rate > 0),
             self.variance_slope_e_per_s.astype(base.rate.dtype)
@@ -541,18 +556,21 @@ class NIRCamPipelineDetector(AbstractDetector):
             inverse=inverse,
             active=base.active,
             slope=slope,
-            status=base.status,
+            status=base.status | jnp.where(singular, jnp.int32(INFEASIBLE_RATE), 0),
         )
 
     def whiten(self, observation, residual, rates, *, offset=None):
-        """Apply (I + B B.T)^(-1/2) D^(-1/2), with B = D^(-1/2) U.
+        """Whiten retained residuals using the Cholesky factor of the capacitance.
 
-        The result is a whitener W with W C W.T = I, equivalently
-        W.T W = C^-1. It is not the symmetric inverse square root of C, which
-        has no low-rank form when the pixel variances differ.
+        With B = D^(-1/2) U and K = I + B.T B = L L.T, write W = P D^(-1/2)
+        for P = I - B G B.T. To obtain P.T P = I - B K^-1 B.T, we need
+        G + G.T - G.T (K - I) G = K^-1. Substituting G = L^-T Z L^-1
+        reduces this to (I - Z).T (I - Z) = (L^-T Z).T (L^-T Z).
+        Taking I - Z = L^-T Z gives G = (K + L)^-1 = (L (L.T + I))^-1.
 
-        For capacitance eigenvalue s, the correction in mode space uses
-        1 / (sqrt(s) (sqrt(s) + 1)), including the null modes of B.
+        Thus W.T W = C^-1 and W C W.T = I on retained pixels. The Cholesky
+        form differs from the symmetric (I + B B.T)^(-1/2) standardization
+        by an orthogonal rotation. The sum of squares r.T C^-1 r is invariant.
 
         Args:
             observation: Bound single-band exposure.
@@ -561,15 +579,19 @@ class NIRCamPipelineDetector(AbstractDetector):
             offset: Base electronic pedestal.
 
         Returns:
-            Dimensionless whitened image with zeros on excluded pixels.
+            Dimensionless whitened image with zeros on excluded pixels. If K
+            rounds to singular, the image uses the fallback L = I and G = I/2.
         """
         base = self._retained(observation, rates, offset)
         w = base.weight
         inv_std = jnp.sqrt(w)
         standardized = inv_std * jnp.where(w > 0, residual, 0.0).reshape(w.shape)
-        values, vectors = jnp.linalg.eigh(base.capacitance)
-        root = jnp.sqrt(values)
-        modes = vectors.T @ base.readout.project(inv_std * standardized)
-        correction = vectors @ (modes / (root * (1 + root)))
+        cap = base.capacitance
+        identity = jnp.eye(cap.shape[0], dtype=cap.dtype)
+        chol, _ = _guarded_cholesky(cap)
+        modes = jsl.solve_triangular(
+            chol, base.readout.project(inv_std * standardized), lower=True
+        )
+        correction = jsl.solve_triangular(chol.T + identity, modes, lower=False)
         image = base.readout.expand(correction, self.shape[0])
         return (standardized - inv_std * image)[None]
