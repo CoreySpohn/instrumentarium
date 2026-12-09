@@ -526,22 +526,94 @@ def test_whiten_gradient_is_finite_at_repeated_capacitance_eigenvalues():
 
 
 @FLOAT64
-def test_whiten_singular_capacitance_is_finite():
-    """Fails if a rounded singular capacitance spoils the value or gradient."""
+def test_whiten_singular_capacitance_is_a_zero_placeholder():
+    """Fails if a rounded singular capacitance leaves a nonzero image or gradient."""
     det = make_detector(
         (1, 1),
-        variance_floor_e2_per_s2=2.0**-54,
-        variance_slope_e_per_s=0.0,
+        variance_floor_e2_per_s2=2.0**-55,
+        variance_slope_e_per_s=2.0**-55,
         row_rms_e_per_s=1.0,
         column_rms_e_per_s=1.0,
     )
     plan = ox.RampPlan(1.0, 2, 1)
-    residual = jnp.ones((1, 1, 1))
-    obs = det.bind(measurement(det, residual, plan), plan)
-    value, grad = jax.value_and_grad(
-        lambda x: det.whiten(obs, residual, rates(x)).reshape(())
-    )(jnp.ones_like(residual))
-    assert np.isfinite(value) and np.all(np.isfinite(grad))
+    residual = jnp.ones((1, 1, 1), dtype=jnp.float64)
+    x = jnp.ones_like(residual)
+    obs = det.bind(measurement(det, x + residual, plan), plan)
+    # One integration at unit rate gives white variance (2**-55 + 2**-55) / 1
+    # = 2**-54. Both readout amplitudes are 1, so all capacitance entries round
+    # to 2**54 in float64, including the diagonal entries 1 + 2**54.
+    assert int(det.status(obs, rates(x))) & ox.INFEASIBLE_RATE
+    whitened = det.whiten(obs, residual, rates(x))
+    grad = jax.grad(lambda x: det.whiten(obs, residual, rates(x)).sum())(x)
+    np.testing.assert_array_equal(whitened, np.zeros_like(residual))
+    assert np.all(np.isfinite(grad))
+    np.testing.assert_array_equal(grad, np.zeros_like(x))
+
+
+@FLOAT64
+def test_whiten_is_equivariant_under_transposition():
+    """Fails if exchanging the row and column modes changes the whitened pixels."""
+    det = make_detector((3, 4))
+    transposed_det = make_detector(
+        det.shape[::-1],
+        row_rms_e_per_s=det.column_rms_e_per_s,
+        column_rms_e_per_s=det.row_rms_e_per_s,
+    )
+    plan = ox.RampPlan(1.0, 2, 1)
+    rng = np.random.default_rng(0)
+    base = rng.uniform(0.5, 2.0, size=(1, *det.shape))
+    residual = rng.uniform(0.25, 1.5, size=base.shape)
+    valid = np.ones(base.shape, dtype=bool)
+    valid[0, 1, 2] = False
+    obs = det.bind(measurement(det, base + residual, plan, valid=valid), plan)
+    axes = (0, 2, 1)
+    base_t, residual_t, valid_t = (x.transpose(axes) for x in (base, residual, valid))
+    obs_t = transposed_det.bind(
+        measurement(transposed_det, base_t + residual_t, plan, valid=valid_t), plan
+    )
+
+    whitened = det.whiten(obs, residual, rates(base))
+    whitened_t = transposed_det.whiten(obs_t, residual_t, rates(base_t))
+    # tol: allow 64 float64 epsilons for both evaluations with seven modes and
+    # order-one inputs.
+    tol = 64 * np.finfo(np.float64).eps
+    np.testing.assert_allclose(whitened_t, whitened.transpose(axes), atol=tol, rtol=0)
+
+
+@FLOAT64
+def test_whiten_matches_the_symmetric_standardization():
+    """Fails if whitening rotates the symmetrically standardized residual."""
+    det = make_detector((3, 4))
+    white_det = make_detector(det.shape, row_rms_e_per_s=0.0, column_rms_e_per_s=0.0)
+    plan = ox.RampPlan(1.0, 2, 1)
+    rng = np.random.default_rng(0)
+    base = rng.uniform(0.5, 2.0, size=(1, *det.shape))
+    residual = rng.normal(size=base.shape)
+    valid = np.ones(base.shape, dtype=bool)
+    valid[0, 1, 2] = False
+    obs = det.bind(measurement(det, base + residual, plan, valid=valid), plan)
+    rate = rates(base)
+
+    _, white_variance = white_det.mean_and_variance(rate, plan)
+    inv_std = 1 / np.sqrt(np.asarray(white_variance)[valid])
+    row, col = np.nonzero(valid[0])
+    row_rms = float(det.row_rms_e_per_s)
+    column_rms = float(det.column_rms_e_per_s)
+    # C - D is the readout covariance. One integration leaves its RMS unscaled.
+    readout_cov = row_rms**2 * (row[:, None] == row) + column_rms**2 * (
+        col[:, None] == col
+    )
+    scaled_cov = np.eye(row.size) + inv_std[:, None] * readout_cov * inv_std
+    eigenvalues, eigenvectors = np.linalg.eigh(scaled_cov)
+    standardized = inv_std * residual[valid]
+    expected = eigenvectors @ ((eigenvectors.T @ standardized) / np.sqrt(eigenvalues))
+
+    # tol: allow 64 condition-scaled float64 epsilons for the small eigensolve
+    # and matrix-vector products.
+    tol = 64 * (eigenvalues[-1] / eigenvalues[0]) * np.finfo(np.float64).eps
+    np.testing.assert_allclose(
+        det.whiten(obs, residual, rate)[valid], expected, atol=tol, rtol=0
+    )
 
 
 @FLOAT64

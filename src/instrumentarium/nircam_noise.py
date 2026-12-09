@@ -99,6 +99,18 @@ class _Readout(eqx.Module):
         )
 
 
+def _weighted_capacitance(readout, diagonal, use):
+    """Return weights and capacitance given unit variances on excluded pixels."""
+    weight = jnp.where(use, 1.0 / diagonal, 0.0)
+    cap = jnp.eye(sum(weight.shape), dtype=weight.dtype) + readout.gram(weight)
+    return weight, cap
+
+
+def _capacitance_is_singular(cap):
+    """Return whether Cholesky factorization fails at the working precision."""
+    return ~jnp.all(jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap))))
+
+
 def _guarded_cholesky(cap):
     """Factor the capacitance, or the identity where it rounds to singular.
 
@@ -113,9 +125,39 @@ def _guarded_cholesky(cap):
         ``(chol, singular)``: the lower Cholesky factor and whether the
         capacitance was replaced by the identity.
     """
-    singular = ~jnp.all(jnp.isfinite(jnp.linalg.cholesky(jax.lax.stop_gradient(cap))))
+    singular = _capacitance_is_singular(cap)
     identity = jnp.eye(cap.shape[0], dtype=cap.dtype)
     return jnp.linalg.cholesky(jnp.where(singular, identity, cap)), singular
+
+
+def _whitening_spectrum(cap):
+    """Evaluate the mode correction and retain its spectral factors for the JVP."""
+    values, vectors = jnp.linalg.eigh(cap)
+    roots = jnp.sqrt(values)
+    factors = 1.0 / (values + roots)
+    return (vectors * factors) @ vectors.T, vectors, roots, factors
+
+
+@jax.custom_jvp
+def _whitening_correction(cap):
+    """Apply f(s) = 1 / (s + sqrt(s)) to the capacitance eigenvalues.
+
+    Since (sqrt(a) - sqrt(b)) / (a - b) = 1 / (sqrt(a) + sqrt(b)), the
+    divided difference of f is -f(a) f(b) (1 + 1 / (sqrt(a) + sqrt(b))).
+    """
+    return _whitening_spectrum(cap)[0]
+
+
+@_whitening_correction.defjvp
+def _whitening_correction_jvp(primals, tangents):
+    """Differentiate the matrix function, including at repeated eigenvalues."""
+    (cap,), (d_cap,) = primals, tangents
+    correction, vectors, roots, factors = _whitening_spectrum(cap)
+    phi = -(factors[:, None] * factors[None, :]) * (
+        1.0 + 1.0 / (roots[:, None] + roots[None, :])
+    )
+    projected = vectors.T @ (0.5 * (d_cap + d_cap.T)) @ vectors
+    return correction, vectors @ (phi * projected) @ vectors.T
 
 
 class _Retained(NamedTuple):
@@ -488,12 +530,11 @@ class NIRCamPipelineDetector(AbstractDetector):
         )
         use = valid & (word == 0)
         diag = jnp.where(use, diag, 1.0)
-        w = jnp.where(use, 1.0 / diag, 0.0)
         readout = _Readout(
             jnp.where(jnp.any(use), readout.row, 0.0),
             jnp.where(jnp.any(use), readout.column, 0.0),
         )
-        capacitance = jnp.eye(sum(self.shape), dtype=w.dtype) + readout.gram(w)
+        w, capacitance = _weighted_capacitance(readout, diag, use)
         return _Retained(
             readout,
             capacitance,
@@ -560,17 +601,10 @@ class NIRCamPipelineDetector(AbstractDetector):
         )
 
     def whiten(self, observation, residual, rates, *, offset=None):
-        """Whiten retained residuals using the Cholesky factor of the capacitance.
+        """Apply the symmetric standardization W = (I + B B.T)^(-1/2) D^(-1/2).
 
-        With B = D^(-1/2) U and K = I + B.T B = L L.T, write W = P D^(-1/2)
-        for P = I - B G B.T. To obtain P.T P = I - B K^-1 B.T, we need
-        G + G.T - G.T (K - I) G = K^-1. Substituting G = L^-T Z L^-1
-        reduces this to (I - Z).T (I - Z) = (L^-T Z).T (L^-T Z).
-        Taking I - Z = L^-T Z gives G = (K + L)^-1 = (L (L.T + I))^-1.
-
-        Thus W.T W = C^-1 and W C W.T = I on retained pixels. The Cholesky
-        form differs from the symmetric (I + B B.T)^(-1/2) standardization
-        by an orthogonal rotation. The sum of squares r.T C^-1 r is invariant.
+        With B = D^(-1/2) U, W.T W = C^-1 on retained pixels and W is
+        invariant to the ordering of the readout modes.
 
         Args:
             observation: Bound single-band exposure.
@@ -579,19 +613,21 @@ class NIRCamPipelineDetector(AbstractDetector):
             offset: Base electronic pedestal.
 
         Returns:
-            Dimensionless whitened image with zeros on excluded pixels. If K
-            rounds to singular, the image uses the fallback L = I and G = I/2.
+            Dimensionless whitened image with zeros on excluded pixels. If the
+            capacitance rounds to singular, the values are a zero placeholder
+            with zero gradient. The caller must check ``status()``, which carries
+            ``INFEASIBLE_RATE`` there.
         """
         base = self._retained(observation, rates, offset)
-        w = base.weight
-        inv_std = jnp.sqrt(w)
-        standardized = inv_std * jnp.where(w > 0, residual, 0.0).reshape(w.shape)
-        cap = base.capacitance
-        identity = jnp.eye(cap.shape[0], dtype=cap.dtype)
-        chol, _ = _guarded_cholesky(cap)
-        modes = jsl.solve_triangular(
-            chol, base.readout.project(inv_std * standardized), lower=True
-        )
-        correction = jsl.solve_triangular(chol.T + identity, modes, lower=False)
+        singular = _capacitance_is_singular(base.capacitance)
+        keep = (base.weight > 0) & ~singular
+        # Use unit variances before differentiating reciprocals on the wall.
+        # The zero weights then give an identity capacitance for the eigensolve.
+        diagonal = jnp.where(keep, base.diagonal, 1.0)
+        _, cap = _weighted_capacitance(base.readout, diagonal, keep)
+        inv_std = jnp.where(keep, jax.lax.rsqrt(diagonal), 0.0)
+        standardized = inv_std * jnp.where(keep, residual, 0.0).reshape(keep.shape)
+        modes = base.readout.project(inv_std * standardized)
+        correction = _whitening_correction(cap) @ modes
         image = base.readout.expand(correction, self.shape[0])
-        return (standardized - inv_std * image)[None]
+        return jnp.where(keep, standardized - inv_std * image, 0.0)[None]
