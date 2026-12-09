@@ -1036,10 +1036,11 @@ def _focal_mask_stage(config, inputs, pupil_grid):
     transform = select_mask_transform(
         pupil_grid, window, config.mask_oversample, config.mask_transform
     )
+    theta = like(theta, inputs)
     transmission = inputs.focal_mask.transmission(
         theta[np.newaxis, :], theta[:, np.newaxis]
     )
-    return FocalPlaneMask(transform=transform, transmission=like(transmission, inputs))
+    return FocalPlaneMask(transform=transform, transmission=transmission)
 
 
 def _stage_enabled(flag, value, name, what):
