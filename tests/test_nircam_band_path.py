@@ -622,6 +622,22 @@ class TestConfigValidation:
             _config(free_stages=(name,), **{name: False})
 
     @pytest.mark.parametrize(
+        ("name", "absent"),
+        [("lyot_stop", "lyot_amplitude"), ("focal_mask", "focal_mask")],
+    )
+    def test_a_free_stage_needs_a_stage_that_resolves_to_present(self, name, absent):
+        """Fails if the band plans a free stage that "auto" resolved to absent.
+
+        Args:
+            name: The free stage.
+            absent: The input field removed so that the stage resolves to absent.
+        """
+        inputs = dataclasses.replace(_inputs(), **{absent: None})
+        config = _config(free_stages=(name,), **{name: "auto"})
+        with pytest.raises(ValueError, match=rf"free_stages.*{name}.*absent"):
+            build_nircam_band(config, inputs, _band())
+
+    @pytest.mark.parametrize(
         "option", [{"lyot_max_shift_px": 2.0}, {"free_stages": ("lyot_stop",)}]
     )
     def test_planning_options_need_planned(self, option):

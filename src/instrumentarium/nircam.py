@@ -315,8 +315,9 @@ class NIRCamConfig(eqx.Module):
         free_stages: Names of band stages whose direct transmission edits can vary
             outside the plan. Allowed names are ``"focal_mask"`` and ``"lyot_stop"``,
             each at most once, with its toggle set to ``True`` or ``"auto"``. The
-            plan leaves a free mask in its unpruned form and a free stop out of
-            the science window. Only used when ``planned``.
+            band builder refuses a free stage that resolves to absent. The plan
+            leaves a free mask in its unpruned form and a free stop out of the
+            science window. Only used when ``planned``.
         mask_modes: Shared angular modes for fractional amplitude and optional OPD
             in ``build_nircam_band``. Requires an applied focal mask with real design
             transmission. The default plan includes every mode-support row, so
@@ -1416,7 +1417,9 @@ def build_nircam_band(config, inputs, band):
 
     Raises:
         ValueError: ``mask_modes`` is set and the focal mask is absent or has
-            complex design transmission.
+            complex design transmission, or, with ``planned``, the Lyot stop
+            bounded by ``lyot_max_shift_px`` or a stage named in ``free_stages``
+            resolves to absent.
     """
     if config.mask_modes is not None and not _stage_enabled(
         config.focal_mask, inputs.focal_mask, "focal_mask", "focal mask"
@@ -1495,6 +1498,12 @@ def build_nircam_band(config, inputs, band):
             raise ValueError(
                 "lyot_max_shift_px is set but lyot_stop resolves to absent: the "
                 "inputs carry no Lyot stop, so there is nothing to bound"
+            )
+        absent = tuple(name for name in config.free_stages if name not in first)
+        if absent:
+            raise ValueError(
+                f"free_stages names {absent!r}, which resolve to absent: the "
+                "inputs carry no such stage, so there is nothing to free"
             )
         model = model.plan(
             PlanDomain(shift_bound_px=config.lyot_max_shift_px, free=config.free_stages)
