@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 from hwoutils.testing import ulps
-from test_nircam_band_path import _inputs
+from test_nircam_relay import _inputs
 
 # Thresholds fixed before any result was seen (the spec): a pointing block must keep
 # 0.3 of its norm outside the nuisance span, a registration block 0.1.

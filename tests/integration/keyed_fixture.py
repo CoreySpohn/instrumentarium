@@ -38,17 +38,22 @@ from optixstuff.grids import Image, Measure, PixelGrid
 from photomancy.image import ImageModel, ObservationForward, ObservationTable
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
-from test_nircam_band_path import (
+from test_nircam_relay import (
     DIAMETER_M,
     NODES_NM,
     NPUP,
     SCALE,
-    _config,
     _inputs,
+    _lyot,
     _si_cube,
 )
 
-from instrumentarium import NRCALONG_F444W_HEADER, NIRCamInputs, nircam_instrument
+from instrumentarium import (
+    NRCALONG_F444W_HEADER,
+    MaskSampling,
+    NIRCamInputs,
+    nircam_instrument,
+)
 
 EPOCH = Epoch(2451545.0)
 AREA_M2 = 25.0
@@ -117,7 +122,8 @@ def rich_instrument(header=NRCALONG_F444W_HEADER):
         _inputs(),
         BAND,
         header=header,
-        config=_config(),
+        lyot_amplitude=_lyot(),
+        sampling=MaskSampling(2),
         throughput=FLAT,
         basis_arcsec=RICH_BASIS,
         detector_shape=(24, 24),
@@ -171,7 +177,8 @@ def _plain(inputs, header, band, oversample, basis, throughput, detector_shape):
         inputs,
         BAND if band is None else band,
         header=header,
-        config=_config(ote_opd=False, focal_mask=False, si_wfe=False),
+        lyot_amplitude=inputs.lyot_amplitude,
+        sampling=MaskSampling(2),
         throughput=throughput,
         basis_arcsec=basis,
         detector_shape=detector_shape,
