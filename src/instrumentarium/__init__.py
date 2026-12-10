@@ -2,11 +2,10 @@
 
 from instrumentarium import nircam_noise as nircam_noise
 from instrumentarium.nircam import (
+    MaskSampling,
     NIRCamBand,
-    NIRCamConfig,
     NIRCamInputs,
     build_nircam,
-    build_nircam_band,
     mask_plane_field,
 )
 from instrumentarium.nircam_observation import (
@@ -23,8 +22,8 @@ from instrumentarium.roman_full import RomanFull, compile_train
 
 __all__ = [
     "NRCALONG_F444W_HEADER",
+    "MaskSampling",
     "NIRCamBand",
-    "NIRCamConfig",
     "NIRCamHeader",
     "NIRCamInputs",
     "NIRCamInstrument",
@@ -33,7 +32,6 @@ __all__ = [
     "RomanFull",
     "WavefrontSurface",
     "build_nircam",
-    "build_nircam_band",
     "compile_train",
     "lyot_outline",
     "mask_plane_field",

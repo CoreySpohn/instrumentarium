@@ -12,24 +12,24 @@ prescription.
 ## The NIRCam path
 
 {func}`~instrumentarium.build_nircam` takes a
-{class}`~instrumentarium.NIRCamConfig` (wavelength, source
-position, stage toggles and sampling) and a
-{class}`~instrumentarium.NIRCamInputs` (the prescription arrays),
-and returns the path and its entrance-plane source field.
+{class}`~instrumentarium.NIRCamInputs` (the prescription arrays), the wavelength,
+the detector pixel scale and the sampling (`detector_npix`, `oversample`,
+`source_position_arcsec` and a {class}`~instrumentarium.MaskSampling`), and returns
+the path and its entrance-plane source field.
 
 | Stage | Plane | What it applies | When |
 |-------|-------|-----------------|------|
 | `entrance_pupil` | pupil | pupil amplitude transmission | always |
-| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask | `ote_opd` not `False`, and the input present |
+| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask | the OTE OPD is present |
 | `inversion` | pupil | reflection in y (`CoordinateInversion`) | always |
-| `focal_mask` | pupil to pupil | pupil, focal-plane mask, Lyot-plane pupil | `focal_mask` not `False`, and the input present |
-| `lyot_stop` | pupil | Lyot-stop amplitude transmission | `lyot_stop` not `False`, and the input present |
-| `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | `si_wfe` not `False`, and the input present |
+| `focal_mask` | pupil to pupil | pupil, focal-plane mask, Lyot-plane pupil | the focal mask is present |
+| `lyot_stop` | pupil | Lyot-stop amplitude transmission | the Lyot stop is present |
+| `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | the SI OPD is present |
 | `science_focal` | focal | MFT to `detector_npix * oversample` samples per side | always |
 
-Each stage toggle defaults to `"auto"`: the stage is applied when the inputs carry
-its array and skipped when they do not. `True` applies it and raises when the
-array is missing; `False` skips it even when the array is present.
+The presence of an array in the inputs is the stage toggle: a stage is applied when
+the inputs carry its array and skipped when they do not. To drop a stage, build the
+inputs without its array (`dataclasses.replace(inputs, focal_mask=None)`).
 
 The OTE OPD acts before the focal mask and the SI wavefront error after the
 Lyot stop. They are separate optics: folding them into one entrance screen
@@ -50,25 +50,23 @@ from dataclasses import replace
 
 jax.config.update("jax_enable_x64", True)
 
-from instrumentarium import NIRCamConfig, NIRCamInputs, build_nircam
+from instrumentarium import NIRCamInputs, build_nircam
 from physicaloptix.sources import integrate_detector_pixels
 
 bundle = Path("path/to/bundle")
 resolved = json.loads((bundle / "manifest.json").read_text())["configuration"]
 inputs = NIRCamInputs.from_bundle(bundle)
-config = NIRCamConfig(
-    wavelength_nm=resolved["wavelength_nm"],
-    pixel_scale_arcsec=resolved["pixelscale_arcsec"],
+path, field = build_nircam(
+    inputs,
+    resolved["wavelength_nm"],
+    resolved["pixelscale_arcsec"],
     detector_npix=resolved["fov_pixels"],
     oversample=resolved["detector_oversample"],
     source_position_arcsec=(1.0, 0.5),
-    focal_mask=True,
-    lyot_stop=True,
 )
-path, field = build_nircam(config, inputs)
 out, _ = path.propagate(field)
 energy = replace(out.intensity().integrated(), quantity="stellar_flux_fraction")
-pixels = integrate_detector_pixels(energy, config.oversample)
+pixels = integrate_detector_pixels(energy, resolved["detector_oversample"])
 ```
 
 ## Frames and the y inversion
@@ -149,33 +147,10 @@ exact phase ramps for the half-sample centering
 ({class}`physicaloptix.transforms.FullBandFraunhofer`). The FFT form reproduces
 the dense MFT to roundoff and avoids its `(npup * mask_oversample, npup)` kernel
 matrices, which dominate time and memory at large `npup`. The
-`NIRCamConfig.mask_transform` field selects it: `"auto"` (default) uses the FFT
-on the full band and the MFT on a narrower window, `"mft"` forces the MFT, and
-`"fft"` raises where it does not apply (a narrower window, or a non-integer
+{class}`~instrumentarium.MaskSampling` `mask_transform` field selects it: `"auto"` (default)
+uses the FFT on the full band and the MFT on a narrower window, `"mft"` forces the MFT,
+and `"fft"` raises where it does not apply (a narrower window, or a non-integer
 `mask_oversample`).
-
-`NIRCamConfig.free_stages` lists the stage names a fit will vary (for example
-`("focal_mask",)` or `("lyot_stop",)`). The builder passes them to
-`PlanDomain(free=...)` so the physicaloptix planner leaves those stages unrewritten; a
-stage that is varied but not listed trips the planner's guard. It defaults to empty, and
-a bare string is refused.
-
-`NIRCamConfig.planned` (default `True`) makes the builder return the planned model;
-`lyot_max_shift_px` is the largest rigid Lyot-stop shift in pupil samples (it lets the
-plan window the science transform to the stop box grown by `ceil(bound)` samples and needs
-a Lyot stop that is present once `"auto"` resolves). `lyot_max_shift_px` and
-`free_stages` configure the plan, so `planned=False` with either one raises. A planned
-model can be planned again with different `free` stages, for example
-`model.plan(PlanDomain(bound, free=("lyot_stop",)))`.
-
-`NIRCamConfig.lyot_render` chooses how the Lyot stop is rendered at its `shift_px`.
-`"bilinear"` (default) shifts the sampled stop by bilinear interpolation, which puts a
-kink in a loss at every integer shift. `"geometric"` builds a
-`physicaloptix.GeometricStop` from the sampled stop: the signed distance to its 0.5
-contour, shifted by a cubic B-spline and mapped through a C2 edge three samples wide, so
-a loss is twice differentiable in the shift everywhere. The geometric render equals the
-sampled stop only three or more samples from its edge, and it limits no science window,
-so `lyot_max_shift_px` then neither narrows the sum nor is checked against its shift.
 
 ## The prescription bundle
 
@@ -201,7 +176,7 @@ convention or checksum mismatch raises. The full layout is in the
 {class}`~instrumentarium.NIRCamBand` holds wavelength nodes, their
 relative photon weights and, optionally, an SI OPD per node (the SI wavefront
 error depends on wavelength). `NIRCamBand.from_bundle(path, nlambda)` reads one
-node set. {func}`~instrumentarium.build_nircam_band` builds one
+node set. {func}`~instrumentarium.nircam_instrument` builds one
 {class}`~physicaloptix.polychromatic.PolychromaticPath` that propagates every
 node independently (its own $\lambda/D$ scale, OPD phase, source tilt, mask
 sampling and SI OPD) onto the single angular output grid set by the pixel
@@ -228,7 +203,7 @@ all from public pieces and the values of an exposure header.
 
 | Piece | Built from |
 |-------|------------|
-| `NIRCamOptics` | the band path of `build_nircam_band`, with the Lyot stop as a placed outline, the OTE and SI wavefronts as keyed screens, and the science stage evaluated on the exposure's own grid at each call |
+| `NIRCamOptics` | the band path (a private relay of the node paths), with the Lyot stop as a placed outline, the OTE and SI wavefronts as keyed screens, and the science stage evaluated on the exposure's own grid at each call |
 | stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy |
 | wavefront bases | Noll Zernike modes made tilt free under the nominal entrance amplitude (OTE) and under the stop and SI support (SI) |
 | band rule | Gauss-Legendre pieces split at the kinks of the response table |

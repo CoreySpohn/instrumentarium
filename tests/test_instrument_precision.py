@@ -1,24 +1,23 @@
 """Working-precision closure of public NIRCam and Roman propagation paths."""
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import build_case, nircam_config
 from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError, complex_of, float_dtype
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from physicaloptix.elements import BandLimitedRoundMask
 from physicaloptix.sources import integrate_detector_pixels
-from test_band_oracle import nircam_band_image
+from test_band_oracle import nircam_band_image, nircam_band_model
 
 from instrumentarium import (
     NIRCamBand,
-    NIRCamConfig,
     NIRCamInputs,
     RomanCompact,
     RomanFull,
-    build_nircam,
-    build_nircam_band,
     compile_train,
     mask_plane_field,
 )
@@ -30,6 +29,23 @@ from instrumentarium.roman import (
 )
 from instrumentarium.roman_full import detector_image, noll_z6, source_tilt
 
+_CASES = {}
+
+
+class _CaseHandle(eqx.Module):
+    """A ``Case`` named by a static key, with its mask sampling as the dynamic leaves.
+
+    The scalars of the case are static; the sampling arrays follow the precision cast
+    of the other arguments, so the forward is not handed leaves of another width.
+    """
+
+    key: str = eqx.field(static=True)
+    sampling: object
+
+    @property
+    def case(self):
+        return _CASES[self.key]._replace(sampling=self.sampling)
+
 
 def _nircam(npup, detector_npix):
     x = (np.arange(npup) - (npup - 1) / 2) / npup
@@ -38,11 +54,11 @@ def _nircam(npup, detector_npix):
     pupil = (radius <= 0.5) & (np.abs(xx) > 0.01)
     opd = 80 * (xx**2 - yy**2) + 20 * yy
     wavelengths = (4050.0, 4450.0, 4850.0)
-    config = NIRCamConfig(
-        np.float64(wavelengths[0]),
+    config = nircam_config(
+        wavelengths[0],
         0.062424185,
-        detector_npix=detector_npix,
-        oversample=2,
+        detector_npix,
+        2,
         mask_oversample=2,
         source_position_arcsec=(0.35, -0.2),
         ote_opd=True,
@@ -63,23 +79,30 @@ def _nircam(npup, detector_npix):
     band = NIRCamBand(
         wavelengths, (1, 2, 1), np.stack([a * opd.T for a in (1, 1.1, 1.2)])
     )
-    return config, inputs, band
+    key = f"nircam-{npup}-{detector_npix}"
+    _CASES[key] = config
+    return _CaseHandle(key, config.sampling), inputs, band
 
 
 def _nircam_mono(config, inputs, band):
-    path, entrance = build_nircam(config, inputs)
+    path, entrance = build_case(config.case, inputs)
     science, taps = path.propagate(entrance, taps=("inversion",))
     return science.data, mask_plane_field(path, taps).data
 
 
 def _nircam_independent(config, inputs, band):
-    return integrate_detector_pixels(nircam_band_image(config, inputs, band), 2).data
+    return integrate_detector_pixels(
+        nircam_band_image(config.case, inputs, band), 2
+    ).data
 
 
 def _nircam_shared(config, inputs, band):
-    model, source = build_nircam_band(config, inputs, band)
+    case = config.case
+    model, source = nircam_band_model(
+        case._replace(stages=case.stages - {"ote_opd"}), inputs, band
+    )
     image = model.image(source)
-    return image.data, integrate_detector_pixels(image, config.oversample).data
+    return image.data, integrate_detector_pixels(image, case.oversample).data
 
 
 def _roman_compact(kind):

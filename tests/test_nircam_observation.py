@@ -45,12 +45,12 @@ from optixstuff.grids import Image, Measure, PixelGrid
 from physicaloptix.elements.stop_renderer import outline_coverage
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
-from test_nircam_band_path import (
+from test_nircam_relay import (
     DIAMETER_M,
     NODES_NM,
     NPUP,
     SCALE,
-    _config,
+    _ablated,
     _inputs,
     _lyot,
     _si_cube,
@@ -58,6 +58,7 @@ from test_nircam_band_path import (
 
 from instrumentarium import (
     NRCALONG_F444W_HEADER,
+    MaskSampling,
     NIRCamHeader,
     lyot_outline,
     nircam_instrument,
@@ -93,12 +94,13 @@ def _si_map():
 
 def build(throughput=KINKED, *, order=7, field_lod=0.0, band=BAND, **extra):
     """The instrument on the test pupil, with the focal mask off for on-axis tests."""
-    config = _config(**extra.pop("config", {}))
+    off = extra.pop("ablate", ())
     return nircam_instrument(
-        _inputs(),
+        _ablated(**dict.fromkeys(off)) if off else _inputs(),
         band,
         header=extra.pop("header", NRCALONG_F444W_HEADER),
-        config=config,
+        lyot_amplitude=_lyot(),
+        sampling=MaskSampling(2),
         throughput=throughput,
         basis_arcsec=extra.pop("basis", BASIS),
         detector_shape=(24, 24),
@@ -276,7 +278,7 @@ def test_point_source_lands_where_the_basis_places_it(rotation_deg):
     rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
     basis = rot @ np.array([[SCALE, 0.012], [0.0, SCALE * 1.04]])
     grid = PixelGrid((21, 21), 10.0, 10.0, tuple(map(tuple, basis)), "arcsec")
-    built = build(config={"focal_mask": False}, basis=basis, order=3, si_map=None)
+    built = build(ablate=("focal_mask",), basis=basis, order=3, si_map=None)
     offset = np.array([0.12, -0.08])
     expected = np.array([10.0, 10.0]) + np.linalg.solve(basis, offset)
     for placed in (

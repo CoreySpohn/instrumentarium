@@ -4,8 +4,8 @@
 configuration, from public pieces and the values of an exposure header:
 
 - ``NIRCamOptics`` implements ``optixstuff.AbstractObservationOptics``. Its relay is the
-  band path of ``build_nircam_band`` with the keyed stages swapped in: the Lyot stop
-  becomes a ``PlacedStop`` of the stop ``Outline`` at the keyed ``InstrumentState``,
+  band path of ``nircam._nircam_relay`` with the keyed stages in place: the Lyot stop
+  is a ``PlacedStop`` of the stop ``Outline`` at the keyed ``InstrumentState``,
   the OTE and SI wavefronts become screens that take the keyed OPD and instrument
   coefficients, and the science stage is an ``AffineFraunhofer`` evaluated on the
   exposure's own native grid, appended at each call.
@@ -94,8 +94,9 @@ from physicaloptix.transforms import AffineFraunhofer
 
 from instrumentarium.nircam import (
     _RELAY_ENTRANCE_FROM_DETECTOR,
+    MaskSampling,
     NIRCamBand,
-    build_nircam_band,
+    _nircam_relay,
 )
 
 __all__ = [
@@ -632,7 +633,7 @@ def nircam_instrument(
     band,
     *,
     header,
-    config,
+    lyot_amplitude,
     throughput,
     basis_arcsec,
     detector_shape=(2048, 2048),
@@ -649,18 +650,22 @@ def nircam_instrument(
     si_drift=None,
     readout=None,
     stop_oversample=4,
+    sampling=None,
 ):
     """Build the NIRCam optics, detector and zero point for one band.
 
     Args:
         inputs: The prescription (``NIRCamInputs``): entrance amplitude, optional
-            baseline OTE OPD, focal mask, Lyot raster and SI support. A Lyot raster is
-            required: the stop outline is built from it (``lyot_outline``).
+            baseline OTE OPD, focal mask and SI support. Its ``lyot_amplitude`` and
+            ``si_opd_nm`` are not read: the stop comes from ``lyot_amplitude`` and the
+            SI map from ``si_map``.
         band: The observed ``optixstuff.Band``.
         header: The ``NIRCamHeader`` of calibration values, including the detector's
             diffusion width, read noise and dark current.
-        config: ``NIRCamConfig`` for the mask sampling and stage choices; its
-            wavelength, source position, OTE toggle and plan options are overridden.
+        lyot_amplitude: Host-readable Lyot-stop raster ``(n, n)`` on the pupil grid of
+            ``inputs``, in the exit frame. The stop outline is its half-transmission
+            contour (``lyot_outline``) and its product with the SI support weights the
+            SI basis.
         throughput: ``(wavelengths_nm, response)`` of the relative system response over
             the band; it includes the detector quantum efficiency and, by declaration,
             not the Lyot pupil. It is interpolated linearly. Photon response.
@@ -689,19 +694,16 @@ def nircam_instrument(
         readout: A chargedup readout law; ``CoaddedReadout`` when None. Its label is
             stamped on the zero point.
         stop_oversample: Coverage sub-samples per axis when rasterizing the outline.
+        sampling: The ``MaskSampling`` of the focal-plane mask; ``MaskSampling()``
+            when None.
 
     Returns:
         The ``NIRCamInstrument``.
 
     Raises:
-        ValueError: The inputs carry no Lyot raster, the SI map does not cover the
-            nodes, or the node images would alias on the native grid.
+        ValueError: The SI map does not cover the nodes, or the node images would
+            alias on the native grid.
     """
-    if inputs.lyot_amplitude is None:
-        # check (feature-gap: a stop without a raster has no outline source)
-        raise ValueError(
-            "nircam_instrument needs a Lyot raster to build the stop outline"
-        )
     diameter_m = inputs.pupil_diameter_m
     npup = inputs.pupil_amplitude.shape[0]
     pupil_grid = PixelGrid.pupil(npup)
@@ -734,22 +736,7 @@ def nircam_instrument(
     )
     basis = np.asarray(basis_arcsec, dtype=np.float64)
     pixel_scale = math.sqrt(abs(float(np.linalg.det(basis))))
-    config = dataclasses.replace(
-        config,
-        wavelength_nm=float(nodes[0]),
-        pixel_scale_arcsec=pixel_scale,
-        ote_opd=False,
-        lyot_stop=True,
-        planned=False,
-        si_wfe=cube is not None,
-        lyot_max_shift_px=None,
-        free_stages=(),
-        lyot_render="bilinear",
-        source_position_arcsec=(0.0, 0.0),
-    )
-    model, _ = build_nircam_band(config, inputs, band_nodes)
-
-    outline = lyot_outline(inputs.lyot_amplitude, diameter_m)
+    outline = lyot_outline(lyot_amplitude, diameter_m)
     renderer = GeometricStopRenderer.from_outline(
         outline, pupil_grid, pupil_diameter_m=diameter_m, oversample=stop_oversample
     )
@@ -758,21 +745,16 @@ def nircam_instrument(
     probe_grid = PixelGrid((2, 2), 0.0, 0.0, tuple(map(tuple, basis)), "arcsec")
     probe = AffineFraunhofer(pupil_grid, probe_grid.refined(oversample, 0), diameter_m)
     clock = probe.clock_rad
-    stages = []
-    for stage in model.path.stages:
-        op = stage.op
-        if stage.name == "science_focal":
-            continue
-        if stage.name == "lyot_stop":
-            op = PlacedStop(
-                renderer,
-                outline,
-                Placement(frame=outline.frame),
-                pupil_grid,
-                plane=PlaneKind.PUPIL,
-            )
-        stages.append(Stage(stage.name, op))
-    relay = dataclasses.replace(model, path=OpticalPath(tuple(stages)))
+    stop = PlacedStop(
+        renderer,
+        outline,
+        Placement(frame=outline.frame),
+        pupil_grid,
+        plane=PlaneKind.PUPIL,
+    )
+    relay = _nircam_relay(
+        inputs, band_nodes, MaskSampling() if sampling is None else sampling, stop
+    )
 
     cutoffs = [
         probe.at_wavelength(float(w)).optical_cutoff_cycles_per_pixel()
@@ -800,7 +782,7 @@ def nircam_instrument(
         if inputs.si_support is None
         else np.asarray(inputs.si_support, dtype=np.float64)
     )
-    si_weight = np.asarray(inputs.lyot_amplitude, dtype=np.float64) * support
+    si_weight = np.asarray(lyot_amplitude, dtype=np.float64) * support
     si_tilt_free = tilt_free_basis(
         np.asarray(zernike_basis(pupil_grid, n_si_modes).B), si_weight, xy_m
     )

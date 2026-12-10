@@ -30,7 +30,7 @@ import numpy as np
 import pytest
 import scipy.special
 from astropy.io import fits
-from conftest import nircam_config, nircam_inputs, propagate
+from conftest import build_case, nircam_config, nircam_inputs, propagate
 from hwoutils.conversions import arcsec_to_rad
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
@@ -39,8 +39,8 @@ from physicaloptix.elements import BandLimitedRoundMask
 from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
+    MaskSampling,
     NIRCamBand,
-    NIRCamConfig,
     NIRCamInputs,
     build_nircam,
     mask_plane_field,
@@ -130,7 +130,7 @@ def _expected_field(amp, opd_nm, det_npix, oversample, source_arcsec):
     return norm * (ky @ pupil @ kx.T) / npup**2
 
 
-class TestConfig:
+class TestArguments:
     @pytest.mark.parametrize(
         "kwargs",
         [
@@ -148,11 +148,7 @@ class TestConfig:
             "pixel_scale_arcsec": PIXEL_SCALE_ARCSEC,
         }
         with pytest.raises(ValueError):
-            NIRCamConfig(**{**base, **kwargs})
-
-    def test_ote_opd_without_an_opd_map_fails_at_build(self):
-        with pytest.raises(ValueError, match="OPD"):
-            build_nircam(_config(16, 2, ote_opd=True), _inputs())
+            build_nircam(_inputs(), **{**base, **kwargs})
 
     def test_inputs_reject_mismatched_opd(self):
         with pytest.raises(ValueError, match="shape"):
@@ -177,7 +173,7 @@ class TestPathStructure:
         assert out.data.shape == (32, 32)
 
     def test_no_opd_stage_when_disabled(self):
-        path, _ = build_nircam(_config(16, 2), _inputs(opd_nm=np.zeros((NPUP, NPUP))))
+        path, _ = build_case(_config(16, 2), _inputs(opd_nm=np.zeros((NPUP, NPUP))))
         assert "ote_opd" not in [stage.name for stage in path.stages]
 
 
@@ -186,7 +182,7 @@ class TestUnits:
     def test_output_sampling_in_lambda_over_d(self, oversample):
         """Output spacing = (pixel scale / oversample) in radians over
         lambda / D, from nm and meters typed here."""
-        path, _ = build_nircam(_config(9, oversample), _inputs())
+        path, _ = build_case(_config(9, oversample), _inputs())
         lod_rad = WAVELENGTH_NM * NM_TO_M / DIAMETER_M
         expected = PIXEL_SCALE_ARCSEC / oversample * ARCSEC_TO_RAD / lod_rad
         grid = path.stages[-1].op.grid_out
@@ -661,27 +657,11 @@ class TestMaskedConfig:
     )
     def test_rejects_invalid_mask_sampling(self, kwargs):
         with pytest.raises(ValueError):
-            NIRCamConfig(
-                wavelength_nm=WAVELENGTH_NM,
-                pixel_scale_arcsec=PIXEL_SCALE_ARCSEC,
-                **kwargs,
-            )
+            MaskSampling(**kwargs)
 
-    @pytest.mark.parametrize(
-        ("toggle", "match"),
-        [("focal_mask", "focal mask"), ("lyot_stop", "Lyot"), ("si_wfe", "SI")],
-    )
-    def test_missing_input_fails_at_build(self, toggle, match):
-        with pytest.raises(ValueError, match=match):
-            build_nircam(_config(16, 2, **{toggle: True}), _inputs())
-
-    @pytest.mark.parametrize(
-        "flag", ["auto", True, False], ids=["auto", "true", "false"]
-    )
-    @pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
     @pytest.mark.parametrize("stage", ["ote_opd", "focal_mask", "lyot_stop", "si_wfe"])
-    def test_stage_flag_resolution(self, stage, present, flag):
-        """ "auto" follows the input, True requires it, False skips it."""
+    @pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
+    def test_a_stage_exists_when_the_inputs_carry_its_array(self, stage, present):
         full = _masked_inputs(
             opd_nm=np.zeros((NPUP, NPUP)), si_opd_nm=np.zeros((NPUP, NPUP))
         )
@@ -692,25 +672,14 @@ class TestMaskedConfig:
             "si_wfe": "si_opd_nm",
         }[stage]
         inputs = full if present else dataclasses.replace(full, **{field: None})
-        # The other three stages stay off so the stage list isolates this one.
-        off = {name: False for name in ("ote_opd", "focal_mask", "lyot_stop", "si_wfe")}
-        config = _config(16, 2, **{**off, stage: flag})
-        if flag is True and not present:
-            with pytest.raises(ValueError, match="carry no"):
-                build_nircam(config, inputs)
-            return
-        path, _ = build_nircam(config, inputs)
-        applied = stage in [s.name for s in path.stages]
-        assert applied == (present if flag == "auto" else flag)
+        path, _ = build_nircam(inputs, WAVELENGTH_NM, PIXEL_SCALE_ARCSEC)
+        assert (stage in [s.name for s in path.stages]) == present
 
-    def test_default_applies_every_stage_the_inputs_carry(self):
+    def test_every_stage_the_inputs_carry_is_applied_in_order(self):
         inputs = _masked_inputs(
             si_opd_nm=np.zeros((NPUP, NPUP)), opd_nm=np.zeros((NPUP, NPUP))
         )
-        config = NIRCamConfig(
-            wavelength_nm=WAVELENGTH_NM, pixel_scale_arcsec=PIXEL_SCALE_ARCSEC
-        )
-        path, _ = build_nircam(config, inputs)
+        path, _ = build_nircam(inputs, WAVELENGTH_NM, PIXEL_SCALE_ARCSEC)
         names = [s.name for s in path.stages]
         assert names == [
             "entrance_pupil",
@@ -721,7 +690,7 @@ class TestMaskedConfig:
             "si_wfe",
             "science_focal",
         ]
-        bare, _ = build_nircam(config, _inputs())
+        bare, _ = build_nircam(_inputs(), WAVELENGTH_NM, PIXEL_SCALE_ARCSEC)
         assert [s.name for s in bare.stages] == [
             "entrance_pupil",
             "inversion",
@@ -734,11 +703,11 @@ class TestMaskedConfig:
             si_wavelength_nm=WAVELENGTH_NM + 10.0,
         )
         with pytest.raises(ValueError, match="wavelength"):
-            build_nircam(_config(16, 2, si_wfe=True), inputs)
+            build_case(_config(16, 2, si_wfe=True), inputs)
 
     def test_window_beyond_full_band_fails_at_build(self):
         with pytest.raises(ValueError, match="undersampled"):
-            build_nircam(
+            build_case(
                 _config(16, 2, focal_mask=True, mask_extent_lod=2.0 * NPUP),
                 _masked_inputs(),
             )
@@ -763,7 +732,7 @@ class TestMaskedStructure:
         config = _config(
             16, 2, ote_opd=True, focal_mask=True, lyot_stop=True, si_wfe=True
         )
-        path, field = build_nircam(config, inputs)
+        path, field = build_case(config, inputs)
         assert [stage.name for stage in path.stages] == [
             "entrance_pupil",
             "ote_opd",
@@ -783,7 +752,7 @@ class TestMaskedStructure:
         assert out.data.shape == (32, 32)
 
     def test_mask_plane_tap_needs_the_pre_mask_field(self):
-        path, field = build_nircam(_config(16, 2, focal_mask=True), _masked_inputs())
+        path, field = build_case(_config(16, 2, focal_mask=True), _masked_inputs())
         _, tapped = path.propagate(field, taps=("focal_mask",))
         with pytest.raises(ValueError, match="inversion"):
             mask_plane_field(path, tapped)
@@ -877,7 +846,7 @@ class TestKnownAttenuation:
             0.25, rel=2 * NPUP * eps(pre.dtype), abs=0
         )
         mask_plane = mask_plane_field(
-            build_nircam(config, _masked_inputs(mask=_UniformMask(0.5)))[0], taps
+            build_case(config, _masked_inputs(mask=_UniformMask(0.5)))[0], taps
         )
         assert float(mask_plane.energy()) == pytest.approx(
             0.25, rel=2 * NPUP * eps(pre.dtype), abs=0
@@ -972,7 +941,7 @@ class TestMaskSupport:
             rtol=0,
             atol=float(ulps(2 * NPUP, np.abs(out.data).max())),
         )
-        path, _ = build_nircam(_config(16, 2, **common), inputs)
+        path, _ = build_case(_config(16, 2, **common), inputs)
         post_mask_energy = float(mask_plane_field(path, full).energy())
         assert float(full["focal_mask"].energy()) == pytest.approx(
             post_mask_energy, rel=2 * NPUP * eps(out.data.dtype), abs=0
@@ -1484,7 +1453,7 @@ class TestFullBandFFT:
     def test_auto_picks_fft_on_the_full_band_and_mft_on_a_window(self):
         inputs = _fft_inputs(16)
         for extent, name in ((None, "FullBandFraunhofer"), (8.0, "Fraunhofer")):
-            path, _ = build_nircam(
+            path, _ = build_case(
                 _config(9, 2, focal_mask=True, mask_extent_lod=extent), inputs
             )
             assert type(path.stages[2].op.transform).__name__ == name
@@ -1500,18 +1469,7 @@ class TestFullBandFFT:
     def test_fft_is_refused_where_it_does_not_apply(self, kwargs, match):
         config = _config(9, 2, focal_mask=True, mask_transform="fft", **kwargs)
         with pytest.raises(ValueError, match=match):
-            build_nircam(config, _fft_inputs(16))
-
-    @pytest.mark.parametrize("stage", ["ote_opd", "focal_mask", "lyot_stop", "si_wfe"])
-    @pytest.mark.parametrize("bad", [None, "yes", 1, 0])
-    def test_stage_toggle_refuses_other_values(self, stage, bad):
-        with pytest.raises(ValueError, match=stage):
-            _config(9, 2, **{stage: bad})
-
-    def test_stage_toggles_default_to_auto(self):
-        config = NIRCamConfig(wavelength_nm=3000.0, pixel_scale_arcsec=0.0624)
-        assert config.ote_opd == config.focal_mask == "auto"
-        assert config.lyot_stop == config.si_wfe == "auto"
+            build_case(config, _fft_inputs(16))
 
     def test_unknown_mask_transform_is_rejected(self):
         with pytest.raises(ValueError, match="mask_transform"):
