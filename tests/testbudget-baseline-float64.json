@@ -15,8 +15,7 @@
   "tests/test_nircam_relay.py": 168,
   "tests/test_package.py": 97,
   "tests/test_roman.py": 503,
-  "tests/test_roman_full.py": 170,
-  "tests/test_wavefront_prior.py": 39
+  "tests/test_roman_full.py": 170
  },
  "lane": "float64",
  "lowered_kb": {
@@ -34,9 +33,8 @@
   "tests/test_nircam_relay.py": 897,
   "tests/test_package.py": 330,
   "tests/test_roman.py": 1267,
-  "tests/test_roman_full.py": 672,
-  "tests/test_wavefront_prior.py": 93
+  "tests/test_roman_full.py": 672
  },
- "programs_total": 6776,
- "unique_programs": 5528
+ "programs_total": 6737,
+ "unique_programs": 5489
 }
