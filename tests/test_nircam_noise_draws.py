@@ -186,7 +186,7 @@ def test_n4_moment_grid(moment_statistics, record_property):
         abs(v) if k[-1] == "mean" else abs(v - df) / np.sqrt(2 * df)
         for k, v in moment_statistics.items()
     ]
-    record_property("moment_grid_max_abs_z", max(standardized))
+    record_property("moment_grid_max_abs_z", float(max(standardized)))
     print("maximum mean and variance z", max(standardized))
 
 

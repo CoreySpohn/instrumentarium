@@ -27,12 +27,11 @@ SRC = Path(instrumentarium.__file__).parent
 # Each former physicaloptix.instruments export and moved name with its destination.
 DESTINATIONS = [
     ("instrumentarium", "NIRCamBand"),
-    ("instrumentarium", "NIRCamConfig"),
+    ("instrumentarium", "MaskSampling"),
     ("instrumentarium", "NIRCamInputs"),
     ("instrumentarium", "RomanCompact"),
     ("instrumentarium", "RomanFull"),
     ("instrumentarium", "build_nircam"),
-    ("instrumentarium", "build_nircam_band"),
     ("instrumentarium", "compile_train"),
     ("instrumentarium", "mask_plane_field"),
     ("physicaloptix.elements", "BandLimitedRoundMask"),
@@ -64,19 +63,23 @@ def test_every_destination_imports(module, name):
 
 
 def test_public_names_are_the_instrument_exports():
-    """The optical models and the NIRCam pixel response are package exports."""
+    """The optical models are package exports."""
     assert instrumentarium.__all__ == [
+        "NRCALONG_F444W_HEADER",
+        "MaskSampling",
         "NIRCamBand",
-        "NIRCamConfig",
+        "NIRCamHeader",
         "NIRCamInputs",
-        "NIRCamPixelResponse",
+        "NIRCamInstrument",
+        "NIRCamOptics",
         "RomanCompact",
         "RomanFull",
+        "WavefrontSurface",
         "build_nircam",
-        "build_nircam_band",
         "compile_train",
+        "lyot_outline",
         "mask_plane_field",
-        "nircam_detector_rates",
+        "nircam_instrument",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
 

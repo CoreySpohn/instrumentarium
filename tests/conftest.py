@@ -1,8 +1,10 @@
 """Shared fixtures for instrumentarium tests."""
 
+import dataclasses
 import importlib.util
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import pytest
@@ -10,7 +12,7 @@ from hwoutils import set_platform
 from hypothesis import settings
 from optixstuff.grids import Image, Measure, PixelGrid
 
-from instrumentarium import NIRCamConfig, NIRCamInputs, build_nircam
+from instrumentarium import MaskSampling, NIRCamInputs, build_nircam
 
 # Released hwoutils versions may not include the optional budget plugin yet.
 pytest_plugins = []
@@ -53,26 +55,76 @@ def nircam_inputs(pupil, *, diameter_m=6.5, opd_nm=None, **extra):
     )
 
 
-def nircam_config(wavelength_nm, pixel_scale_arcsec, det_npix, oversample, **extra):
-    """``NIRCamConfig`` from the four sampling numbers plus any other field.
+class Case(NamedTuple):
+    """The arguments of one ``build_nircam`` call and the stages it keeps."""
 
-    Every stage toggle is off unless the caller sets it, so a test names the
-    stages it exercises whatever arrays its inputs carry.
+    wavelength_nm: float
+    pixel_scale_arcsec: float
+    detector_npix: int
+    oversample: int
+    source_position_arcsec: tuple
+    sampling: MaskSampling
+    stages: frozenset
+
+
+_ARRAY_OF_STAGE = {
+    "ote_opd": "ote_opd_nm",
+    "focal_mask": "focal_mask",
+    "lyot_stop": "lyot_amplitude",
+    "si_wfe": "si_opd_nm",
+}
+
+
+def nircam_config(
+    wavelength_nm,
+    pixel_scale_arcsec,
+    det_npix,
+    oversample,
+    *,
+    source_position_arcsec=(0.0, 0.0),
+    mask_oversample=4,
+    mask_extent_lod=None,
+    mask_transform="auto",
+    **keep,
+):
+    """A ``Case`` from the sampling numbers, the mask sampling and the kept stages.
+
+    A stage is kept only when the caller sets its name (``ote_opd``, ``focal_mask``,
+    ``lyot_stop``, ``si_wfe``) to True, so a test names the stages it exercises
+    whatever arrays its inputs carry; ``build_case`` drops the arrays of the others.
     """
-    for stage in ("ote_opd", "focal_mask", "lyot_stop", "si_wfe"):
-        extra.setdefault(stage, False)
-    return NIRCamConfig(
-        wavelength_nm=wavelength_nm,
-        pixel_scale_arcsec=pixel_scale_arcsec,
-        detector_npix=det_npix,
-        oversample=oversample,
-        **extra,
+    return Case(
+        wavelength_nm,
+        pixel_scale_arcsec,
+        det_npix,
+        oversample,
+        tuple(source_position_arcsec),
+        MaskSampling(mask_oversample, mask_extent_lod, mask_transform),
+        frozenset(name for name, kept in keep.items() if kept),
     )
 
 
-def propagate(config, inputs, taps=()):
-    """Build the NIRCam path for ``config`` and ``inputs`` and run it."""
-    path, field = build_nircam(config, inputs)
+def build_case(case, inputs):
+    """``build_nircam`` of ``inputs`` ablated to the stages of ``case``."""
+    ablated = {
+        array: None
+        for stage, array in _ARRAY_OF_STAGE.items()
+        if stage not in case.stages
+    }
+    return build_nircam(
+        dataclasses.replace(inputs, **ablated),
+        case.wavelength_nm,
+        case.pixel_scale_arcsec,
+        detector_npix=case.detector_npix,
+        oversample=case.oversample,
+        source_position_arcsec=case.source_position_arcsec,
+        sampling=case.sampling,
+    )
+
+
+def propagate(case, inputs, taps=()):
+    """Build the NIRCam path for ``case`` and ``inputs`` and run it."""
+    path, field = build_case(case, inputs)
     return path.propagate(field, taps=taps)
 
 

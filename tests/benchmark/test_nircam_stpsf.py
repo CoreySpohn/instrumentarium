@@ -50,16 +50,12 @@ import math
 import equinox as eqx
 import numpy as np
 import pytest
+from conftest import build_case, nircam_config
 from optixstuff.grids import Image, Measure, PixelGrid
 from physicaloptix.sources import integrate_detector_pixels
+from test_band_oracle import nircam_band_model
 
-from instrumentarium import (
-    NIRCamBand,
-    NIRCamConfig,
-    NIRCamInputs,
-    build_nircam,
-    build_nircam_band,
-)
+from instrumentarium import NIRCamBand, NIRCamInputs
 
 # Full-resolution comparisons require external reference data and a larger machine.
 pytestmark = [
@@ -147,25 +143,18 @@ def bench(nircam_bundle_dir, nircam_reference_dir):
 
 def _config(bench, stage, source, **overrides):
     cfg = bench["manifest"]["configuration"]
-    return NIRCamConfig(
-        wavelength_nm=cfg["wavelength_nm"],
-        pixel_scale_arcsec=cfg["pixelscale_arcsec"],
-        detector_npix=cfg["fov_pixels"],
-        oversample=cfg["detector_oversample"],
+    return nircam_config(
+        cfg["wavelength_nm"],
+        cfg["pixelscale_arcsec"],
+        cfg["fov_pixels"],
+        cfg["detector_oversample"],
         source_position_arcsec=source,
-        **{
-            "ote_opd": False,
-            "focal_mask": False,
-            "lyot_stop": False,
-            "si_wfe": False,
-            **STAGES[stage],
-            **overrides,
-        },
+        **{**STAGES[stage], **overrides},
     )
 
 
 def _mono_image(config, inputs):
-    path, field = build_nircam(config, inputs)
+    path, field = build_case(config, inputs)
     out, _ = path.propagate(field)
     return np.asarray(out.intensity().integrated().data)
 
@@ -277,7 +266,7 @@ def test_f335m_band_case(bench, stage, source, bound, record_case):
         float(a.max()) for a in _band_reference(bench, "a-pupil", (0.0, 0.0))
     )
     config = _config(bench, stage, source)
-    model, point = build_nircam_band(config, bench["inputs"], bench["band"])
+    model, point = nircam_band_model(config, bench["inputs"], bench["band"])
     po = np.asarray(model.image(point).data)
     det = np.asarray(
         integrate_detector_pixels(

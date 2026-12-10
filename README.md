@@ -13,11 +13,11 @@ simulation suite, built on [physicaloptix](https://github.com/CoreySpohn/physica
 Each model reproduces the plane sequence of one reference calculation, so it can
 be compared with that calculation plane by plane:
 
-- **NIRCam.** `build_nircam` and `build_nircam_band` assemble an
+- **NIRCam.** `build_nircam` assembles an
   `OpticalPath` for JWST NIRCam imaging and round-mask coronagraphy from an
-  exported prescription bundle, matched to STPSF. `build_nircam` returns the
-  path and its entrance field; `build_nircam_band` returns a
-  `PolychromaticPath` and a `PointSource`.
+  exported prescription bundle, matched to STPSF, and returns the path and its
+  entrance field; `nircam_instrument` builds the band instrument a keyed
+  forward model reads.
 - **Roman Coronagraph.** `RomanCompact` is the compact train and `RomanFull`
   runs a PROPER-style full train compiled by `compile_train`, both matched to
   the Roman preflight PROPER prescription.

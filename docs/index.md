@@ -8,13 +8,13 @@ share.
 
 | Model | Entry points | Reference |
 |-------|--------------|-----------|
-| JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.build_nircam`, {func}`~instrumentarium.build_nircam_band` | STPSF |
+| JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.build_nircam`, {func}`~instrumentarium.nircam_instrument` | STPSF |
 | Roman Coronagraph compact train | {class}`~instrumentarium.RomanCompact` | Roman preflight PROPER, compact prescription |
 | Roman Coronagraph full train | {class}`~instrumentarium.RomanFull`, {func}`~instrumentarium.compile_train` | Roman preflight PROPER |
 
 ## A running example
 
-The example builds a NIRCam band path and a Roman compact model from small
+The example builds a NIRCam path and a Roman compact model from small
 synthetic arrays; a real run reads the prescription bundle with
 `NIRCamInputs.from_bundle` and the Roman arrays from the public prescription.
 Both models propagate natively. The last lines wrap a complete entrance-to-Lyot
@@ -26,11 +26,10 @@ reported as unverified.
 import jax.numpy as jnp
 import numpy as np
 from instrumentarium import (
-    NIRCamBand,
-    NIRCamConfig,
+    MaskSampling,
     NIRCamInputs,
     RomanCompact,
-    build_nircam_band,
+    build_nircam,
 )
 from optixstuff import IdealDetector, Instrument, Observatory, SimplePupil, Telescope
 from optixstuff.grids import PixelGrid
@@ -39,7 +38,7 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import BandLimitedRoundMask, SampledOptic
 from physicaloptix.path import OpticalPath, Stage
 
-# A NIRCam band path from synthetic arrays (the real prescription is a bundle).
+# A NIRCam path from synthetic arrays (the real prescription is a bundle).
 npup = 32
 x = (np.arange(npup) - (npup - 1) / 2) / npup
 radius = np.hypot(*np.meshgrid(x, x))
@@ -49,19 +48,16 @@ inputs = NIRCamInputs(
     focal_mask=BandLimitedRoundMask(sigma_per_arcsec=11.7),
     lyot_amplitude=jnp.asarray(radius <= 0.42, dtype=float),
 )
-config = NIRCamConfig(
-    wavelength_nm=3000.0,
-    pixel_scale_arcsec=0.0624,
+path, field = build_nircam(
+    inputs,
+    3000.0,
+    0.0624,
     detector_npix=9,
     oversample=2,
-    focal_mask=True,
-    lyot_stop=True,
-    mask_oversample=2,
+    sampling=MaskSampling(mask_oversample=2),
 )
-band = NIRCamBand(wavelengths_nm=(3000.0, 3600.0), weights=(1.0, 1.0))
-path, source = build_nircam_band(config, inputs, band)
-image = path.image((source,))
-print(image.data.shape)
+out, _ = path.propagate(field)
+print(out.intensity().integrated().data.shape)
 
 # A Roman compact model from synthetic arrays; propagate returns every stage.
 n = 64
@@ -110,7 +106,7 @@ print(observatory.select("imager").pupil_match)
 
 The delivered instruments do not themselves satisfy `PathCoronagraph.from_path`:
 that wrapper needs a core path that ends in the Lyot pupil plane, and
-`build_nircam_band` returns a `PolychromaticPath` and a `PointSource`. Adapters
+`build_nircam` returns a monochromatic `OpticalPath` and its entrance field. Adapters
 that wrap NIRCam and Roman paths as coronagraphs, with their optical boundary,
 normalization and wavelength contracts, are a later addition.
 
