@@ -1,7 +1,7 @@
 name: CI
 
 # Replaces tests.yml. Quick tier on every push and pull request, docs with executed
-# examples, and a manually dispatched slow tier. No secrets are used: the default
+# examples. The slow tier runs locally at merge time, not in CI. No secrets are used: the default
 # GITHUB_TOKEN with read access is enough because every sibling library is public.
 
 on:
@@ -15,7 +15,7 @@ on:
         description: "Test selection for a manual run"
         default: "not slow"
         type: choice
-        options: [ "not slow", "slow", "all" ]
+        options: [ "not slow" ]
       gate:
         description: "Quick-tier gate: enforce against the committed baselines, or report only and write new baselines"
         default: "enforce"
@@ -203,53 +203,3 @@ jobs:
         if: always()
         run: python .github/scripts/ci_summary.py junit-docs.xml --title "Docs examples" --allow-skips
 
-  slow:
-    name: Slow tier
-    # The slow tier runs on a larger self-managed machine, never hosted nightly.
-    if: github.event_name == 'workflow_dispatch' && inputs.tier != 'not slow'
-    runs-on: self-hosted
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
-
-      - name: Identify the runner CPU
-        id: cpu
-        # XLA's CPU cache entries are specific to the host CPU, and hosted runners come from
-        # several AMD EPYC generations, so an exact-key restore on another model recompiles.
-        run: echo "id=$(grep -m1 '^flags' /proc/cpuinfo | md5sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .jax_cache
-          key: jax-slow-float64-${{ steps.cpu.outputs.id }}-${{ hashFiles('pyproject.toml') }}-${{ github.sha }}
-          restore-keys: jax-slow-float64-${{ steps.cpu.outputs.id }}-${{ hashFiles('pyproject.toml') }}-
-
-      - name: Install the package and test tools
-        run: |
-          uv venv .venv --python 3.12
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          # One resolve, so pinned siblings satisfy the package floors.
-          uv pip install --python .venv/bin/python -e ".[test]" --override .github/sibling-pins.txt
-
-      - name: Slow tier (hypothesis nightly profile)
-        env:
-          HYPOTHESIS_PROFILE: nightly
-        run: |
-          status=0
-          pytest tests/ -m slow --precision=float64 -ra --tb=short --timeout=900 \
-            --durations=25 --junitxml=junit-slow.xml || status=$?
-          if [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
-            exit "$status"
-          fi
-
-      - name: Job summary
-        if: always()
-        run: python .github/scripts/ci_summary.py junit-slow.xml --title "Slow tier" --allow-skips
