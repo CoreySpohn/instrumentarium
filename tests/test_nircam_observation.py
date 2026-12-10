@@ -617,6 +617,7 @@ def test_drift_map_is_tilt_free_and_keeps_its_prior(name):
     np.testing.assert_allclose(got, want, rtol=0, atol=1e5 * eps * np.abs(want).max())
 
 
+@pytest.mark.medium(reason="compiles the relay forward and its fwd and rev tangents")
 @pytest.mark.float64_only(reason="finite differences at eps=1e-4")
 def test_drift_leaf_gradient_through_the_forward():
     """The gradient of the node images in the OTE drift coordinates is exact.
