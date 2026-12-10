@@ -1,13 +1,13 @@
 # Unreleased sibling libraries, applied as uv overrides in the same resolve.
 # Each pins the sibling's release head; delete a pin once PyPI carries that version.
-hwoutils @ git+https://github.com/CoreySpohn/hwoutils@d2098e497c77f7c471ffb70968d97cd2174202c8
+hwoutils @ git+https://github.com/CoreySpohn/hwoutils@322f2c7c6e7a31331d69af4eba9e699f4b381a27
 orbix @ git+https://github.com/CoreySpohn/orbix@193d94cee2ce0121b3bbafb33ab4d1e63da5f1ed
-optixstuff @ git+https://github.com/CoreySpohn/optixstuff@7a38ed13e4cd7d83e59063cf6b9596fcbebc7365
+optixstuff @ git+https://github.com/CoreySpohn/optixstuff@4f9029bae350c841d90e8f45555316c4e6f7fb60
 yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@e5b2a49371f09554cabe3ba41f138a696ebcc9c2
-skyscapes @ git+https://github.com/CoreySpohn/skyscapes@1ae1c5f6a5204884ffd898713e65089e6c57407b
-jaxedith @ git+https://github.com/CoreySpohn/jaxEDITH@e2d1dfb211617ed14d4e1ecc254d3318de96b691
-physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@41032283d74591557d088e3d859f42507aab679a
+skyscapes @ git+https://github.com/CoreySpohn/skyscapes@54b14985528e0191f3733c7953e85873d28a0eca
+jaxedith @ git+https://github.com/CoreySpohn/jaxEDITH@e9123fcbdb53a152c7e861eb11439656c70190bb
+physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@c8811c872aad9e003032e2f9ddeb5dda6dcca5a4
 chargedup @ git+https://github.com/CoreySpohn/chargedup@dff497ca87353aee2c236f7b171ab439aca131b9
 coronachrome @ git+https://github.com/CoreySpohn/coronachrome@30e3dd7173a6b501ecb9bf2d18e1ee1b96d26c0b
-coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@250270937f37bad31825fee72c76aa32ea057cd8
-photomancy @ git+https://github.com/CoreySpohn/photomancy@652550e601a20c92fe9a1726ff925010b9df8f06
+coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@5f506644a6ab553cee99ae1252ea867cc129bb3e
+photomancy @ git+https://github.com/CoreySpohn/photomancy@924fb2b5e4e4cb4bde850a7603893efa4c889920
