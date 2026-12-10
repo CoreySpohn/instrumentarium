@@ -23,6 +23,7 @@ import functools
 
 import coronagraphoto as cp
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
@@ -218,6 +219,36 @@ def test_nodes_other_than_the_built_ones_are_refused():
             nodes_nm=built.quadrature.nodes_nm[0] * 1.01,
             state=built.optics.nominal_state(),
         )
+
+
+def test_nodes_check_is_silent_under_a_trace():
+    """Traced nodes pass the seam check under ``jit`` and ``lax.cond``.
+
+    Tolerance basis: floating-point (jit fusion moved the eager result by 89 ULP in
+    the float64 lane; the bound is four times that).
+
+    Fails if: the check names an exception class that does not exist (an
+    ``AttributeError`` on the first traced call), or refuses traced nodes.
+    """
+    built = _built(5, 0.0)
+    optics = built.optics
+    nodes = built.quadrature.nodes_nm[0]
+    state = optics.nominal_state()
+    ref = optics.reference_node_fractions(nodes_nm=nodes, state=state)
+
+    atol = ulps(400, float(ref.max()))
+    jitted = jax.jit(lambda n: optics.reference_node_fractions(nodes_nm=n, state=state))
+    np.testing.assert_allclose(jitted(nodes), ref, rtol=0, atol=atol)
+
+    def branch(flag):
+        return jax.lax.cond(
+            flag,
+            lambda n: optics.reference_node_fractions(nodes_nm=n, state=state),
+            lambda n: jnp.zeros_like(ref),
+            nodes,
+        )
+
+    np.testing.assert_allclose(jax.jit(branch)(True), ref, rtol=0, atol=atol)
 
 
 # ------------------------------------------------------------------ the frame chain

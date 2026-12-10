@@ -42,6 +42,7 @@ import hashlib
 import math
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
@@ -350,7 +351,7 @@ class NIRCamOptics(AbstractObservationOptics):
         """Refuse nodes other than the ones the relay was built at (concrete only)."""
         try:
             nodes = np.asarray(nodes_nm, dtype=np.float64)
-        except (TypeError, jnp.exceptions.TracerArrayConversionError):
+        except (TypeError, jax.errors.TracerArrayConversionError):
             return  # traced nodes cannot be compared; the relay's own are used
         built = self.relay.wavelengths_nm
         if nodes.shape != (len(built),) or not np.allclose(
