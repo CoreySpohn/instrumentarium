@@ -19,21 +19,39 @@ from instrumentarium.nircam_observation import (
 )
 from instrumentarium.roman import RomanCompact
 from instrumentarium.roman_full import RomanFull, compile_train
+from instrumentarium.wavefront_prior import (
+    AlignmentTerm,
+    LagModelRecord,
+    OpdPrior,
+    WssWavefrontPrior,
+    build_opd_prior,
+    field_term_opd_nm,
+    map_agreement,
+    si_sigmas_nm,
+)
 
 __all__ = [
     "NRCALONG_F444W_HEADER",
+    "AlignmentTerm",
+    "LagModelRecord",
     "MaskSampling",
     "NIRCamBand",
     "NIRCamHeader",
     "NIRCamInputs",
     "NIRCamInstrument",
     "NIRCamOptics",
+    "OpdPrior",
     "RomanCompact",
     "RomanFull",
     "WavefrontSurface",
+    "WssWavefrontPrior",
     "build_nircam",
+    "build_opd_prior",
     "compile_train",
+    "field_term_opd_nm",
     "lyot_outline",
+    "map_agreement",
     "mask_plane_field",
     "nircam_instrument",
+    "si_sigmas_nm",
 ]

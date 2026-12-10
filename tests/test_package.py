@@ -66,20 +66,28 @@ def test_public_names_are_the_instrument_exports():
     """The optical models are package exports."""
     assert instrumentarium.__all__ == [
         "NRCALONG_F444W_HEADER",
+        "AlignmentTerm",
+        "LagModelRecord",
         "MaskSampling",
         "NIRCamBand",
         "NIRCamHeader",
         "NIRCamInputs",
         "NIRCamInstrument",
         "NIRCamOptics",
+        "OpdPrior",
         "RomanCompact",
         "RomanFull",
         "WavefrontSurface",
+        "WssWavefrontPrior",
         "build_nircam",
+        "build_opd_prior",
         "compile_train",
+        "field_term_opd_nm",
         "lyot_outline",
+        "map_agreement",
         "mask_plane_field",
         "nircam_instrument",
+        "si_sigmas_nm",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
 
