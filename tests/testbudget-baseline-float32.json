@@ -1,5 +1,5 @@
 {
- "exec_s": 47.4,
+ "exec_s": 49.5,
  "files": {
   "tests/integration/test_a2_gauge.py": 169,
   "tests/integration/test_a5_units.py": 746,
@@ -13,7 +13,8 @@
   "tests/test_nircam_relay.py": 182,
   "tests/test_package.py": 116,
   "tests/test_roman.py": 516,
-  "tests/test_roman_full.py": 96
+  "tests/test_roman_full.py": 96,
+  "tests/test_wavefront_prior.py": 61
  },
  "lane": "float32",
  "lowered_kb": {
@@ -29,8 +30,9 @@
   "tests/test_nircam_relay.py": 911,
   "tests/test_package.py": 386,
   "tests/test_roman.py": 1301,
-  "tests/test_roman_full.py": 320
+  "tests/test_roman_full.py": 320,
+  "tests/test_wavefront_prior.py": 141
  },
- "programs_total": 3719,
- "unique_programs": 3235
+ "programs_total": 3780,
+ "unique_programs": 3290
 }
