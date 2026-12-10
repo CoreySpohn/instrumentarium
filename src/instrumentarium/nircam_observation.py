@@ -28,6 +28,14 @@ Frames and signs, each stated once:
 - Sky handedness is ``parity`` (the image is north up and east left, a mirror of an
   east-right frame). It is a different fact from the relay reflection.
 
+Wavefront leaves. Each wavefront is tilt-free low-order modes plus, optionally, a
+coloured full-grid drift map: white coordinates on the pupil grid pushed through a
+declared linear colouring (``TiltFreeColouring``, piston, tip and tilt removed under
+the fixed nominal weight, the retained white coordinates keeping their unit prior).
+The OTE side is a ``WavefrontSurface`` (leaves ``basis.coeffs`` and ``drift_coeffs``);
+the SI side is ``InstrumentEpoch.si_coeffs`` (the low-order coefficients) and
+``InstrumentEpoch.si_drift_coeffs`` (the retained drift coordinates).
+
 Declared reconstructions. A measured quantity enters at the wavelength nodes through a
 stated rule, never silently: the SI map is the linear interpolation in wavelength of
 the measured cube inside its range (a node outside it is refused), the throughput is
@@ -42,6 +50,7 @@ import hashlib
 import math
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
@@ -51,10 +60,12 @@ from chargedup import (
     IntegratingDetector,
     InterpixelCapacitance,
 )
+from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jaxtyping import Array
 from optixstuff import (
     AbstractObservationOptics,
+    AbstractStampedOpdSurface,
     InstrumentState,
     Outline,
     Placement,
@@ -70,8 +81,10 @@ from physicaloptix.elements import (
     PhaseScreen,
     PlacedStop,
     TiltFreeBasis,
+    TiltFreeColouring,
     contour_loops,
     tilt_free_basis,
+    tilt_free_colouring,
     zernike_basis,
 )
 from physicaloptix.path import OpticalPath, Stage, reference_node_fractions
@@ -90,6 +103,7 @@ __all__ = [
     "NIRCamHeader",
     "NIRCamInstrument",
     "NIRCamOptics",
+    "WavefrontSurface",
     "lyot_outline",
     "nircam_instrument",
     "throughput_breaks_nm",
@@ -269,6 +283,65 @@ def _interp_cube(wavelengths_nm, cube, nodes_nm):
     return out
 
 
+def _drift_size(colouring):
+    """Number of retained white coordinates of a drift colouring (0 for None)."""
+    if colouring is None:
+        return 0
+    return int(colouring.weight.size) - colouring.n_removed
+
+
+class WavefrontSurface(AbstractStampedOpdSurface):
+    """A tilt-free OPD surface: low-order modes plus an optional coloured drift map.
+
+    ``opd() = basis.coeffs . basis.B + drift(drift_coeffs)``. Both parts are tilt free
+    under the same nominal weight, so the stamp is one digest. The drift coordinates
+    are retained white coordinates with a unit prior; the colouring supplies the
+    covariance of the map.
+
+    Attributes:
+        basis: Tilt-free low-order ``ModeBasis`` (nm per unit coefficient).
+        drift: The coloured drift map, or None for a surface of modes only.
+        drift_coeffs: Retained white coordinates of the drift map, shape ``(d,)``;
+            empty when there is no drift.
+        grid: Pupil grid in meters the maps are sampled on.
+    """
+
+    basis: ModeBasis
+    drift: TiltFreeColouring | None
+    drift_coeffs: Array = eqx.field(converter=as_float_leaf)
+    grid: PixelGrid
+
+    def __check_init__(self):
+        """Pair the drift with the basis' weight and size its coordinates."""
+        if self.drift is not None and self.drift.weight_digest != self.weight_digest:
+            # check (invariant: both parts are tilt free under one weight)
+            raise ValueError("the drift map and the modes use different pupil weights")
+        if self.drift_coeffs.shape != (_drift_size(self.drift),):
+            # check (invariant: the coordinates of the colouring)
+            raise ValueError(
+                f"drift_coeffs has shape {self.drift_coeffs.shape}; the drift map "
+                f"keeps {_drift_size(self.drift)} white coordinates"
+            )
+
+    @property
+    def weight_digest(self) -> str:
+        """Digest of the pupil weight both parts were made tilt free under."""
+        return self.basis.weight_digest or ""
+
+    def opd(self):
+        """The modes plus the drift map.
+
+        Returns:
+            The OPD in nm, shape ``grid.shape``.
+        """
+        opd = self.basis.opd()
+        if self.drift is not None:
+            opd = opd + self.drift(self.drift_coeffs.astype(opd.dtype)).astype(
+                opd.dtype
+            )
+        return opd
+
+
 class NIRCamOptics(AbstractObservationOptics):
     """The NIRCam builder of the observation forward model.
 
@@ -287,13 +360,15 @@ class NIRCamOptics(AbstractObservationOptics):
         placement_qualified: The placement coordinates the stop renderer has passed a
             reference test for (its ``qualified`` list).
         ote_weight_digest: Stamp of the nominal entrance amplitude the OTE basis uses.
-        n_si_coeffs: Number of instrument residual coefficients.
+        n_si_coeffs: Number of tilt-free instrument modes.
+        n_si_drift_coeffs: Number of retained white coordinates of the SI drift map.
         relay: The band path with the keyed stages in place of the fixed ones; it ends
             at the SI stage, and its ``wavelengths_nm`` are the nodes the relay and the
             zero point were built at.
         oversample: Integer refinement of the node images over the native grid.
         clock_rad: Static clock of the detector basis, radians.
-        si_basis: Tilt-free SI modes ``(n_si_coeffs, n, n)`` in nanometers.
+        si_basis: Tilt-free SI modes ``(m, n, n)`` in nanometers.
+        si_drift: The coloured SI drift map, or None.
         throughput_nm: Wavelengths of the declared response table.
         throughput_response: The response table, linearly interpolated.
     """
@@ -306,10 +381,12 @@ class NIRCamOptics(AbstractObservationOptics):
     placement_qualified: tuple = eqx.field(static=True)
     ote_weight_digest: str = eqx.field(static=True)
     n_si_coeffs: int = eqx.field(static=True)
+    n_si_drift_coeffs: int = eqx.field(static=True)
     relay: PolychromaticPath
     oversample: int = eqx.field(static=True)
     clock_rad: float = eqx.field(static=True)
     si_basis: Array
+    si_drift: TiltFreeColouring | None
     throughput_nm: tuple = eqx.field(static=True)
     throughput_response: tuple = eqx.field(static=True)
 
@@ -350,7 +427,7 @@ class NIRCamOptics(AbstractObservationOptics):
         """Refuse nodes other than the ones the relay was built at (concrete only)."""
         try:
             nodes = np.asarray(nodes_nm, dtype=np.float64)
-        except (TypeError, jnp.exceptions.TracerArrayConversionError):
+        except (TypeError, jax.errors.TracerArrayConversionError):
             return  # traced nodes cannot be compared; the relay's own are used
         built = self.relay.wavelengths_nm
         if nodes.shape != (len(built),) or not np.allclose(
@@ -378,9 +455,14 @@ class NIRCamOptics(AbstractObservationOptics):
             stages.append(Stage(stage.name, op))
         return stages
 
-    def _si_opd(self, si_coeffs, like_array):
-        coeffs = jnp.asarray(si_coeffs, dtype=like_array.dtype)
-        return jnp.tensordot(coeffs, self.si_basis.astype(like_array.dtype), axes=1)
+    def _si_opd(self, si_coeffs, si_drift_coeffs, like_array):
+        dtype = like_array.dtype
+        coeffs = jnp.asarray(si_coeffs, dtype=dtype)
+        opd = jnp.tensordot(coeffs, self.si_basis.astype(dtype), axes=1)
+        if self.si_drift is not None:
+            drift = jnp.asarray(si_drift_coeffs, dtype=dtype)
+            opd = opd + self.si_drift(drift).astype(dtype)
+        return opd
 
     def node_fractions(
         self,
@@ -392,6 +474,7 @@ class NIRCamOptics(AbstractObservationOptics):
         margin_px,
         opd_nm,
         si_coeffs,
+        si_drift_coeffs,
         state,
     ):
         """Unit-energy node images on the exposure grid padded and refined.
@@ -408,7 +491,9 @@ class NIRCamOptics(AbstractObservationOptics):
             grid: The native exposure grid, crop-local.
             margin_px: Native pixels of real field beyond the crop on every side.
             opd_nm: Total telescope OPD on ``pupil_xy_m``, nm.
-            si_coeffs: Instrument residual coefficients, shape ``(n_si_coeffs,)``.
+            si_coeffs: Instrument mode coefficients, shape ``(n_si_coeffs,)``.
+            si_drift_coeffs: Retained white coordinates of the SI drift map, shape
+                ``(n_si_drift_coeffs,)``.
             state: The keyed stop state.
 
         Returns:
@@ -436,7 +521,7 @@ class NIRCamOptics(AbstractObservationOptics):
         stages = self._stage_ops(
             state=state,
             opd_nm=jnp.asarray(opd_nm, dtype),
-            si_opd_nm=self._si_opd(si_coeffs, jnp.zeros((), dtype)),
+            si_opd_nm=self._si_opd(si_coeffs, si_drift_coeffs, jnp.zeros((), dtype)),
         )
         stages.append(Stage("science_focal", evaluator))
         model = dataclasses.replace(self.relay, path=OpticalPath(tuple(stages)))
@@ -480,6 +565,7 @@ class NIRCamInstrument:
         band: The observed band.
         header: The calibration values everything was built from.
         ote_basis: Tilt-free OTE modes on the nominal entrance amplitude.
+        ote_drift: The coloured OTE drift map on the same weight, or None.
         baseline_opd_nm: The calibrated OTE baseline map, or None.
     """
 
@@ -489,6 +575,7 @@ class NIRCamInstrument:
     band: ox.Band
     header: NIRCamHeader
     ote_basis: TiltFreeBasis
+    ote_drift: TiltFreeColouring | None
     baseline_opd_nm: Array | None
 
     def _meter_grid(self):
@@ -496,21 +583,22 @@ class NIRCamInstrument:
         step = float(self.optics.relay.pupil_diameter_m) / n
         return PixelGrid.regular((n, n), step, "meter")
 
-    def ote_surface(self, coeffs=None):
-        """A stamped OTE surface on the meter grid: tilt-free modes with ``coeffs``.
+    def ote_surface(self, coeffs=None, drift_coeffs=None):
+        """A stamped OTE surface on the meter grid: tilt-free modes and drift map.
 
         Args:
-            coeffs: Retained coefficients, shape ``(k,)``; zero by default.
+            coeffs: Retained mode coefficients, shape ``(k,)``; zero by default.
+            drift_coeffs: Retained white coordinates of the drift map, shape ``(d,)``
+                with ``d`` zero when the instrument was built without a drift map;
+                zero by default.
 
         Returns:
-            A ``physicaloptix.elements.PhaseScreen`` that can be a ``TelescopeEpoch``
-            surface.
+            A ``WavefrontSurface`` that can be a ``TelescopeEpoch`` surface.
         """
-        return PhaseScreen(
-            self.ote_basis.mode_basis(coeffs),
-            self._meter_grid(),
-            wavelength_nm=self.optics.relay.wavelengths_nm[0],
-        )
+        basis = self.ote_basis.mode_basis(coeffs)
+        if drift_coeffs is None:
+            drift_coeffs = jnp.zeros(_drift_size(self.ote_drift), basis.B.dtype)
+        return WavefrontSurface(basis, self.ote_drift, drift_coeffs, self._meter_grid())
 
     def baseline_surface(self):
         """The calibrated OTE baseline as a stamped surface on the meter grid.
@@ -557,6 +645,8 @@ def nircam_instrument(
     si_map=None,
     n_ote_modes=11,
     n_si_modes=11,
+    ote_drift=None,
+    si_drift=None,
     readout=None,
     stop_oversample=4,
 ):
@@ -590,6 +680,12 @@ def nircam_instrument(
             is taken as achromatic OPD.
         n_ote_modes: Noll modes of the OTE basis before piston, tip and tilt go.
         n_si_modes: Noll modes of the SI basis before piston, tip and tilt go.
+        ote_drift: Optional linear colouring of the OTE drift map: a function from a
+            white map ``(n, n)`` on the pupil grid to the map in nm, in the clocked
+            pupil frame (for example a ``StationaryGaussianField`` colouring). It must
+            be injective on white maps. The map is made tilt free under the nominal
+            entrance amplitude and its retained coordinates keep the unit prior.
+        si_drift: The same for the SI drift map, tilt free under the SI weight.
         readout: A chargedup readout law; ``CoaddedReadout`` when None. Its label is
             stamped on the zero point.
         stop_oversample: Coverage sub-samples per axis when rasterizing the outline.
@@ -696,6 +792,9 @@ def nircam_instrument(
     ote_basis = tilt_free_basis(
         np.asarray(zernike_basis(pupil_grid, n_ote_modes).B), ote_weight, xy_m
     )
+    ote_colouring = (
+        None if ote_drift is None else tilt_free_colouring(ote_drift, ote_weight, xy_m)
+    )
     support = (
         np.ones((npup, npup))
         if inputs.si_support is None
@@ -704,6 +803,10 @@ def nircam_instrument(
     si_weight = np.asarray(inputs.lyot_amplitude, dtype=np.float64) * support
     si_tilt_free = tilt_free_basis(
         np.asarray(zernike_basis(pupil_grid, n_si_modes).B), si_weight, xy_m
+    )
+
+    si_colouring = (
+        None if si_drift is None else tilt_free_colouring(si_drift, si_weight, xy_m)
     )
 
     train = _train_digest(
@@ -727,10 +830,12 @@ def nircam_instrument(
         placement_qualified=tuple(renderer.qualified),
         ote_weight_digest=ote_basis.weight_digest,
         n_si_coeffs=int(si_tilt_free.B.shape[0]),
+        n_si_drift_coeffs=_drift_size(si_colouring),
         relay=relay,
         oversample=int(oversample),
         clock_rad=float(clock),
         si_basis=si_tilt_free.B,
+        si_drift=si_colouring,
         throughput_nm=tuple(float(v) for v in throughput_nm),
         throughput_response=tuple(float(v) for v in response),
     )
@@ -782,5 +887,6 @@ def nircam_instrument(
         band=band,
         header=header,
         ote_basis=ote_basis,
+        ote_drift=ote_colouring,
         baseline_opd_nm=baseline,
     )

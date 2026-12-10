@@ -125,7 +125,7 @@ def _epoch_zero(self, model, row):
 def _si_by_the_epoch_key(self, model, row):
     record = _ORIGINAL_ROW(self, model, row)
     si = model.instrument_epochs[model.table.epoch[row]].si_coeffs
-    return (*record[:5], si)
+    return (*record[:5], si, *record[6:])
 
 
 @pytest.mark.float64_only(reason="the permutation bound is 16 ulp of the float64 peak")
@@ -222,7 +222,7 @@ def test_a_fixed_state_read_fails_the_perturbation_test(monkeypatch):
 
     def state_zero(self, model, row):
         record = original(self, model, row)
-        return (*record[:3], model.states[0], model.states[0], record[5])
+        return (*record[:3], model.states[0], model.states[0], *record[5:])
 
     monkeypatch.setattr(ObservationForward, "_row", state_zero)
     getter, bump, _ = PERTURBATIONS["states[1].placement.shift_m"]

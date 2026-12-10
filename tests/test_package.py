@@ -75,6 +75,7 @@ def test_public_names_are_the_instrument_exports():
         "NIRCamOptics",
         "RomanCompact",
         "RomanFull",
+        "WavefrontSurface",
         "build_nircam",
         "build_nircam_band",
         "compile_train",
