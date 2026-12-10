@@ -127,14 +127,16 @@ def test_alignment_term_defaults_and_basis():
     term = AlignmentTerm()
     assert term.noll == ALIGNMENT_NOLL == tuple(range(4, 12))
     assert term.sigma_nm == ALIGNMENT_SIGMA_NM == 5.0
-    basis = np.asarray(jax.jit(lambda: term.basis_nm(AMP))())
+    pupil = _R < N / 2
+    basis = np.asarray(jax.jit(lambda: term.basis_nm(pupil))())
     assert basis.shape == (8, N, N)
     disk = np.any(basis != 0, axis=0)
+    np.testing.assert_array_equal(disk, _R <= (N - 1) / 2)
     gram = basis[:, disk] @ basis[:, disk].T / disk.sum()
     assert np.allclose(gram, np.eye(8), atol=0.05)
     coeffs = np.arange(8.0)
     assert np.allclose(
-        jax.jit(lambda c: term.opd_nm(AMP, c))(coeffs),
+        jax.jit(lambda c: term.opd_nm(pupil, c))(coeffs),
         np.tensordot(coeffs, basis, 1),
         rtol=1e-4,
         atol=1e-4,
@@ -212,10 +214,10 @@ def test_si_mode_prior_terms(tmp_path):
     assert float(on_mode["si_modes"]) == pytest.approx(
         -0.5, rel=0, abs=float(ulps(16, half_nat))
     )
-    # The residual subtracts two squared norms at this scale before dividing by eps.
+    # One squared projection error per pixel, in units of the 2 nm remainder.
     residual_scale = jnp.asarray(0.5 * disk.sum() * (sigma_nm / 2.0) ** 2, dtype)
     assert float(on_mode["si_rest"]) == pytest.approx(
-        0.0, rel=0, abs=float(ulps(16, residual_scale))
+        0.0, rel=0, abs=float(ulps(16, ulps(16, residual_scale)))
     )
     assert prior.log_prob(defocus_m) == on_mode["si_modes"] + on_mode["si_rest"]
     rest = np.zeros((N, N))
@@ -224,6 +226,64 @@ def test_si_mode_prior_terms(tmp_path):
     assert float(prior.parts(rest_m)["si_modes"]) == 0.0
     assert float(prior.log_prob(rest_m)) == pytest.approx(
         -0.5, rel=0, abs=float(ulps(4, half_nat))
+    )
+
+
+@pytest.mark.medium(reason="QR of 18 modes on the native 1023-sample STPSF disk")
+def test_si_prior_coma_on_stpsf_disk(tmp_path):
+    """Fails if the SI prior uses the entrance support or a 1018-sample disk.
+
+    The synthetic Lyot stop closes one pixel where the coma is near 2 nm.
+    On this symmetric disk horizontal coma (Noll 8) is orthogonal by parity to
+    modes 4 through 7. Gram-Schmidt therefore assigns it wholly to column 8,
+    with zero projection onto the remaining columns through Noll 21.
+    """
+    n = 1024
+    y, x = np.ogrid[:n, :n]
+    radius = (n - 1) / 2
+    x, y = (x - radius) / radius, (y - radius) / radius
+    rho2 = x**2 + y**2
+    disk = rho2 <= 1
+    assert disk.sum() == 821_904
+    pupil = rho2 <= (n / (n - 1)) ** 2
+    coma = np.where(disk, (3 * rho2 - 2) * x, 0)
+    # An opaque Lyot pixel clips the coma. Scale on the open pixels to 5 nm RMS.
+    rms = np.sqrt(np.mean(coma[disk] ** 2))
+    missing = np.argmin(np.abs(coma * (5 / rms) - 2))
+    field_nm = coma.copy()
+    field_nm.flat[missing] = 0
+    scale = 5 / np.sqrt(np.sum(field_nm**2) / (disk.sum() - 1))
+    field_nm *= scale
+    table = _si_table(tmp_path / "si.fits", np.full(len(SI_NOLL), 9.0))
+    dtype = jnp.asarray(1.0).dtype
+    prior, _ = build_si_mode_prior(pupil, table, dtype=dtype)
+
+    # For the unit pixel e, Q.T @ e is just row e of the calibrated basis.
+    # Clipping height h removes h * Q.T @ e from the coma coefficients.
+    # Its residual h*(I-Q@Q.T)@e has squared norm h**2*(1-||Q.T@e||**2).
+    index = np.flatnonzero(disk)
+    row = np.asarray(prior.si_basis)[np.searchsorted(index, missing)].astype(float)
+    h = coma.flat[missing] * scale
+    coeff_nm = -h * row / np.sqrt(index.size)
+    k = SI_NOLL.index(8)
+    coeff_nm[k] += np.copysign(rms * scale, row[k] * h)
+    expected_modes = -0.5 * np.sum((coeff_nm / si_sigmas_nm(table)) ** 2)
+    expected_rest = -0.5 * (h / 2) ** 2 * (1 - row @ row)
+    field_m = jnp.asarray(field_nm * nm2m, dtype)
+    parts = prior.parts(field_m)
+    # Pairwise reduction of n_disk samples plus the 18-column projection.
+    n_ops = 2 * int(disk.sum()).bit_length() + len(SI_NOLL)
+    atol = float(ulps(n_ops, np.asarray(1, dtype)))
+    assert float(parts["si_rest"]) == pytest.approx(expected_rest, rel=0, abs=atol)
+    assert float(prior.log_prob(field_m)) == pytest.approx(
+        expected_modes + expected_rest, rel=0, abs=atol
+    )
+    np.testing.assert_array_equal(prior.si_index, index)
+    # Every mode on a 1018-sample disk vanishes in this annulus, so this
+    # residual cost alone bounds the mutant's entire log density.
+    outside = rho2 > (1018 / (n - 1)) ** 2
+    assert np.sum((field_nm[outside] / 2) ** 2) / 2 > 100 * abs(
+        expected_modes + expected_rest
     )
 
 

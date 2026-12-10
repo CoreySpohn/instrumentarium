@@ -28,7 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
 import pytest
-from hwoutils.constants import Mearth2kg, Msun2kg
+from hwoutils.constants import Mearth2kg, Msun2kg, nm2m, rad2arcsec, two_pi
 from hwoutils.epoch import Epoch
 from hwoutils.planck import planck_photon_radiance
 from hwoutils.testing import ulps
@@ -95,8 +95,11 @@ def _si_map():
 def build(throughput=KINKED, *, order=7, field_lod=0.0, band=BAND, **extra):
     """The instrument on the test pupil, with the focal mask off for on-axis tests."""
     off = extra.pop("ablate", ())
+    inputs = extra.pop("inputs", None)
+    if inputs is None:
+        inputs = _ablated(**dict.fromkeys(off)) if off else _inputs()
     return nircam_instrument(
-        _ablated(**dict.fromkeys(off)) if off else _inputs(),
+        inputs,
         band,
         header=extra.pop("header", NRCALONG_F444W_HEADER),
         lyot_amplitude=_lyot(),
@@ -204,6 +207,16 @@ def test_lyot_outline_reproduces_the_public_raster():
 def test_optics_satisfy_the_observation_contract():
     built = _built(5, 0.0)
     assert built.optics.relay.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
+    # This 2x2 patch is outside the STPSF radius of 15.5 pixels. One corner
+    # falls inside the 16-pixel raster radius. Outside the disk the tilt-free
+    # maps are affine, so their mixed second difference vanishes.
+    for modes in (built.ote_basis.B, built.optics.si_basis):
+        assert len(modes) == 11 - 3
+        patch = np.asarray(modes)[:, :2, 8:10]
+        difference = np.diff(np.diff(patch, axis=1), axis=2)
+        # Four rounded sample values and three additions in the difference.
+        atol = float(ulps(8, np.max(np.abs(patch))))
+        np.testing.assert_allclose(difference, 0, atol=atol, rtol=0)
     images = _fractions(built)
     ox.check_node_images(
         images,
@@ -214,6 +227,52 @@ def test_optics_satisfy_the_observation_contract():
     )
     assert float(images.data.sum()) > 0.0
     assert float(built.optics.response_at(built.quadrature.nodes_nm[0]).min()) > 0.0
+
+
+@pytest.mark.parametrize("achromatic", [False, True], ids=["cube", "map"])
+def test_si_mean_detector_tilt(achromatic):
+    """Fails if the common wedge correction is omitted, negated or reflected in y.
+
+    A linear photon response from 1 to 2 puts the mean 5/9 across this band,
+    at 4454.5 nm. STPSF's long-wave cubic gives 112.99891415 nm of Noll 3
+    at 3350 nm and 381.80382639284 nm at the mean. In detector coordinates
+    the STPSF displacement is minus the OPD gradient, with no relay y flip.
+    """
+    wavelengths = (4204.5, 4654.5)
+    yy, xx = np.indices((NPUP, NPUP))
+    base = 7 * xx - 11 * yy
+    cube = np.stack([base, base + 2 * yy])
+    inputs = dataclasses.replace(_inputs(), si_opd_nm=base, si_wavelength_nm=4454.5)
+    built = build(
+        (wavelengths, (1.0, 2.0)),
+        inputs=inputs,
+        band=ox.Band(*wavelengths),
+        order=1 if achromatic else 2,
+        si_map=None if achromatic else (wavelengths, cube),
+    )
+    relay = built.optics.relay
+    table = relay.path.stage("si_wfe")
+    pixel_m = DIAMETER_M / NPUP
+    slope_to_arcsec = nm2m * rad2arcsec / pixel_m
+    # Noll 3 is 2*y/radius. The reference minus band-mean displacement
+    # therefore supplies a positive correction along increasing detector rows.
+    ref_y, mean_y = -np.array([112.99891415, 381.80382639284]) * (
+        4 * slope_to_arcsec / (NPUP - 1)
+    )
+    i = NPUP // 2
+    for wave in relay.wavelengths_nm:
+        t = (wave - wavelengths[0]) / (wavelengths[1] - wavelengths[0])
+        expected = np.array([7, -11 + (0 if achromatic else 2 * t)]) * slope_to_arcsec
+        expected[1] += ref_y - mean_y
+        phasor = np.asarray(table.at_wavelength(wave).transmission)
+        # Adjacent-sample phase differences measure the signed angular tilt.
+        neighbors = phasor[[i, i + 1], [i + 1, i]]
+        delta = np.angle(neighbors * phasor[i, i].conj())
+        measured = delta * wave / two_pi * slope_to_arcsec
+        # The phasor products and phase differences round at the scale of the
+        # full OPD. The cubic evaluation rounds at its largest term (nm).
+        atol = ulps(8, np.asarray(40000 * slope_to_arcsec, measured.dtype))
+        np.testing.assert_allclose(measured, expected, atol=atol, rtol=0)
 
 
 def test_nodes_other_than_the_built_ones_are_refused():

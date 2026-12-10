@@ -150,6 +150,11 @@ MASK_CHECK_ATOL = 1e-12  # tol: algorithm, 1e-12 in amplitude transmission
 _WAVELENGTH_MATCH_RTOL = 1e-12  # tol: algorithm, 1e-12 of the metadata wavelength
 
 
+def _stpsf_disk_diameter(npup):
+    """POPPY spans the disk between the first and last sample centers."""
+    return (npup - 1) / npup
+
+
 def _stpsf_opd_m_to_nm(opd_m):
     """Convert STPSF-sign OPD in meters to accumulated optical path in nanometers."""
     return jnp.asarray(-m2nm * opd_m)
