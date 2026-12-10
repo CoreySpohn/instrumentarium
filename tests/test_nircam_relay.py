@@ -27,6 +27,7 @@ from conftest import build_case, nircam_config
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
 from physicaloptix.elements import BandLimitedRoundMask
+from physicaloptix.plan import PlanDomain
 from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import PointSource
 from test_band_oracle import nircam_band_image, nircam_band_model
@@ -216,6 +217,25 @@ def test_stage_names_and_zero_seams():
     assert model.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
     assert not np.any(np.asarray(model.path.stage("ote_offset").opd_nm))
     assert not np.any(np.asarray(model.path.stage("si_offset").opd_nm))
+
+
+def test_the_relay_mask_nodes_are_planned_and_equal_the_unplanned_image():
+    """Each node's mask has a row plan, and the planned relay is the Babinet relay.
+
+    Fails if the relay is returned unplanned (no row plan) or the plan changes the
+    image beyond round-off (the free domain gives the unplanned mask stage).
+    """
+    model, source = nircam_band_model(_config(), _inputs(), _band())
+    masks = model.path.stage("focal_mask").ops
+    window = masks[0].transmission.shape[0]
+    assert all(m.row_plan is not None and 0 < len(m.row_plan) < window for m in masks)
+    free = model.plan(PlanDomain(free=("focal_mask",)))
+    assert all(m.row_plan is None for m in free.path.stage("focal_mask").ops)
+    planned = np.asarray(model.image((source,)).data)
+    unplanned = np.asarray(free.image((source,)).data)
+    np.testing.assert_allclose(
+        planned, unplanned, rtol=0, atol=float(ulps(4 * NPUP, planned.max()))
+    )
 
 
 def test_optional_stages_follow_the_inputs():

@@ -1279,7 +1279,8 @@ def _nircam_relay(inputs, band, sampling, stop):
     ``build_nircam`` builds them for that node. The two offset stages are OPD screens
     in nanometers that start at zero, in the entrance frame (``ote_offset``) and the
     exit frame (``si_offset``). There is no science stage; the caller appends the
-    evaluator it needs.
+    evaluator it needs. The path is planned (``PolychromaticPath.plan``): the mask
+    stages run their x transforms on the rows that vary along x only.
 
     Args:
         inputs: The prescription; its Lyot, SI and OTE arrays are not read.
@@ -1318,7 +1319,7 @@ def _nircam_relay(inputs, band, sampling, stop):
         )
         stages.append(Stage("si_wfe", ChromaticTable(phasors, nodes)))
     stages.append(Stage("si_offset", SampledPhaseScreen(zero_opd, pupil_grid)))
-    return PolychromaticPath(
+    relay = PolychromaticPath(
         OpticalPath(stages=tuple(stages)),
         entrance,
         nodes,
@@ -1326,3 +1327,6 @@ def _nircam_relay(inputs, band, sampling, stop):
         inputs.pupil_diameter_m,
         entrance_from_detector=_RELAY_ENTRANCE_FROM_DETECTOR,
     )
+    # The mask transmission is concrete here and fixed by the calibration, so the
+    # exact row plan (x transforms only on the rows that vary along x) is set once.
+    return relay.plan()
