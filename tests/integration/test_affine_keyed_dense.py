@@ -48,7 +48,11 @@ from priorities import Normal
 
 pytestmark = [
     pytest.mark.float64_only(reason="dense float64 reference of the joint curvature"),
-    pytest.mark.medium(reason="compiles the keyed forward with second derivatives"),
+    pytest.mark.slow(
+        reason="building the keyed fixture alone compiles about 500 programs and each "
+        "dense reference differentiates the forward twice (about 1200 programs for the "
+        "file, minutes on a runner), far over the quick-tier program budget"
+    ),
 ]
 
 AFFINE = (
@@ -91,6 +95,19 @@ class Setup:
             ]
         )
         self.loc, self.scale = jnp.asarray(loc), jnp.asarray(scale)
+        # One program each, shared by every check; eager calls would compile per op.
+        self.predict_j = jax.jit(self.predict)
+        self.joint_grad = jax.jit(jax.grad(self.joint))
+        self.joint_hessian = jax.jit(jax.hessian(self.joint))
+        self.dense_vg = jax.jit(jax.value_and_grad(self.dense_reduced, has_aux=True))
+        self.jac = jax.jit(jax.jacfwd(self.predict))
+        self.cache = {}
+
+    def once(self, key, build):
+        """Compute ``build()`` once per module and keep it."""
+        if key not in self.cache:
+            self.cache[key] = build()
+        return self.cache[key]
 
     def model_at(self, x, base=None):
         """The model with the nine joint unknowns ``x = [theta (6), c (3)]``."""
@@ -153,14 +170,15 @@ def engine_theta_grad(setup, theta, term=None):
     The engine objective is differentiated in ``theta`` only, so the reverse pass never
     touches the scene's other leaves.
     """
-    term = setup.term if term is None else term
+    if term is None:
+        return setup.once("engine", lambda: engine_theta_grad(setup, theta, setup.term))
     mean, precision = LEAVES.prior(setup.fit)
     objective = _reduced_objective(term, term.likelihood, LEAVES, mean, precision, None)
 
     def at(th):
         return objective(setup.model_at(jnp.concatenate([th, jnp.ones(N_C)])))
 
-    (value, (c, _)), grad = jax.value_and_grad(at, has_aux=True)(theta)
+    (value, (c, _)), grad = jax.jit(jax.value_and_grad(at, has_aux=True))(theta)
     prior = (theta - setup.loc[:N_THETA]) / setup.scale[:N_THETA] ** 2
     model = LEAVES.write(setup.model_at(jnp.concatenate([theta, jnp.ones(N_C)])), c)
     return grad + prior, SimpleNamespace(value=value, c=c, model=model)
@@ -188,7 +206,6 @@ def close(got, want, cond, what):
     assert err < 1e3 * EPS * cond, f"{what}: {err:.3g} over {1e3 * EPS * cond:.3g}"
 
 
-@pytest.mark.slow(reason="Newton solve with a second-derivative compile, 40 s")
 def test_d1_newton_stops_where_the_dense_joint_gradient_vanishes(setup):
     """D1: the engine's stop is stationary for the dense joint objective.
 
@@ -201,13 +218,16 @@ def test_d1_newton_stops_where_the_dense_joint_gradient_vanishes(setup):
     got = jax.tree.map(lambda a: a[0], post.samples)
     x = jnp.concatenate([jnp.ravel(got[p]) for p in (*THETA, *AFFINE)])
     x0 = jnp.concatenate([THETA_A, jnp.array([0.9, 1.1, 90.0])])
-    g0 = jax.grad(setup.joint)(x0)
-    g = jax.grad(setup.joint)(x)
+    g0 = setup.joint_grad(x0)
+    g = setup.joint_grad(x)
     ratio = float(jnp.max(jnp.abs(g))) / float(jnp.max(jnp.abs(g0)))
     cert = post.info.certificate
-    print(f"RESULT D1: gradient ratio {ratio:.3g} verdict {cert.verdict}")
+    print(
+        f"RESULT D1: gradient ratio {ratio:.3g} verdict {cert.verdict} "
+        f"steps {post.info.round_steps}"
+    )
     assert ratio < 1e-6
-    assert float(jnp.min(jnp.linalg.eigvalsh(jax.hessian(setup.joint)(x)))) > 0
+    assert float(jnp.min(jnp.linalg.eigvalsh(setup.joint_hessian(x)))) > 0
     assert post.info.certificate.verdict in {"converged", "unverified"}
 
 
@@ -218,18 +238,22 @@ def test_d2_the_envelope_gradient_matches_the_dense_reduced_gradient(setup):
     on the stop state, see the mutant below), or the inner solve is differentiated.
     """
     grad, out = engine_theta_grad(setup, THETA_A)
-    dense_value, _ = setup.dense_reduced(THETA_A)
-    dense_grad = jax.grad(lambda t: setup.dense_reduced(t)[0])(THETA_A)
+    (dense_value, _), dense_grad = setup.dense_vg(THETA_A)
     x = jnp.concatenate([THETA_A, out.c])
-    cond = equilibrated_cond(np.asarray(jax.hessian(setup.joint)(x)))
+    cond = equilibrated_cond(np.asarray(setup.joint_hessian(x)))
     scale = float(jnp.max(jnp.abs(dense_grad)))
-    assert float(jnp.max(jnp.abs(grad - dense_grad))) < 1e3 * EPS * cond * scale
+    gap = float(jnp.max(jnp.abs(grad - dense_grad)))
+    tol = 1e3 * EPS * cond * scale
+    print(f"RESULT D2 gradient: err {gap:.3g} tol {tol:.3g} cond {cond:.3g}")
+    assert gap < tol
     theta_prior = 0.5 * jnp.sum(
         ((THETA_A - setup.loc[:N_THETA]) / setup.scale[:N_THETA]) ** 2
     )
-    np.testing.assert_allclose(
-        float(out.value), float(dense_value - theta_prior), rtol=1e3 * EPS * cond
+    rel = abs(float(out.value) - float(dense_value - theta_prior)) / abs(
+        float(out.value)
     )
+    print(f"RESULT D2 value: err {rel:.3g} tol {1e3 * EPS * cond:.3g}")
+    assert rel < 1e3 * EPS * cond
 
 
 class StalePlanetTerm(KeyedAffineTerm):
@@ -257,16 +281,21 @@ def test_d2_mutant_a_planet_column_without_the_stop_dependence_fails(setup):
         start=setup.fx.model,
     )
     grad, _ = engine_theta_grad(setup, THETA_A, term=stale)
-    dense_grad = jax.grad(lambda t: setup.dense_reduced(t)[0])(THETA_A)
+    _, dense_grad = setup.dense_vg(THETA_A)
     # Only the stop-shift entries see the stale column; the pointing ones move it too.
     gap = float(jnp.max(jnp.abs(grad - dense_grad)))
-    assert gap > 1e-4 * float(jnp.max(jnp.abs(dense_grad)))
+    floor = 1e-4 * float(jnp.max(jnp.abs(dense_grad)))
+    print(f"RESULT D2 mutant: err {gap:.3g} must exceed {floor:.3g}")
+    assert gap > floor
 
 
 def _at_inner_solution(setup):
     """The model at ``THETA_A`` with the affine leaves at the inner minimizer."""
     _, out = engine_theta_grad(setup, THETA_A)
     return out.model, jnp.concatenate([THETA_A, out.c])
+
+
+_schur = eqx.filter_jit(lambda system, v: system.schur(v))
 
 
 def test_d4_marginal_widths_match_the_dense_inverse_hessian(setup):
@@ -286,7 +315,7 @@ def test_d4_marginal_widths_match_the_dense_inverse_hessian(setup):
         THETA,
         curvature="observed",
     )
-    hessian = np.asarray(jax.hessian(setup.joint)(x))
+    hessian = np.asarray(setup.joint_hessian(x))
     cond = equilibrated_cond(hessian)
     widths = affine_widths(system, system.paths, rtol=1e-13)
     sigma = np.linalg.inv(hessian)
@@ -310,13 +339,14 @@ def test_d5_schur_product_matches_dense_blocks(setup, curvature):
         setup.term, setup.like, LEAVES, setup.fit, model, THETA, curvature=curvature
     )
     if curvature == "observed":
-        h = np.asarray(jax.hessian(setup.joint)(x))
+        h = np.asarray(setup.joint_hessian(x))
     else:
-        jac = jax.jacfwd(setup.predict)(x) / setup.fx.sigma
+        jac = setup.jac(x) / setup.fx.sigma
         h = np.asarray(jac.T @ jac + jnp.diag(1.0 / setup.scale**2))
     htt, b, n = h[:N_THETA, :N_THETA], h[:N_THETA, N_THETA:], h[N_THETA:, N_THETA:]
     dense = htt - b @ np.linalg.solve(n, b.T)
     got = np.stack(
-        [np.asarray(system.schur(jnp.eye(N_THETA)[i])) for i in range(N_THETA)], axis=1
+        [np.asarray(_schur(system, jnp.eye(N_THETA)[i])) for i in range(N_THETA)],
+        axis=1,
     )
     close(got, dense, equilibrated_cond(h), f"D5 {curvature}")
