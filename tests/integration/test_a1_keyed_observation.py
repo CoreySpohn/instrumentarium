@@ -23,6 +23,7 @@ import pytest
 from hwoutils.conversions import arcsec_to_rad
 from hwoutils.testing import ulps
 from optixstuff.exposure import Pointing
+from photomancy import image
 from photomancy.image import ImageModel, ObservationForward, ObservationTable
 
 
@@ -225,6 +226,9 @@ def test_a_fixed_state_read_fails_the_perturbation_test(monkeypatch):
         return (*record[:3], model.states[0], model.states[0], *record[5:])
 
     monkeypatch.setattr(ObservationForward, "_row", state_zero)
+    # The reference fractions are evaluated once per calibration state outside the
+    # row map, so the mutant also keys them on state 0.
+    monkeypatch.setattr(image, "_calibration_key", lambda table, row: 0)
     getter, bump, _ = PERTURBATIONS["states[1].placement.shift_m"]
     before = kf.images(fx.model, fx.data)
     after = kf.images(eqx.tree_at(getter, fx.model, bump(getter(fx.model))), fx.data)
