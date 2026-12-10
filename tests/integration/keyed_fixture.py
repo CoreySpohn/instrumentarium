@@ -18,6 +18,7 @@ import dataclasses
 from types import SimpleNamespace
 
 import coronagraphoto as cp
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
@@ -36,7 +37,7 @@ from optixstuff.data import ExposureData
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid
 from photomancy.image import ImageModel, ObservationForward, ObservationTable
-from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.physical_model import BlackbodyPhysicalModel, GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
 from test_nircam_relay import (
     DIAMETER_M,
@@ -398,3 +399,73 @@ def position(*, rolls=(0.0, 30.0), dithers=((11.0, -7.0), (-5.0, 9.0))):
         pupil=clean_pupil(),
         east_north=np.array([float(east[0, 0]), float(north[0, 0])]),
     )
+
+
+def affine_pair(
+    *, side=9, noise=0.005, seed=5, planet_radius_rearth=30.0, planet_scale=120.0
+):
+    """A target row and a reference row on one small Gaussian crop, with noisy data.
+
+    The target scene is a star and a companion, the reference scene the star alone
+    (a different flux), one telescope epoch, one stop state and one instrument epoch.
+    The data are the prediction at the stated model plus Gaussian noise of ``noise``
+    times the peak, with that variance, so a fit of the leaves below is well posed.
+    Returns a ``SimpleNamespace`` with the ``model`` at the truth, the measured ``data``
+    in row order, the ``forward`` of both rows and the ``sigma`` of the noise.
+    """
+    built = gaussian_instrument(throughput=RAMP, detector_shape=(24, 24))
+    target = scene(separation_arcsec=3.0 * SCALE, pa_deg=40.0, contrast=0.3)
+    planet = Planet(
+        jnp.asarray([planet_radius_rearth]),
+        BlackbodyPhysicalModel(jnp.asarray([1560.0])),
+    )
+    target = eqx.tree_at(lambda s: s.planets, target, (planet,))
+    scenes = (
+        target,
+        scene(star=FlatStar(flux_phot_per_nm_m2=0.7 * STAR_PHOT)),
+    )
+    events = (
+        exposure(built, roll_deg=0.0, offset_mas=(0.0, 0.0)),
+        exposure(built, roll_deg=0.0, offset_mas=(6.0, -4.0), time_d=1e-3),
+    )
+    rows = [
+        dict(scene=0, epoch="t0", state="s0", si_epoch="i0"),
+        dict(scene=1, epoch="t0", state="s0", si_epoch="i0"),
+    ]
+    grid = crop((side, side), ((side - 1) / 2, (side - 1) / 2), DIAG_BASIS)
+    model, data = assemble(
+        built,
+        scenes,
+        events,
+        rows,
+        ote=[np.zeros(built.ote_basis.B.shape[0])],
+        si=[np.zeros(built.optics.n_si_coeffs)],
+        states=[(0.0, 0.0)],
+        grids=[grid, grid],
+    )
+    model = eqx.tree_at(
+        lambda m: m.scenes[0].planets[0].flux_scale,
+        model,
+        jnp.asarray([planet_scale]),
+    )
+    forward = forwards(model, data)[0]
+    clean = np.asarray(forward(model))[:, 0]
+    sigma = noise * float(clean.max())
+    rng = np.random.default_rng(seed)
+    noisy = clean + sigma * rng.normal(size=clean.shape)
+    data = tuple(
+        ExposureData(
+            Image(
+                jnp.asarray(noisy[i])[None],
+                grid,
+                ("band",),
+                Measure.density("sr"),
+                "MJy",
+            ),
+            events[i],
+            variance=jnp.full((1, side, side), sigma**2),
+            origin_yx=(0, 0),
+        )
+        for i in range(2)
+    )
+    return SimpleNamespace(model=model, data=data, forward=forward, sigma=sigma)
