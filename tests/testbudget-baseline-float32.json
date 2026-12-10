@@ -1,0 +1,36 @@
+{
+ "exec_s": 47.4,
+ "files": {
+  "tests/integration/test_a2_gauge.py": 169,
+  "tests/integration/test_a5_units.py": 746,
+  "tests/test_instrument_precision.py": 519,
+  "tests/test_leaves.py": 1,
+  "tests/test_nircam.py": 709,
+  "tests/test_nircam_band.py": 129,
+  "tests/test_nircam_noise_contract.py": 5,
+  "tests/test_nircam_noise_draws.py": 3,
+  "tests/test_nircam_observation.py": 528,
+  "tests/test_nircam_relay.py": 182,
+  "tests/test_package.py": 116,
+  "tests/test_roman.py": 516,
+  "tests/test_roman_full.py": 96
+ },
+ "lane": "float32",
+ "lowered_kb": {
+  "tests/integration/test_a2_gauge.py": 533,
+  "tests/integration/test_a5_units.py": 3229,
+  "tests/test_instrument_precision.py": 1368,
+  "tests/test_leaves.py": 3,
+  "tests/test_nircam.py": 2139,
+  "tests/test_nircam_band.py": 352,
+  "tests/test_nircam_noise_contract.py": 11,
+  "tests/test_nircam_noise_draws.py": 26,
+  "tests/test_nircam_observation.py": 2959,
+  "tests/test_nircam_relay.py": 911,
+  "tests/test_package.py": 386,
+  "tests/test_roman.py": 1301,
+  "tests/test_roman_full.py": 320
+ },
+ "programs_total": 3719,
+ "unique_programs": 3235
+}

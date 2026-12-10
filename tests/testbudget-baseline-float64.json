@@ -1,0 +1,40 @@
+{
+ "exec_s": 99.7,
+ "files": {
+  "tests/integration/test_a1_keyed_observation.py": 964,
+  "tests/integration/test_a2_gauge.py": 438,
+  "tests/integration/test_a5_units.py": 607,
+  "tests/test_instrument_precision.py": 989,
+  "tests/test_leaves.py": 5,
+  "tests/test_nircam.py": 711,
+  "tests/test_nircam_band.py": 122,
+  "tests/test_nircam_noise_contract.py": 987,
+  "tests/test_nircam_noise_dense.py": 122,
+  "tests/test_nircam_noise_draws.py": 2,
+  "tests/test_nircam_observation.py": 852,
+  "tests/test_nircam_relay.py": 168,
+  "tests/test_package.py": 97,
+  "tests/test_roman.py": 503,
+  "tests/test_roman_full.py": 170
+ },
+ "lane": "float64",
+ "lowered_kb": {
+  "tests/integration/test_a1_keyed_observation.py": 5825,
+  "tests/integration/test_a2_gauge.py": 2092,
+  "tests/integration/test_a5_units.py": 2834,
+  "tests/test_instrument_precision.py": 2761,
+  "tests/test_leaves.py": 14,
+  "tests/test_nircam.py": 2147,
+  "tests/test_nircam_band.py": 332,
+  "tests/test_nircam_noise_contract.py": 2719,
+  "tests/test_nircam_noise_dense.py": 374,
+  "tests/test_nircam_noise_draws.py": 31,
+  "tests/test_nircam_observation.py": 4890,
+  "tests/test_nircam_relay.py": 897,
+  "tests/test_package.py": 330,
+  "tests/test_roman.py": 1267,
+  "tests/test_roman_full.py": 672
+ },
+ "programs_total": 6737,
+ "unique_programs": 5489
+}
