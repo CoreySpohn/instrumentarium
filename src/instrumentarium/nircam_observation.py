@@ -60,6 +60,7 @@ from chargedup import (
     IntegratingDetector,
     InterpixelCapacitance,
 )
+from hwoutils.constants import nm2um
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
 from jaxtyping import Array
@@ -74,6 +75,7 @@ from optixstuff import (
     ZeroPoint,
 )
 from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Transmission
 from physicaloptix.core import PlaneKind
 from physicaloptix.elements import (
     GeometricStopRenderer,
@@ -97,6 +99,7 @@ from instrumentarium.nircam import (
     MaskSampling,
     NIRCamBand,
     _nircam_relay,
+    _stpsf_disk_diameter,
 )
 
 __all__ = [
@@ -282,6 +285,28 @@ def _interp_cube(wavelengths_nm, cube, nodes_nm):
         t = (node - w[j]) / (w[j + 1] - w[j])
         out[k] = (1 - t) * cube[j] + t * cube[j + 1]
     return out
+
+
+def _si_wedge_correction_nm(npup, reference_nm, band, throughput_nm, response):
+    """Common exit-pupil OPD added when changing the STPSF LW wedge reference."""
+    mean_nm = band.center_nm
+    if band.width_nm > 0:
+        interior = throughput_nm[
+            (throughput_nm > band.low_nm) & (throughput_nm < band.high_nm)
+        ]
+        knots = np.r_[band.low_nm, interior, band.high_nm]
+        values = np.interp(knots, throughput_nm, response)
+        if np.any(values):
+            mean_nm = float(Transmission(knots, values).mean_nm)
+    # STPSF NIRCamFieldAndWavelengthDependentAberration.ctilt_long:
+    # Noll 3 coefficient in nm, with wavelength in micrometers.
+    coeffs = (-134.9596, 1939.0256, -8683.2786, 12515.1242)
+    ref, mean = np.polyval(coeffs, np.array([reference_nm, mean_nm]) * nm2um)
+    # Imported OPD has the opposite sign to STPSF. Z3 = 2*y on its unit
+    # disk, already in the detector frame downstream of the relay reflection.
+    coord = np.linspace(-1.0, 1.0, npup)
+    y = coord[:, None]
+    return np.where(coord**2 + y**2 <= 1, (mean - ref) * 2 * y, 0)
 
 
 def _drift_size(colouring):
@@ -644,6 +669,7 @@ def nircam_instrument(
     oversample=2,
     parity=-1,
     si_map=None,
+    si_tilt_reference_nm=3350.0,
     n_ote_modes=11,
     n_si_modes=11,
     ote_drift=None,
@@ -656,9 +682,8 @@ def nircam_instrument(
 
     Args:
         inputs: The prescription (``NIRCamInputs``): entrance amplitude, optional
-            baseline OTE OPD, focal mask and SI support. Its ``lyot_amplitude`` and
-            ``si_opd_nm`` are not read: the stop comes from ``lyot_amplitude`` and the
-            SI map from ``si_map``.
+            baseline OTE OPD, focal mask and SI support. The stop comes from
+            ``lyot_amplitude`` and the SI map from ``si_map`` or ``inputs.si_opd_nm``.
         band: The observed ``optixstuff.Band``.
         header: The ``NIRCamHeader`` of calibration values, including the detector's
             diffusion width, read noise and dark current.
@@ -683,6 +708,11 @@ def nircam_instrument(
         si_map: Optional measured SI OPD as ``(wavelengths_nm, cube_nm)``, linearly
             interpolated to the nodes inside its range. Otherwise ``inputs.si_opd_nm``
             is taken as achromatic OPD.
+        si_tilt_reference_nm: Reference wavelength of the long-wave STPSF
+            coronagraphic wedge tilt in either SI input (normally 3350 nm).
+            The same tilt correction at the photon-response-weighted band mean
+            is added to every node. Use None for a map already referenced to
+            the band or measured without the wedge.
         n_ote_modes: Noll modes of the OTE basis before piston, tip and tilt go.
         n_si_modes: Noll modes of the SI basis before piston, tip and tilt go.
         ote_drift: Optional linear colouring of the OTE drift map: a function from a
@@ -729,6 +759,10 @@ def nircam_instrument(
         cube = np.broadcast_to(np.asarray(inputs.si_opd_nm), (len(nodes), npup, npup))
     else:
         cube = None
+    if cube is not None and si_tilt_reference_nm is not None:
+        cube = cube + _si_wedge_correction_nm(
+            npup, si_tilt_reference_nm, band, throughput_nm, response
+        )
     band_nodes = NIRCamBand(
         wavelengths_nm=nodes,
         weights=weights,
@@ -771,9 +805,19 @@ def nircam_instrument(
     meter_grid = PixelGrid.regular((npup, npup), diameter_m / npup, "meter")
     xy_m = np.stack([np.asarray(c) for c in meter_grid.coordinates()])
     ote_weight = np.asarray(inputs.pupil_amplitude, dtype=np.float64)
-    ote_basis = tilt_free_basis(
-        np.asarray(zernike_basis(pupil_grid, n_ote_modes).B), ote_weight, xy_m
+    if min(n_ote_modes, n_si_modes) < 1:
+        raise ValueError("n_ote_modes and n_si_modes must both be positive")
+    modes = np.array(
+        zernike_basis(
+            pupil_grid,
+            max(n_ote_modes, n_si_modes),
+            diameter=_stpsf_disk_diameter(npup),
+        ).B
     )
+    # Piston, tip and tilt belong to the pointing gauge. Truncating their
+    # planes at the disk edge would create spurious modes on a wider pupil.
+    modes[:3] = 0
+    ote_basis = tilt_free_basis(modes[:n_ote_modes], ote_weight, xy_m)
     ote_colouring = (
         None if ote_drift is None else tilt_free_colouring(ote_drift, ote_weight, xy_m)
     )
@@ -783,9 +827,7 @@ def nircam_instrument(
         else np.asarray(inputs.si_support, dtype=np.float64)
     )
     si_weight = np.asarray(lyot_amplitude, dtype=np.float64) * support
-    si_tilt_free = tilt_free_basis(
-        np.asarray(zernike_basis(pupil_grid, n_si_modes).B), si_weight, xy_m
-    )
+    si_tilt_free = tilt_free_basis(modes[:n_si_modes], si_weight, xy_m)
 
     si_colouring = (
         None if si_drift is None else tilt_free_colouring(si_drift, si_weight, xy_m)

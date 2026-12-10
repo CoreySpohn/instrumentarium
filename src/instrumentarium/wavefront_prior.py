@@ -37,7 +37,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from physicaloptix.elements.modes import zernike_basis
 
-from instrumentarium.nircam import _stpsf_opd_m_to_nm
+from instrumentarium.nircam import _stpsf_disk_diameter, _stpsf_opd_m_to_nm
 
 ALIGNMENT_NOLL = tuple(range(4, 12))
 # Adopted alignment width in nm rms per mode.
@@ -86,21 +86,11 @@ def map_agreement(candidate_nm, reference_nm, support):
     return rms_nm, rms_piston_removed_nm, corr
 
 
-def _disk_diameter_fraction(pupil_amplitude):
-    """Diameter of the circle through the outermost support pixel, in array sides."""
-    amp = np.asarray(pupil_amplitude) > 0
-    n = amp.shape[0]
-    y, x = np.indices(amp.shape)
-    c = (n - 1) / 2.0
-    radius = np.sqrt((x - c) ** 2 + (y - c) ** 2)[amp].max() + 0.5
-    return 2.0 * radius / n
-
-
 def _zernike_modes(pupil_amplitude, noll, diameter_samples=None):
     """Noll modes (unit rms, nanometers per unit coefficient) on the pupil array.
 
-    The pupil must be concrete so its support is available during tracing.
-    The disk is the circle through the support's outermost pixel unless
+    The modes are constructed once on a concrete pupil grid.
+    The default STPSF disk spans the first and last pixel centers unless
     ``diameter_samples`` (the disk diameter in pixels) is given.
     """
     if isinstance(pupil_amplitude, jax.core.Tracer):
@@ -108,7 +98,7 @@ def _zernike_modes(pupil_amplitude, noll, diameter_samples=None):
     npup = np.asarray(pupil_amplitude).shape[0]
     grid = PixelGrid.pupil(npup)
     if diameter_samples is None:
-        diameter = _disk_diameter_fraction(pupil_amplitude)
+        diameter = _stpsf_disk_diameter(npup)
     else:
         diameter = diameter_samples / npup
     # The optics builder returns JAX arrays even when the geometry is concrete.
@@ -121,7 +111,7 @@ class AlignmentTerm(eqx.Module):
     """WSS-to-coronagraph alignment error: Gaussian leaves on low Zernike modes.
 
     The leaves are the coefficients of unit-rms Noll modes, in nanometers rms, over
-    the disk circumscribing the pupil support, in the telescope plane before the mask.
+    the STPSF disk, in the telescope plane before the mask.
     The prior mean is zero. Equal widths on the modes of one azimuthal order make the
     prior invariant to rotation and reflection of the pupil frame.
 
@@ -147,7 +137,7 @@ class AlignmentTerm(eqx.Module):
         """The mode stack on the pupil array.
 
         Args:
-            pupil_amplitude: Concrete pupil array whose support sets the disk.
+            pupil_amplitude: Concrete pupil array whose shape sets the disk.
                 Inside JIT, close over this array.
 
         Returns:
@@ -176,7 +166,7 @@ class AlignmentTerm(eqx.Module):
         """The OPD map of a leaf vector.
 
         Args:
-            pupil_amplitude: Concrete pupil array whose support sets the disk.
+            pupil_amplitude: Concrete pupil array whose shape sets the disk.
             coeffs_nm: Leaf values, nanometers rms per mode.
 
         Returns:
@@ -442,11 +432,13 @@ class SiModePrior(eqx.Module):
         """
         si = jnp.ravel(d_si_m)
         disk = si[self.si_index]
-        coeff = self.si_basis.T @ disk
-        rest2 = jnp.sum(si**2) - jnp.sum(coeff**2)
+        # Sum products pairwise across the disk. A single long float32 dot
+        # loses accuracy even for a field lying wholly in the mode span.
+        coeff = jnp.sum(self.si_basis * disk[:, None], axis=0)
+        rest = si.at[self.si_index].add(-(self.si_basis @ coeff))
         return {
             "si_modes": -0.5 * jnp.sum((coeff / self.si_sigma) ** 2),
-            "si_rest": -0.5 * rest2 / self.si_eps**2,
+            "si_rest": -0.5 * jnp.sum((rest / self.si_eps) ** 2),
         }
 
     def log_prob(self, d_si_m):
@@ -475,13 +467,13 @@ def build_si_mode_prior(
     """Build an SI mode prior and its calibration summary.
 
     Args:
-        pupil_amplitude: Pupil array; its support sets the Zernike disk.
+        pupil_amplitude: Pupil array on the STPSF grid.
         si_table: STPSF ``si_zernikes_coron_wfe.fits``.
         noll: SI Noll indices (4 to 21 by default).
         floor_nm: Floor on the SI widths (5 nm).
         eps_nm: Stiff per-pixel sd of the SI remainder (2 nm).
-        diameter_samples: Zernike disk diameter in pixels; None takes the circle
-            through the support's outermost pixel.
+        diameter_samples: Zernike disk diameter in pixels. None uses the STPSF
+            diameter of one less than the side length in pixels.
         dtype: Dtype of the stored arrays.
 
     Returns:
