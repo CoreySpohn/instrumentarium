@@ -14,6 +14,7 @@ from instrumentarium.nircam_observation import (
     NIRCamHeader,
     NIRCamInstrument,
     NIRCamOptics,
+    WavefrontSurface,
     lyot_outline,
     nircam_instrument,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "NIRCamOptics",
     "RomanCompact",
     "RomanFull",
+    "WavefrontSurface",
     "build_nircam",
     "build_nircam_band",
     "compile_train",

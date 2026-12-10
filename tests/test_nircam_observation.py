@@ -32,6 +32,7 @@ from hwoutils.constants import Mearth2kg, Msun2kg
 from hwoutils.epoch import Epoch
 from hwoutils.planck import planck_photon_radiance
 from hwoutils.testing import ulps
+from jax.test_util import check_grads
 from optixstuff import (
     Observatory,
     SimplePupil,
@@ -520,3 +521,132 @@ def test_real_integrating_detector_runs_through_the_keyed_forward():
     )
     assert image.max() / uncoupled.max() > kernel_centre - 0.5 * (1 - kernel_centre)
     assert isinstance(built.header, NIRCamHeader)
+
+
+# ------------------------------------------------------------- the drift wavefront
+
+DRIFT_NM = 2.0  # nm of drift per unit white coordinate, a scale for the test colouring
+
+
+def _fft_colour(shape, nm=DRIFT_NM, knee=2.0):
+    """A smoothing colouring white (y, x) -> nm map, injective (no zero response)."""
+    ky = np.fft.fftfreq(shape[0])[:, None] * shape[0]
+    kx = np.fft.rfftfreq(shape[1])[None, :] * shape[1]
+    amp = nm * (1.0 + (kx**2 + ky**2) / knee**2) ** -0.5
+
+    def colour(white):
+        spec = jnp.fft.rfft2(white) * jnp.asarray(amp, dtype=white.dtype)
+        return jnp.fft.irfft2(spec, s=shape)
+
+    return colour
+
+
+@functools.cache
+def _drifted():
+    colour = _fft_colour((NPUP, NPUP))
+    return build(order=3, si_map=None, ote_drift=colour, si_drift=colour), colour
+
+
+def _drift_maps(built, name):
+    """OPD maps ``(d, n, n)`` of every unit retained drift coordinate, nm."""
+    optics = built.optics
+    if name == "ote":
+        d = built.ote_drift.weight.size - built.ote_drift.n_removed
+        eye = jnp.eye(d, dtype=optics.pupil_xy_m.dtype)
+        return jax.vmap(lambda c: built.ote_surface(drift_coeffs=c).opd())(eye)
+    m = optics.si_basis.shape[0]
+    d = optics.n_si_coeffs - m
+    eye = jnp.concatenate([jnp.zeros((d, m)), jnp.eye(d)], axis=1)
+    zero = jnp.zeros((), optics.pupil_xy_m.dtype)
+    return jax.vmap(lambda c: optics._si_opd(c, zero))(eye.astype(zero.dtype))
+
+
+def _weights(name):
+    inputs = _inputs()
+    if name == "ote":
+        return np.asarray(inputs.pupil_amplitude, dtype=np.float64)
+    return np.asarray(inputs.lyot_amplitude, dtype=np.float64) * np.asarray(
+        inputs.si_support, dtype=np.float64
+    )
+
+
+def _frame_cosine(maps, weight, xy_m):
+    """Largest weighted cosine of a map with piston, tip or tilt."""
+    flat = np.asarray(maps, dtype=np.float64).reshape(len(maps), -1)
+    frame = np.stack([np.ones_like(xy_m[0]), xy_m[0], xy_m[1]]).reshape(3, -1)
+    w = weight.ravel()
+    gram = (frame * w) @ flat.T
+    unit_frame = np.sqrt(np.einsum("ip,p,ip->i", frame, w, frame))
+    unit_maps = np.sqrt(np.einsum("ip,p,ip->i", flat, w, flat))
+    return np.abs(gram / unit_frame[:, None] / unit_maps[None, :]).max()
+
+
+@pytest.mark.parametrize("name", ["ote", "si"])
+def test_drift_map_is_tilt_free_and_keeps_its_prior(name):
+    """A2(i) for the coloured drift map, and the builder preserves its prior.
+
+    Truth source: the weighted projection ``P = 1 - A (A^T W A)^-1 A^T W`` with
+    ``A = [1, x, y]`` and a dense colouring operator ``L``, formed in float64 on the
+    host. The map covariance of the retained unit white coordinates is
+    ``P L L^T P^T``. Tolerance basis: floating-point, the cosine to ``ulps(1024, 1)``
+    and the covariance to ``1e5`` machine epsilon of its largest entry (the
+    matrix-free solve of the removed directions, tied to the working precision).
+    Fails if: the tilt projection is dropped (the unprojected colouring has a cosine
+    of order one with tilt, asserted below), or the builder drops, reorders or
+    rescales retained coordinates (the covariance differs).
+    """
+    built, colour = _drifted()
+    xy_m = np.asarray(built.optics.pupil_xy_m, dtype=np.float64)
+    weight = _weights(name)
+    maps = np.asarray(_drift_maps(built, name), dtype=np.float64)
+    n = NPUP * NPUP
+    assert maps.shape == (n - 3, NPUP, NPUP)
+    assert _frame_cosine(maps, weight, xy_m) < float(ulps(1024, 1.0))
+
+    eye = jnp.eye(n).reshape(n, NPUP, NPUP)
+    raw = np.asarray(jax.vmap(colour)(eye), dtype=np.float64).reshape(n, -1)
+    assert _frame_cosine(raw.reshape(n, NPUP, NPUP), weight, xy_m) > 0.1
+
+    frame = np.stack([np.ones(n), xy_m[0].ravel(), xy_m[1].ravel()])
+    w = weight.ravel()
+    gram = (frame * w) @ frame.T
+    proj = np.eye(n) - frame.T @ np.linalg.solve(gram, frame * w)
+    want = proj @ raw.T @ raw @ proj.T
+    got = maps.reshape(n - 3, -1).T @ maps.reshape(n - 3, -1)
+    eps = float(jnp.finfo(built.optics.pupil_xy_m.dtype).eps)
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e5 * eps * np.abs(want).max())
+
+
+@pytest.mark.float64_only(reason="finite differences at eps=1e-4")
+def test_drift_leaf_gradient_through_the_forward():
+    """The gradient of the node images in the OTE drift coordinates is exact.
+
+    Tolerance basis: ``check_grads`` at its stated settings (``eps=1e-4``,
+    ``atol=rtol=1e-4``) on images scaled to unit mean so the tolerance is not an
+    ``atol`` in disguise. Fails if: the drift enters the forward through a path that
+    is not differentiable in the coordinates (a host copy, a stop-gradient).
+    """
+    built, _ = _drifted()
+    optics = built.optics
+    d = built.ote_drift.weight.size - built.ote_drift.n_removed
+    direction = jnp.asarray(np.random.default_rng(0).standard_normal(d) * 10.0 / d**0.5)
+
+    def forward(t):
+        surface = built.ote_surface(drift_coeffs=t * direction)
+        images = optics.node_fractions(
+            nodes_nm=built.quadrature.nodes_nm[0],
+            offsets_arcsec=jnp.zeros((1, 2)),
+            registration_arcsec=jnp.zeros(2),
+            grid=GRID,
+            margin_px=0,
+            opd_nm=surface.opd(),
+            si_coeffs=jnp.zeros(optics.n_si_coeffs),
+            state=optics.nominal_state(),
+        )
+        return images.data / images.data.mean()
+
+    t0 = jnp.asarray(5.0)
+    assert float(jnp.abs(jax.jacfwd(forward)(t0)).max()) > 1e-3
+    check_grads(
+        forward, (t0,), order=1, modes=("fwd", "rev"), eps=1e-4, atol=1e-4, rtol=1e-4
+    )
