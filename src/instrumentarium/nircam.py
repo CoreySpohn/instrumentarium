@@ -150,6 +150,11 @@ MASK_CHECK_ATOL = 1e-12  # tol: algorithm, 1e-12 in amplitude transmission
 _WAVELENGTH_MATCH_RTOL = 1e-12  # tol: algorithm, 1e-12 of the metadata wavelength
 
 
+def _stpsf_opd_m_to_nm(opd_m):
+    """Convert STPSF-sign OPD in meters to accumulated optical path in nanometers."""
+    return jnp.asarray(-m2nm * opd_m)
+
+
 def _fits():
     try:
         from astropy.io import fits
@@ -696,7 +701,7 @@ class NIRCamInputs(eqx.Module):
         opd_nm = None
         if "ote_opd" in entries:
             opd_m, _, _ = read_pupil_grid("ote_opd", content="opd", bunit="m")
-            opd_nm = jnp.asarray(-m2nm * opd_m)
+            opd_nm = _stpsf_opd_m_to_nm(opd_m)
 
         lyot = None
         if "lyot_stop" in entries:
@@ -724,7 +729,7 @@ class NIRCamInputs(eqx.Module):
                 )
             if "WAVELEN" not in si_header:
                 raise ValueError("si_wfe_opd: header WAVELEN [m] is missing")
-            si_opd_nm = jnp.asarray(-m2nm * si_m)
+            si_opd_nm = _stpsf_opd_m_to_nm(si_m)
             si_support = jnp.asarray(support)
             si_wavelength_nm = float(si_header["WAVELEN"]) * m2nm
 
@@ -1257,7 +1262,7 @@ class NIRCamBand(eqx.Module):
                         f"{entry['file']} {extname}: header WAVE{k} = {found} "
                         f"does not match node {k} at {wavelength_m} m"
                     )
-            si_opd_nm = jnp.asarray(-m2nm * cube_m)
+            si_opd_nm = _stpsf_opd_m_to_nm(cube_m)
             provenance["si_wfe_opd_extension"] = extname
             provenance["si_wfe_opd_sha256"] = digest
         return cls(

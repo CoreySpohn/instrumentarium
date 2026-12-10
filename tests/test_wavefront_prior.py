@@ -1,21 +1,24 @@
 """WSS-centred wavefront prior: mean, alignment term, SI widths and the lag record."""
 
-import types
-
+import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from astropy.io import fits
+from hwoutils.constants import m2nm, nm2m
+from hwoutils.testing import ulps
+from test_nircam import _write_bundle
 
-from instrumentarium import NIRCamInputs
+from instrumentarium import NIRCamInputs, SiModePrior, build_si_mode_prior
 from instrumentarium.wavefront_prior import (
     ALIGNMENT_NOLL,
     ALIGNMENT_SIGMA_NM,
+    ALIGNMENT_SIGMA_WIDE_NM,
     SI_NOLL,
     AlignmentTerm,
     LagModelRecord,
     WssWavefrontPrior,
-    build_opd_prior,
     field_term_opd_nm,
     map_agreement,
     si_sigmas_nm,
@@ -25,7 +28,7 @@ N = 48
 _yy, _xx = np.indices((N, N))
 _R = np.hypot(_xx - (N - 1) / 2, _yy - (N - 1) / 2)
 SUPPORT = _R <= N / 2 - 1
-NM = 1e-9
+AMP = SUPPORT.astype(float)
 
 
 def _map_m(seed, rms_nm):
@@ -34,33 +37,61 @@ def _map_m(seed, rms_nm):
     k = np.hypot(*np.meshgrid(np.fft.fftfreq(N), np.fft.fftfreq(N)))
     spec = np.fft.fft2(rng.normal(size=(N, N))) * np.exp(-((k / 0.12) ** 2))
     m = np.real(np.fft.ifft2(spec)) * SUPPORT
-    return m * rms_nm * NM / np.sqrt(np.mean(m[SUPPORT] ** 2))
+    return m * rms_nm * nm2m / np.sqrt(np.mean(m[SUPPORT] ** 2))
 
 
 def _inputs(opd_m):
     return NIRCamInputs(
-        pupil_amplitude=SUPPORT.astype(float),
+        pupil_amplitude=AMP,
         pupil_diameter_m=6.6,
-        ote_opd_nm=-1e9 * opd_m,
+        ote_opd_nm=-m2nm * opd_m,
     )
 
 
 EPOCH = _map_m(1, 70.0)
 FIELD = _map_m(2, 30.0)
-REFERENCE_NM = -1e9 * (EPOCH + FIELD)
+REFERENCE_NM = -m2nm * (EPOCH + FIELD)
 
 
 def test_field_term_sign_and_mean():
     """The field term is -1e9 times STPSF's map; the mean adds it, removing nothing."""
-    assert np.allclose(field_term_opd_nm(FIELD), -1e9 * FIELD, atol=1e-4)
+    assert np.allclose(field_term_opd_nm(FIELD), -m2nm * FIELD, atol=1e-4)
     prior = WssWavefrontPrior.from_inputs(_inputs(EPOCH), FIELD)
-    rms, corr = map_agreement(prior.ote_mean_nm, REFERENCE_NM, SUPPORT)
-    assert rms < 0.05
+    _, rms_piston_removed_nm, corr = map_agreement(
+        prior.ote_mean_nm, REFERENCE_NM, SUPPORT
+    )
+    assert rms_piston_removed_nm < 0.05
     assert corr > 0.9999
 
 
+def test_bundle_ote_mean_sign_and_support(tmp_path):
+    """Convert both STPSF maps and mask the mean using the pupil amplitude."""
+    epoch_m = np.where(SUPPORT, EPOCH, 2.0 * nm2m)
+    epoch_m[N // 2, N // 2] = 0.0
+    field_m = FIELD + 3.0 * nm2m
+    inputs = NIRCamInputs.from_bundle(_write_bundle(tmp_path, AMP, epoch_m))
+    prior = WssWavefrontPrior.from_inputs(inputs, field_m)
+    mean_nm = np.asarray(prior.ote_mean_nm)
+    expected_nm = -m2nm * (epoch_m + field_m)
+    # One unit conversion per map followed by one addition.
+    atol = float(ulps(4, np.abs(mean_nm).max()))
+    np.testing.assert_allclose(
+        mean_nm[SUPPORT], expected_nm[SUPPORT], rtol=0, atol=atol
+    )
+    np.testing.assert_array_equal(mean_nm[~SUPPORT], 0)
+    np.testing.assert_array_equal(prior.base_nm, inputs.ote_opd_nm)
+
+
+def test_map_agreement_reports_both_rms_values():
+    """A pure piston changes the raw RMS but leaves the centered comparison exact."""
+    reference_nm = np.array([[1.0, 3.0], [-1.0, 0.0]])
+    support = np.array([[True, True], [False, False]])
+    candidate_nm = np.array([[2.0, 4.0], [27.0, -50.0]])
+    assert map_agreement(candidate_nm, reference_nm, support) == (1.0, 0.0, 1.0)
+
+
 def test_inputs_without_ote_map_are_refused():
-    inputs = NIRCamInputs(pupil_amplitude=SUPPORT.astype(float), pupil_diameter_m=6.6)
+    inputs = NIRCamInputs(pupil_amplitude=AMP, pupil_diameter_m=6.6)
     with pytest.raises(ValueError, match="ote_opd_nm"):
         WssWavefrontPrior.from_inputs(inputs, FIELD)
 
@@ -85,34 +116,42 @@ def test_f1_mutants_fail(name):
     """Each mutant of the mean misses the 0.05 nm and 0.9999 limits of F1."""
     base_m, field_m = _mutants()[name]
     prior = WssWavefrontPrior.from_inputs(_inputs(base_m), field_m)
-    rms, corr = map_agreement(prior.ote_mean_nm, REFERENCE_NM, SUPPORT)
-    assert rms > 0.05 or corr < 0.9999
+    _, rms_piston_removed_nm, corr = map_agreement(
+        prior.ote_mean_nm, REFERENCE_NM, SUPPORT
+    )
+    assert rms_piston_removed_nm > 0.05 or corr < 0.9999
 
 
 def test_alignment_term_defaults_and_basis():
-    """Noll 4 to 11, 5 nm provisional width, unit-rms orthogonal modes."""
+    """Noll 4 to 11, 5 nm rms per mode, and unit-rms orthogonal modes."""
     term = AlignmentTerm()
     assert term.noll == ALIGNMENT_NOLL == tuple(range(4, 12))
     assert term.sigma_nm == ALIGNMENT_SIGMA_NM == 5.0
-    basis = np.asarray(term.basis_nm(SUPPORT.astype(float)))
+    basis = np.asarray(jax.jit(lambda: term.basis_nm(AMP))())
     assert basis.shape == (8, N, N)
     disk = np.any(basis != 0, axis=0)
     gram = basis[:, disk] @ basis[:, disk].T / disk.sum()
     assert np.allclose(gram, np.eye(8), atol=0.05)
     coeffs = np.arange(8.0)
     assert np.allclose(
-        term.opd_nm(SUPPORT.astype(float), coeffs),
+        jax.jit(lambda c: term.opd_nm(AMP, c))(coeffs),
         np.tensordot(coeffs, basis, 1),
         rtol=1e-4,
         atol=1e-4,
     )
-    sigma = 7.0
+    sigma = ALIGNMENT_SIGMA_WIDE_NM
+    assert sigma == 10.0
     wide = AlignmentTerm(sigma_nm=sigma)
     expected = -0.5 * np.sum((coeffs / sigma) ** 2) - 8 * np.log(
         sigma * np.sqrt(2 * np.pi)
     )
     assert float(wide.log_prob(coeffs)) == pytest.approx(expected, rel=1e-5)
     assert float(term.log_prob(np.zeros(8))) > float(term.log_prob(coeffs))
+
+
+def test_alignment_term_rejects_traced_pupil():
+    with pytest.raises(TypeError, match="concrete pupil_amplitude"):
+        jax.jit(AlignmentTerm().basis_nm)(AMP)
 
 
 @pytest.mark.parametrize(
@@ -134,7 +173,7 @@ def _si_table(path, spread_nm):
         )
     ]
     for j, s in zip(SI_NOLL, spread_nm, strict=True):
-        z = np.concatenate([rng.normal(0, s * NM, 40), np.full(5, 1.0)])
+        z = np.concatenate([rng.normal(0, s * nm2m, 40), np.full(5, 1.0)])
         cols.append(fits.Column(name=f"Zernike_{j}", format="D", array=z))
     fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols)]).writeto(path)
     return path
@@ -152,30 +191,40 @@ def test_si_sigmas_floor_and_group(tmp_path):
         si_sigmas_nm(table, group="NIRCamLWB")
 
 
-def test_opd_prior_si_terms(tmp_path):
-    """A mode at its width costs half a nat; a 2 nm pixel remainder costs a quarter."""
+def test_si_mode_prior_terms(tmp_path):
+    """One sigma of defocus and one sigma outside the disk each cost half a nat."""
     table = _si_table(tmp_path / "si.fits", np.full(len(SI_NOLL), 9.0))
-    ote = types.SimpleNamespace(log_prob=lambda d: jnp.zeros(()))
-    amp = SUPPORT.astype(float)
-    prior, summary = build_opd_prior(amp, ote, table)
+    dtype = jnp.asarray(1.0).dtype
+    prior, summary = build_si_mode_prior(AMP, table, diameter_samples=N, dtype=dtype)
+    assert isinstance(prior, SiModePrior)
     assert summary["si_noll"] == list(SI_NOLL)
-    sigma = si_sigmas_nm(table)
-    mode = np.asarray(AlignmentTerm(noll=(4,)).basis_nm(amp))[0]
-
-    def parts(si_m):
-        model = types.SimpleNamespace(
-            instrument=types.SimpleNamespace(
-                d_ote_m=jnp.zeros((N, N)), d_si_m=jnp.asarray(si_m)
-            )
-        )
-        return prior.parts(model)
-
-    on_mode = parts(mode * sigma[0] * NM)
-    assert float(on_mode["si_modes"]) == pytest.approx(-0.5, rel=0.05)
-    assert abs(float(on_mode["si_rest"])) < 0.05
+    sigma_nm = si_sigmas_nm(table)[0]
+    # Noll 4 is proportional to 2*rho**2 - 1. It is the first QR column up to
+    # sign, so a map with RMS sigma_nm has coefficient +/- sigma_m * sqrt(n_disk).
+    rho = _R / (N / 2)
+    disk = rho <= 1
+    defocus = np.where(disk, 2 * rho**2 - 1, 0)
+    defocus_m = jnp.asarray(
+        defocus * (sigma_nm * nm2m / np.sqrt(np.mean(defocus[disk] ** 2))), dtype
+    )
+    on_mode = prior.parts(defocus_m)
+    half_nat = jnp.asarray(-0.5, dtype)
+    assert float(on_mode["si_modes"]) == pytest.approx(
+        -0.5, rel=0, abs=float(ulps(16, half_nat))
+    )
+    # The residual subtracts two squared norms at this scale before dividing by eps.
+    residual_scale = jnp.asarray(0.5 * disk.sum() * (sigma_nm / 2.0) ** 2, dtype)
+    assert float(on_mode["si_rest"]) == pytest.approx(
+        0.0, rel=0, abs=float(ulps(16, residual_scale))
+    )
+    assert prior.log_prob(defocus_m) == on_mode["si_modes"] + on_mode["si_rest"]
     rest = np.zeros((N, N))
-    rest[N // 2, N // 2] = 2.0 * NM
-    assert float(parts(rest)["si_rest"]) < -0.25
+    rest[0, 0] = 2.0 * nm2m
+    rest_m = jnp.asarray(rest, dtype)
+    assert float(prior.parts(rest_m)["si_modes"]) == 0.0
+    assert float(prior.log_prob(rest_m)) == pytest.approx(
+        -0.5, rel=0, abs=float(ulps(4, half_nat))
+    )
 
 
 def _record(**over):
@@ -185,7 +234,6 @@ def _record(**over):
         "a_b": [30.0, 20.0, 4.0],
         "c_b": [10.0, 4.0, 1.0],
         "r_b": [15.0, 10.0, 5.0],
-        "r_source": "assumed",
         "tau_days": 0.5,
         "pairs": [("R2022072902", "O2022073001", 1.8)],
     }
@@ -206,37 +254,56 @@ def test_lag_record_gain_and_roundtrip(tmp_path):
     assert np.allclose(
         np.asarray(back.fourier_gain_nm()), np.asarray(rec.fourier_gain_nm())
     )
-    assert back.r_source == "assumed"
+    np.testing.assert_array_equal(back.r_b, rec.r_b)
 
 
-def test_lag_record_bracket_mode_with_unidentified_r(tmp_path):
-    """R unidentified: the record reads the bracketing pair's power."""
-    rec = _record(
-        r_b=None,
-        r_source="unidentified",
+def test_lag_record_gain_gradient_at_zero_power():
+    rec = _record(tau_days=1.0)
+
+    def gain(c_b):
+        return eqx.tree_at(lambda r: r.c_b, rec, c_b).fourier_gain_nm().sum()
+
+    gradient = jax.grad(gain)(rec.c_b)
+    assert np.isfinite(gradient).all()
+    assert gradient[-1] == 0
+
+
+def test_lag_record_bracket_mode_without_lag_coefficients(tmp_path):
+    """A bracket-only record round-trips with its pair's power and no lag law."""
+    rec = LagModelRecord(
+        epoch="O2022073001",
+        band_edges=[0.0, 2.0, 4.0, 8.0],
+        tau_days=0.5,
         mode="bracket",
         arm="C",
         bracket_nm2=[40.0, 16.0, 1.0],
     )
-    assert np.allclose(np.asarray(rec.fourier_gain_nm(99.0)), [np.sqrt(40.0), 4.0, 1.0])
+    assert np.allclose(np.asarray(rec.fourier_gain_nm()), [np.sqrt(40.0), 4.0, 1.0])
+    for method in (rec.random_power_nm2, rec.fourier_gain_nm):
+        with pytest.raises(ValueError, match="tau_days"):
+            method(99.0)
     rec.to_json(tmp_path / "c.json")
     back = LagModelRecord.from_json(tmp_path / "c.json")
+    assert back.a_b is None and back.c_b is None
     assert back.r_b is None and back.mode == "bracket" and back.arm == "C"
     assert np.allclose(np.asarray(back.bracket_nm2), [40.0, 16.0, 1.0])
 
 
 @pytest.mark.parametrize(
-    "over",
+    ("over", "match"),
     [
-        {"c_b": [1.0, 2.0]},
-        {"band_edges": [0.0, 2.0, 1.0, 8.0]},
-        {"band_edges": [0.0, 2.0, 4.0]},
-        {"tau_days": -1.0},
-        {"mode": "bracket"},
-        {"r_b": None},
-        {"mode": "other"},
+        ({"c_b": [1.0, 2.0]}, "c_b"),
+        ({"band_edges": [0.0, 2.0, 1.0, 8.0]}, "ascending"),
+        ({"band_edges": [0.0, 2.0, 4.0]}, "shape"),
+        ({"tau_days": -1.0}, "tau_days"),
+        ({"mode": "bracket"}, "bracket_nm2"),
+        ({"mode": "bracket", "bracket_nm2": [40.0, 1.0]}, "shape"),
+        ({"mode": "bracket", "bracket_nm2": [40.0, -1.0, 1.0]}, "non-negative"),
+        ({"a_b": None}, "a_b"),
+        ({"r_b": None}, "r_b"),
+        ({"mode": "other"}, "mode"),
     ],
 )
-def test_lag_record_validation(over):
-    with pytest.raises(ValueError):
+def test_lag_record_validation(over, match):
+    with pytest.raises(ValueError, match=match):
         _record(**over)
