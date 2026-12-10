@@ -33,8 +33,8 @@ coloured full-grid drift map: white coordinates on the pupil grid pushed through
 declared linear colouring (``TiltFreeColouring``, piston, tip and tilt removed under
 the fixed nominal weight, the retained white coordinates keeping their unit prior).
 The OTE side is a ``WavefrontSurface`` (leaves ``basis.coeffs`` and ``drift_coeffs``);
-the SI side is the one ``InstrumentEpoch.si_coeffs`` vector, the low-order
-coefficients first and the retained drift coordinates after them.
+the SI side is ``InstrumentEpoch.si_coeffs`` (the low-order coefficients) and
+``InstrumentEpoch.si_drift_coeffs`` (the retained drift coordinates).
 
 Declared reconstructions. A measured quantity enters at the wavelength nodes through a
 stated rule, never silently: the SI map is the linear interpolation in wavelength of
@@ -360,8 +360,8 @@ class NIRCamOptics(AbstractObservationOptics):
         placement_qualified: The placement coordinates the stop renderer has passed a
             reference test for (its ``qualified`` list).
         ote_weight_digest: Stamp of the nominal entrance amplitude the OTE basis uses.
-        n_si_coeffs: Number of instrument residual coefficients: the tilt-free modes
-            first, then the retained white coordinates of the drift map, if any.
+        n_si_coeffs: Number of tilt-free instrument modes.
+        n_si_drift_coeffs: Number of retained white coordinates of the SI drift map.
         relay: The band path with the keyed stages in place of the fixed ones; it ends
             at the SI stage, and its ``wavelengths_nm`` are the nodes the relay and the
             zero point were built at.
@@ -381,6 +381,7 @@ class NIRCamOptics(AbstractObservationOptics):
     placement_qualified: tuple = eqx.field(static=True)
     ote_weight_digest: str = eqx.field(static=True)
     n_si_coeffs: int = eqx.field(static=True)
+    n_si_drift_coeffs: int = eqx.field(static=True)
     relay: PolychromaticPath
     oversample: int = eqx.field(static=True)
     clock_rad: float = eqx.field(static=True)
@@ -454,12 +455,13 @@ class NIRCamOptics(AbstractObservationOptics):
             stages.append(Stage(stage.name, op))
         return stages
 
-    def _si_opd(self, si_coeffs, like_array):
-        coeffs = jnp.asarray(si_coeffs, dtype=like_array.dtype)
-        m = self.si_basis.shape[0]
-        opd = jnp.tensordot(coeffs[:m], self.si_basis.astype(like_array.dtype), axes=1)
+    def _si_opd(self, si_coeffs, si_drift_coeffs, like_array):
+        dtype = like_array.dtype
+        coeffs = jnp.asarray(si_coeffs, dtype=dtype)
+        opd = jnp.tensordot(coeffs, self.si_basis.astype(dtype), axes=1)
         if self.si_drift is not None:
-            opd = opd + self.si_drift(coeffs[m:]).astype(like_array.dtype)
+            drift = jnp.asarray(si_drift_coeffs, dtype=dtype)
+            opd = opd + self.si_drift(drift).astype(dtype)
         return opd
 
     def node_fractions(
@@ -472,6 +474,7 @@ class NIRCamOptics(AbstractObservationOptics):
         margin_px,
         opd_nm,
         si_coeffs,
+        si_drift_coeffs,
         state,
     ):
         """Unit-energy node images on the exposure grid padded and refined.
@@ -488,7 +491,9 @@ class NIRCamOptics(AbstractObservationOptics):
             grid: The native exposure grid, crop-local.
             margin_px: Native pixels of real field beyond the crop on every side.
             opd_nm: Total telescope OPD on ``pupil_xy_m``, nm.
-            si_coeffs: Instrument residual coefficients, shape ``(n_si_coeffs,)``.
+            si_coeffs: Instrument mode coefficients, shape ``(n_si_coeffs,)``.
+            si_drift_coeffs: Retained white coordinates of the SI drift map, shape
+                ``(n_si_drift_coeffs,)``.
             state: The keyed stop state.
 
         Returns:
@@ -516,7 +521,7 @@ class NIRCamOptics(AbstractObservationOptics):
         stages = self._stage_ops(
             state=state,
             opd_nm=jnp.asarray(opd_nm, dtype),
-            si_opd_nm=self._si_opd(si_coeffs, jnp.zeros((), dtype)),
+            si_opd_nm=self._si_opd(si_coeffs, si_drift_coeffs, jnp.zeros((), dtype)),
         )
         stages.append(Stage("science_focal", evaluator))
         model = dataclasses.replace(self.relay, path=OpticalPath(tuple(stages)))
@@ -824,7 +829,8 @@ def nircam_instrument(
         path=train,
         placement_qualified=tuple(renderer.qualified),
         ote_weight_digest=ote_basis.weight_digest,
-        n_si_coeffs=int(si_tilt_free.B.shape[0]) + _drift_size(si_colouring),
+        n_si_coeffs=int(si_tilt_free.B.shape[0]),
+        n_si_drift_coeffs=_drift_size(si_colouring),
         relay=relay,
         oversample=int(oversample),
         clock_rad=float(clock),

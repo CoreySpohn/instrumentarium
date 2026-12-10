@@ -130,6 +130,7 @@ def _fractions(built, sources=((0.0, 0.0),), registration=(0.0, 0.0), grid=GRID)
         margin_px=0,
         opd_nm=jnp.zeros(optics.pupil_xy_m.shape[1:]),
         si_coeffs=jnp.zeros(optics.n_si_coeffs),
+        si_drift_coeffs=jnp.zeros(optics.n_si_drift_coeffs),
         state=optics.nominal_state(),
     )
 
@@ -554,11 +555,10 @@ def _drift_maps(built, name):
         d = built.ote_drift.weight.size - built.ote_drift.n_removed
         eye = jnp.eye(d, dtype=optics.pupil_xy_m.dtype)
         return jax.vmap(lambda c: built.ote_surface(drift_coeffs=c).opd())(eye)
-    m = optics.si_basis.shape[0]
-    d = optics.n_si_coeffs - m
-    eye = jnp.concatenate([jnp.zeros((d, m)), jnp.eye(d)], axis=1)
     zero = jnp.zeros((), optics.pupil_xy_m.dtype)
-    return jax.vmap(lambda c: optics._si_opd(c, zero))(eye.astype(zero.dtype))
+    modes = jnp.zeros(optics.n_si_coeffs, zero.dtype)
+    eye = jnp.eye(optics.n_si_drift_coeffs, dtype=zero.dtype)
+    return jax.vmap(lambda c: optics._si_opd(modes, c, zero))(eye)
 
 
 def _weights(name):
@@ -617,6 +617,44 @@ def test_drift_map_is_tilt_free_and_keeps_its_prior(name):
     np.testing.assert_allclose(got, want, rtol=0, atol=1e5 * eps * np.abs(want).max())
 
 
+@pytest.mark.parametrize("name", ["ote", "si"])
+def test_each_wavefront_leaf_drives_its_own_surface(name):
+    """The mode leaf moves only the modes and the drift leaf only the drift map.
+
+    Truth source: the stored mode stack (a tensordot) and the colouring operator
+    applied to the drift coordinates directly. Tolerance basis: floating-point,
+    ``ulps(64, peak)`` (the same products in another order). Fails if: the two
+    leaves are swapped or one is ignored (the mutant below passes the drift
+    coordinates as the mode coefficients).
+    """
+    built, _ = _drifted()
+    optics = built.optics
+    rng = np.random.default_rng(0)
+    dtype = optics.pupil_xy_m.dtype
+    zero = jnp.zeros((), dtype)
+    if name == "ote":
+        basis, drift = built.ote_basis, built.ote_drift
+        modes_only = lambda c: built.ote_surface(c).opd()  # noqa: E731
+        drift_only = lambda w: built.ote_surface(drift_coeffs=w).opd()  # noqa: E731
+        stack = basis.B
+    else:
+        basis, drift = None, optics.si_drift
+        stack = optics.si_basis
+        modes_only = lambda c: optics._si_opd(  # noqa: E731
+            c, jnp.zeros(optics.n_si_drift_coeffs, dtype), zero
+        )
+        drift_only = lambda w: optics._si_opd(  # noqa: E731
+            jnp.zeros(optics.n_si_coeffs, dtype), w, zero
+        )
+    c = jnp.asarray(rng.standard_normal(stack.shape[0]), dtype)
+    w = jnp.asarray(rng.standard_normal(drift.weight.size - drift.n_removed), dtype)
+    atol = ulps(64, float(jnp.abs(drift(w)).max()))
+    np.testing.assert_allclose(
+        modes_only(c), jnp.tensordot(c, stack.astype(dtype), axes=1), rtol=0, atol=atol
+    )
+    np.testing.assert_allclose(drift_only(w), drift(w), rtol=0, atol=atol)
+
+
 @pytest.mark.medium(reason="compiles the relay forward and its fwd and rev tangents")
 @pytest.mark.float64_only(reason="finite differences at eps=1e-4")
 def test_drift_leaf_gradient_through_the_forward():
@@ -642,6 +680,7 @@ def test_drift_leaf_gradient_through_the_forward():
             margin_px=0,
             opd_nm=surface.opd(),
             si_coeffs=jnp.zeros(optics.n_si_coeffs),
+            si_drift_coeffs=jnp.zeros(optics.n_si_drift_coeffs),
             state=optics.nominal_state(),
         )
         return images.data / images.data.mean()
