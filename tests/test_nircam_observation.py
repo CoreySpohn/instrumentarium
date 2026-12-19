@@ -152,7 +152,7 @@ def _disk_raster(radius_px, n=64, centre=None):
     ring = [(outline_r * np.cos(a), outline_r * np.sin(a)) for a in angles]
     loop = [Segment(p, q) for p, q in zip(ring, ring[1:] + ring[:1], strict=True)]
     shape = Outline.from_loops([loop], unit="m", frame="lyot_exit")
-    return grid, shape, outline_coverage(shape, grid, DIAMETER_M, oversample=8)
+    return grid, shape, outline_coverage(shape, grid, DIAMETER_M)
 
 
 def _outline_area(outline):
@@ -192,11 +192,11 @@ def test_lyot_outline_reproduces_the_public_raster():
     raster = _lyot()
     outline = lyot_outline(raster, DIAMETER_M)
     grid = PixelGrid.pupil(NPUP)
-    back = outline_coverage(outline, grid, DIAMETER_M, oversample=8)
+    back = outline_coverage(outline, grid, DIAMETER_M)
     assert np.abs(back - raster).mean() < 0.02
     assert np.abs(back.sum() - raster.sum()) < 0.01 * raster.sum()
     flipped = outline_coverage(
-        lyot_outline(raster[:, ::-1], DIAMETER_M), grid, DIAMETER_M, oversample=8
+        lyot_outline(raster[:, ::-1], DIAMETER_M), grid, DIAMETER_M
     )
     assert np.abs(flipped - raster).mean() > 3 * np.abs(back - raster).mean()
 
