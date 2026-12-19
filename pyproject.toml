@@ -43,15 +43,14 @@ docs = [
 ]
 test = [
     "ineedvalidation>=1.1.0",
-    "pytest>=7.3.2",
+    "pytest>=9.0",
     "hypothesis>=6.79.1",
     # The optional budget plugin uses psutil for portable memory measurements.
     "psutil>=5.9.4",
-    "pytest-xdist>=2.5",
+    "pytest-xdist>=3.8.0",
     "pytest-testmon>=2.0.7",
     "pytest-markdown-docs>=0.5.0",
     "pytest-timeout>=1.3.1",
-    "pytest-fail-slow>=0.1.0",
     "scipy>=1.13",
     # Observation-forward tests run a real detector through the keyed forward model.
     "coronagraphoto>=8.0.0",
@@ -76,7 +75,7 @@ content-type = "text/markdown"
 path = "README.md"
 
 [tool.ruff.lint]
-select = ["B", "D", "E", "F", "I", "UP", "RUF"]
+select = ["B", "D", "E", "F", "I", "UP", "RUF", "NPY"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["instrumentarium"]
@@ -88,6 +87,7 @@ convention = "google"
 "tests/**" = ["D"]
 
 [tool.pytest.ini_options]
+strict = true
 addopts = "-p hwoutils.testing.precision"
 default_precision = "float32"
 precision_guard_enforce = true
