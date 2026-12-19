@@ -35,6 +35,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Hosted runner timings are not trusted. Time budgets are judged on the warm-cache cluster run.
+  TESTBUDGET_TIMING: report
   JAX_PLATFORMS: cpu
   # Batched programs can stall on 2-vCPU runners with the default Eigen threading.
   XLA_FLAGS: --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1
@@ -202,4 +204,3 @@ jobs:
       - name: Job summary
         if: always()
         run: python .github/scripts/ci_summary.py junit-docs.xml --title "Docs examples" --allow-skips
-
