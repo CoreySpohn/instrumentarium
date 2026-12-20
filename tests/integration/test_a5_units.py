@@ -265,12 +265,12 @@ def test_a_one_cell_disk_equals_the_planet_of_equal_node_flux(step_arcsec):
 @pytest.mark.parametrize("step_arcsec", [0.04, 0.12])
 def test_a_disk_with_the_detector_pixel_area_fails(step_arcsec):
     """The failing mutant of the disk: cells carry the detector pixel solid angle."""
-    original = image.disk_node_flux_density
+    original = image._disk_cells
 
-    def pixel_area(scene, sampling, grid, time_d):
-        cells = original(scene, sampling, grid, time_d)
+    def pixel_area(scene, nodes, grid, time_d, sources):
+        cells = original(scene, nodes, grid, time_d, sources)
         return cells * HEADER.pixar_sr / grid.cell_area("sr")
 
-    with mock.patch.object(image, "disk_node_flux_density", pixel_area):
+    with mock.patch.object(image, "_disk_cells", pixel_area):
         with pytest.raises(AssertionError):
             test_a_one_cell_disk_equals_the_planet_of_equal_node_flux(step_arcsec)

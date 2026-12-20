@@ -723,7 +723,6 @@ def nircam_instrument(
     ote_drift=None,
     si_drift=None,
     readout=None,
-    stop_oversample=4,
     sampling=None,
 ):
     """Build the NIRCam optics, detector and zero point for one band.
@@ -771,7 +770,6 @@ def nircam_instrument(
         si_drift: The same for the SI drift map, tilt free under the SI weight.
         readout: A chargedup readout law; ``CoaddedReadout`` when None. Its label is
             stamped on the zero point.
-        stop_oversample: Coverage sub-samples per axis when rasterizing the outline.
         sampling: The ``MaskSampling`` of the focal-plane mask; ``MaskSampling()``
             when None.
 
@@ -820,7 +818,7 @@ def nircam_instrument(
     pixel_scale = math.sqrt(abs(float(np.linalg.det(basis))))
     outline = lyot_outline(lyot_amplitude, diameter_m)
     renderer = GeometricStopRenderer.from_outline(
-        outline, pupil_grid, pupil_diameter_m=diameter_m, oversample=stop_oversample
+        outline, pupil_grid, pupil_diameter_m=diameter_m
     )
     # One probe evaluator on a one-pixel grid of the real basis: it states the static
     # clock and checks the sampling now; the science stage is appended per call.
