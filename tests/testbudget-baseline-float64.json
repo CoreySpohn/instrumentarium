@@ -9,7 +9,7 @@
   "tests/test_nircam.py": 834,
   "tests/test_nircam_band.py": 159,
   "tests/test_nircam_observation.py": 1288,
-  "tests/test_nircam_readout.py": 95,
+  "tests/test_nircam_readout.py": 100,
   "tests/test_nircam_relay.py": 314,
   "tests/test_package.py": 131,
   "tests/test_roman.py": 622,
@@ -26,13 +26,13 @@
   "tests/test_nircam.py": 2458,
   "tests/test_nircam_band.py": 418,
   "tests/test_nircam_observation.py": 6560,
-  "tests/test_nircam_readout.py": 285,
+  "tests/test_nircam_readout.py": 345,
   "tests/test_nircam_relay.py": 1293,
   "tests/test_package.py": 409,
   "tests/test_roman.py": 1626,
   "tests/test_roman_full.py": 1560,
   "tests/test_wavefront_prior.py": 547
  },
- "programs_total": 7847,
- "unique_programs": 4659
+ "programs_total": 7852,
+ "unique_programs": 4663
 }

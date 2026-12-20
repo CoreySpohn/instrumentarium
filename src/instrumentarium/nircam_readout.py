@@ -113,7 +113,8 @@ class ReadNoiseCalibration:
         read_pattern: READPATT name.
         n_groups: Number of groups per integration.
         product_level: Pipeline product used for calibration.
-        provenance: Program, observation, exposures and estimator version.
+        provenance: Program, observation, exposures, input units, PHOTMJSR
+            and estimator version.
     """
 
     offsets: ReadOffsets
@@ -176,9 +177,26 @@ def nircam_offset_detector(
     )
 
 
+def _dn_scale(exposure):
+    """Return the divisor that converts the SCI header unit to DN/s."""
+    unit = exposure.get("bunit", "DN/s")
+    if unit == "DN/s":
+        return 1.0
+    if unit != "MJy/sr":
+        raise ValueError(f"unsupported BUNIT {unit!r}, expected DN/s or MJy/sr")
+    try:
+        scale = float(exposure.get("photmjsr"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("MJy/sr requires a numeric PHOTMJSR") from exc
+    if not 0 < scale < np.inf:
+        raise ValueError("PHOTMJSR must be finite and positive")
+    return scale
+
+
 def _pairs(exposures, shape):
     """Yield finite pair planes in DN units, dropping unpaired integrations."""
     for index, exposure in enumerate(exposures):
+        scale = _dn_scale(exposure)
         sci, dq, read, poisson = (
             np.asarray(exposure[key])
             for key in ("sci", "dq", "var_rnoise", "var_poisson")
@@ -198,10 +216,15 @@ def _pairs(exposures, shape):
                 valid &= np.isfinite(plane[pair]).all(axis=0)
             if not valid.any():
                 continue
-            (a, b), r, p = (
+            science, r, p = (
                 np.where(valid, plane[pair], 0).astype(np.float64)
                 for plane in (sci, read, poisson)
             )
+            if scale != 1:
+                science /= scale
+                r /= scale**2
+                p /= scale**2
+            a, b = science
             rate = np.maximum(a, 0) + np.maximum(b, 0)
             yield index, start, valid, a - b, rate, r.sum(0), p.sum(0)
 
@@ -217,7 +240,7 @@ def _median_variance(intercept, slope, mean_rate, count):
 
 
 def _line_variances(rows, columns, row_error, column_error):
-    """Remove median noise and the independent scatter in the parity contrast."""
+    """Remove the pair's common level, median noise and parity sampling error."""
     row_use = np.isfinite(rows)
     even = np.arange(len(columns)) % 2 == 0
     groups = [np.isfinite(columns) & parity for parity in (even, ~even)]
@@ -252,16 +275,18 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
         for index, start, valid, delta, rate, read, poisson in _pairs(
             exposures, subarray.shape
         ):
-            valid &= ~exclude
-            if not valid.any():
+            offset_mask = valid & ~exclude
+            if not offset_mask.any():
                 continue
             key = (index, start)
             if iteration == 0:
-                rows = _medians(delta, valid, fast)
-                columns = _medians(delta - np.expand_dims(rows, fast), valid, slow)
-                counts = [valid.sum(axis) for axis in (fast, slow)]
+                rows = _medians(delta, offset_mask, fast)
+                columns = _medians(
+                    delta - np.expand_dims(rows, fast), offset_mask, slow
+                )
+                counts = [offset_mask.sum(axis) for axis in (fast, slow)]
                 means = [
-                    np.where(valid, rate, 0).sum(axis) / np.maximum(n, 1)
+                    np.where(offset_mask, rate, 0).sum(axis) / np.maximum(n, 1)
                     for axis, n in zip((fast, slow), counts, strict=True)
                 ]
                 lines[key] = (rows, columns, counts, means)
@@ -269,6 +294,8 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
             residual = (
                 delta - np.expand_dims(rows, fast) - np.expand_dims(columns, slow)
             )
+            # An empty offset line has no median to subtract from its source pixels.
+            valid &= np.isfinite(residual)
             if iteration == 0:
                 # A single jump must not set the clipping scale for the first fit.
                 sigma = np.median(np.abs(residual[valid])) / NormalDist().inv_cdf(0.75)
@@ -277,16 +304,15 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
             keep = valid & (np.abs(residual) <= clip_sigma * sigma)
             y = residual[keep] ** 2
             if iteration:
-                # Undo the in-sample loss 2 Cov(pixel, median) - Var(median).
-                # For unequal Gaussian widths the median's linearization is
-                # sqrt(pi/2) * sum(sign(pixel)) / sum(1/sigma), so brighter
-                # pixels lose more covariance than fainter ones.
+                # Subtract median noise everywhere. Only pixels used in the
+                # median have covariance sigma / sum(1/sigma) with it.
                 indices = np.nonzero(keep)
+                in_sample_sigma = np.where(offset_mask[keep], sigma[keep], 0)
                 for axis, n, mean in zip((fast, slow), counts, means, strict=True):
                     line = indices[1 - axis]
-                    density = np.where(valid, 1 / sigma, 0).sum(axis)
+                    density = np.where(offset_mask, 1 / sigma, 0).sum(axis)
                     error = _median_variance(intercept, slope, mean, n)
-                    y += 2 * sigma[keep] / density[line] - error[line]
+                    y += 2 * in_sample_sigma / density[line] - error[line]
             # QR preserves both least-squares problems without stacking a cube
             # of all retained pixels or squaring the design condition number.
             design = np.column_stack(
@@ -323,31 +349,44 @@ def estimate_read_offsets(
     """Estimate per-integration noise from adjacent disjoint calints pairs.
 
     This host-side NumPy data reduction is not differentiable. Pairing restarts
-    at each exposure. The static scene cancels in differences, while each
-    nonnegative SCI contributes separately to the white variance predictor.
+    at each exposure. Bright-source photon noise can dominate the offset
+    medians, so they omit the source mask. The static scene cancels in pair
+    differences, and the high source rates constrain the Poisson term.
+    Both the rate and pipeline-plane fits therefore use all usable pixels
+    with both offsets measured, including the source. Each nonnegative SCI
+    contributes separately to the white variance predictor.
+    Within each pair, row medians absorb the frame offset. Row scatter is
+    centered, column scatter is centered separately for each parity and
+    the alternating amplitude is a contrast of those two parity means.
     The first clip uses the median absolute residual. Subsequent fits clip
-    against the fitted white law and correct the squared residuals for fitting
-    the medians on the same pixels. A negative slope or rank-deficient rate
+    against the fitted white law and correct for median noise and covariance
+    with pixels used in the medians. A negative slope or rank-deficient rate
     fit is refit at zero slope. Pipeline scales are unconstrained diagnostics.
 
     Args:
-        exposures: Sequence of dictionaries with (nints, ny, nx) arrays sci
-            (DN/s), dq (integer flags), var_rnoise and var_poisson (DN**2/s**2).
+        exposures: Sequence of dictionaries with (nints, ny, nx) arrays sci,
+            dq (integer flags), var_rnoise and var_poisson. Missing unit
+            metadata defaults to DN/s for SCI and (DN/s)**2 for variances.
+            For SCI header ``bunit="MJy/sr"``, a finite positive ``photmjsr``
+            divides SCI and its square divides both variance planes. Explicit
+            ``"DN/s"`` needs no conversion. Other units raise ValueError.
             Optional ``programme``, ``observation`` and ``exposure`` identifiers supply
             provenance. Missing exposure IDs use zero-based sequence indices.
+            Varying unit metadata is listed in used exposure order.
         gain_e_per_dn: Electrons per data number.
         subarray: Native window defining the read direction.
         read_pattern: Name of the common NIRCam read pattern.
         n_groups: Number of groups per ramp.
-        exclude: Boolean source mask (ny, nx) omitted from calibration.
+        exclude: Boolean source mask (ny, nx) omitted only from offset medians.
         iterations: Number of clipped white fits, including the initial fit.
         clip_sigma: Maximum absolute standardized residual for white fits.
 
     Returns:
         Calibration and diagnostics in pair order. Row and column medians and
         the signed alternating amplitude are differences in DN/s in readout
-        order. Empty lines have zero count and NaN median. Pair indices give
-        the exposure and first integration, both zero-based.
+        order. Pixel counts refer to the offset sample. Empty lines have
+        zero count and NaN median. Pair indices give the exposure and first
+        integration, both zero-based.
     """
     if not 0 < gain_e_per_dn < np.inf:
         raise ValueError("gain_e_per_dn must be finite and positive")
@@ -391,10 +430,13 @@ def estimate_read_offsets(
         )
         for field in ("programme", "observation")
     }
+    for field, default in (("bunit", "DN/s"), ("photmjsr", "unknown")):
+        values = [str(exposures[i].get(field, default)) for i in used]
+        metadata[field] = values[0] if len(set(values)) == 1 else ",".join(values)
     provenance = (
         *metadata.items(),
         ("exposures", ",".join(str(exposures[i].get("exposure", i)) for i in used)),
-        ("estimator", "calints-pair-medians-v1"),
+        ("estimator", "calints-pair-medians-v3"),
     )
     # Both integrations contribute an intercept and an offset draw. The rate
     # predictor and pipeline planes already include both integrations.
@@ -418,7 +460,7 @@ def estimate_read_offsets(
 
 @eqx.filter_jit
 def _whiten_pair(detector, plan, valid, residual, rate):
-    """Use the single-integration whitener on a unit-normalized contrast."""
+    """Whiten the normalized contrast and a constant at the same covariance."""
     # Band-integrated rates only. The nominal F444W wavelength labels the
     # single plane and plays no part in the noise model.
     bands = (ox.Band(4440, 4440),)
@@ -433,13 +475,13 @@ def _whiten_pair(detector, plan, valid, residual, rate):
         built_at=detector.built_at,
         bands=bands,
     )
-    return detector.whiten(contrast, residual[None], rates)[0], detector.status(
-        contrast, rates
-    )
+    data = detector.whiten(contrast, residual[None], rates)[0]
+    constant = detector.whiten(contrast, jnp.ones_like(residual[None]), rates)[0]
+    return data, constant, detector.status(contrast, rates)
 
 
 def _validate_half(exposures, calibration, center, radial_bins):
-    """Accumulate held-out statistics without estimating any held-out offsets."""
+    """Profile one frame level per held-out pair at fixed noise calibration."""
     detector = nircam_offset_detector(calibration)
     subarray = calibration.subarray
     gain = calibration.gain_e_per_dn
@@ -450,13 +492,15 @@ def _validate_half(exposures, calibration, center, radial_bins):
     y, x = np.indices(subarray.shape)
     radius = np.hypot(x - center[0], y - center[1])
     chi2 = np.zeros(len(radial_bins) - 1)
-    dof = np.zeros_like(chi2, dtype=int)
+    dof = np.zeros_like(chi2)
+    total_dof = 0
+    frame_offsets = []
     rows, columns = [], []
     fast = subarray.fast_axis % 2
     for _, _, valid, delta, rate, _, _ in _pairs(exposures, subarray.shape):
         # Var((a-b)/sqrt(2)) is the single-integration covariance at
         # the mean of the two clipped rates, since the white law is affine.
-        whitened, status = _whiten_pair(
+        whitened, constant, status = _whiten_pair(
             detector,
             plan,
             jnp.asarray(valid),
@@ -465,8 +509,17 @@ def _validate_half(exposures, calibration, center, radial_bins):
         )
         if int(status):
             raise ValueError(f"invalid pair covariance, detector status {int(status)}")
-        z = np.asarray(whitened)
-        dof += np.histogram(radius[valid], bins=radial_bins)[0]
+        # In whitened coordinates GLS is projection onto W 1. The diagonal
+        # of the residual projector apportions the lost degree across bins.
+        data = np.asarray(whitened)
+        template = np.asarray(constant)
+        norm2 = np.sum(template**2)
+        level = np.sum(template * data) / norm2
+        frame_offsets.append(float(level * np.sqrt(2)))
+        z = data - level * template
+        total_dof += int(valid.sum()) - 1
+        leverage = template[valid] ** 2 / norm2
+        dof += np.histogram(radius[valid], bins=radial_bins, weights=1 - leverage)[0]
         chi2 += np.histogram(radius[valid], bins=radial_bins, weights=z[valid] ** 2)[0]
         for axis, values in ((fast, rows), (1 - fast, columns)):
             n = valid.sum(axis)
@@ -478,6 +531,8 @@ def _validate_half(exposures, calibration, center, radial_bins):
             float(c / n) if n else None for c, n in zip(chi2, dof, strict=True)
         ],
         "dof": dof.tolist(),
+        "total_dof": total_dof,
+        "frame_offsets_e_per_s": frame_offsets,
         "row_mean_variance": float(np.var(rows, ddof=1)),
         "column_mean_variance": float(np.var(columns, ddof=1)),
     }
@@ -498,10 +553,15 @@ def validate_read_offsets(
             mask. Validation includes all usable pixels, even inside that mask.
 
     Returns:
-        A JSON-ready report keyed by the training parity. Each held-out pair
-        contributes one degree of freedom per usable pixel. Empty bins report
-        null. Row and column means are multiplied by the square root of their
-        usable count, so both reference variances are one.
+        A JSON-ready report keyed by the training parity. Each held-out
+        difference has one constant fitted by generalized least squares
+        using the same mask and whitener. ``frame_offsets_e_per_s`` gives
+        those first-minus-second levels in pair order. ``total_dof`` counts
+        all usable pixels less one per pair, including pixels outside the
+        bins. Each radial ``dof`` subtracts that bin's share of the squared
+        normalized whitened constant. Bins with no residual degrees of
+        freedom report null chi2/dof. Row and column means of the profiled
+        residuals are scaled by the square root of their usable count.
     """
     edges = np.asarray(radial_bins, dtype=np.float64)
     if (
