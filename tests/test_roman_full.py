@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from hwoutils.leaves import canonical
 from hwoutils.numerics import eps
+from hwoutils.testing import ulps
 from jax.test_util import check_grads
 
 from instrumentarium import roman_full
@@ -69,6 +70,43 @@ def test_compile_records_beams_and_unique_taps():
     assert plan.taps == ("focus", "relay", "pupil2", "pupil2#2")
     assert len(plan.beams) == len(_steps())
     assert plan.beams[4].dx == plan.beams[0].dx
+
+
+def test_odd_grid_rejected():
+    """Fails if either entry point accepts an odd propagation grid."""
+    with pytest.raises(ValueError, match="even"):
+        compile_train([], lam_m=LAM, n=N - 1, beam_diameter_m=D, pupil_diam_pix=DPIX)
+    with pytest.raises(ValueError, match="even"):
+        RomanFull({}, (), N - 1, LAM, DPIX, D / DPIX)
+
+
+def test_masks_on_matching_fft_grid():
+    """Fails if the mask or field shifts by half a grid at an FFT boundary.
+
+    With matching Fourier samples, each mask acts pointwise. Allow one row
+    length per axis of each of the four matrix Fourier transforms.
+    """
+    n, diameter = 8, 4.0
+    dx = D / diameter
+    steps = [
+        ("multiply", "field"),
+        ("hlc_fpm", "hlc", "spot", dx),
+        ("spc_fpm", "spc", dx, n),
+    ]
+    plan = compile_train(
+        steps, lam_m=LAM, n=n, beam_diameter_m=D, pupil_diam_pix=diameter
+    )
+    y, x = np.indices((n, n))
+    field = (x + 1j * y) / n
+    spot = (x == 3) & (y == 5)
+    hlc = np.where(spot, 0.2j, 1.0)
+    spc = np.where(x < y, 1.0, 0.5)
+    arrays = {"field": field, "hlc": hlc, "spot": spot, "spc": spc}
+    model = RomanFull(arrays, plan.program, n, LAM, diameter, dx)
+    actual = eqx.filter_jit(lambda m: m()["end"])(model)
+    np.testing.assert_allclose(
+        actual, field * hlc * spc, rtol=0, atol=float(ulps(8 * n, np.abs(actual).max()))
+    )
 
 
 def test_run_conserves_energy_and_returns_taps():

@@ -653,6 +653,54 @@ def _train_digest(optics_parts):
     return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
+def _wavefront(modes, weight, xy_m, drift):
+    """Project the modes and optional drift under the same nominal pupil weight."""
+    basis = tilt_free_basis(modes, weight, xy_m)
+    colouring = None if drift is None else tilt_free_colouring(drift, weight, xy_m)
+    return basis, colouring
+
+
+def _detector(header, pixel_scale, detector_shape, readout):
+    """Build the charge response and readout from the detector calibration."""
+    ipc = InterpixelCapacitance.from_kernel(header.coupling_kernel())
+    return IntegratingDetector(
+        pixel_scale_arcsec=pixel_scale,
+        shape=tuple(detector_shape),
+        qe=1.0,
+        response=ChargeResponse(header.diffusion_sigma_um),
+        pixel_pitch_um=(header.pixel_pitch_um, header.pixel_pitch_um),
+        ipc=ipc,
+        gain_e_per_dn=header.gain_e_per_dn,
+        readout=CoaddedReadout() if readout is None else readout,
+        read_noise_e_rms=header.read_noise_e_rms,
+        dark_current_e_per_pixel_s=header.dark_current_e_per_pixel_s,
+    )
+
+
+def _zero_point(optics, detector, header, band, nodes, weights):
+    """Calibrate the nominal optical train at the band quadrature nodes."""
+    nominal = optics.nominal_state()
+    r_k = np.asarray(
+        optics.reference_node_fractions(nodes_nm=nodes, state=nominal),
+        dtype=np.float64,
+    )
+    return ZeroPoint.build(
+        band=band,
+        aperture=ReferenceAperture("infinite", None, None, optics.name),
+        nodes_nm=jnp.asarray(nodes),
+        weights_nm=jnp.asarray(weights),
+        response=optics.response_at(jnp.asarray(nodes)),
+        reference_node_fractions=r_k,
+        pixel_solid_angle_sr=header.pixar_sr,
+        photmjsr=header.photmjsr,
+        gain=detector.gain_e_per_dn,
+        data_unit=header.bunit,
+        provenance=tuple((str(k), str(v)) for k, v in header.provenance),
+        path=optics.path,
+        readout=detector.readout.label,
+    )
+
+
 def nircam_instrument(
     inputs,
     band,
@@ -817,9 +865,8 @@ def nircam_instrument(
     # Piston, tip and tilt belong to the pointing gauge. Truncating their
     # planes at the disk edge would create spurious modes on a wider pupil.
     modes[:3] = 0
-    ote_basis = tilt_free_basis(modes[:n_ote_modes], ote_weight, xy_m)
-    ote_colouring = (
-        None if ote_drift is None else tilt_free_colouring(ote_drift, ote_weight, xy_m)
+    ote_basis, ote_colouring = _wavefront(
+        modes[:n_ote_modes], ote_weight, xy_m, ote_drift
     )
     support = (
         np.ones((npup, npup))
@@ -827,17 +874,13 @@ def nircam_instrument(
         else np.asarray(inputs.si_support, dtype=np.float64)
     )
     si_weight = np.asarray(lyot_amplitude, dtype=np.float64) * support
-    si_tilt_free = tilt_free_basis(modes[:n_si_modes], si_weight, xy_m)
-
-    si_colouring = (
-        None if si_drift is None else tilt_free_colouring(si_drift, si_weight, xy_m)
-    )
+    si_basis, si_colouring = _wavefront(modes[:n_si_modes], si_weight, xy_m, si_drift)
 
     train = _train_digest(
         (
             outline.digest,
             ote_basis.weight_digest,
-            si_tilt_free.weight_digest,
+            si_basis.weight_digest,
             tuple(nodes.tolist()),
             _RELAY_ENTRANCE_FROM_DETECTOR,
             round(clock, 12),
@@ -853,51 +896,19 @@ def nircam_instrument(
         path=train,
         placement_qualified=tuple(renderer.qualified),
         ote_weight_digest=ote_basis.weight_digest,
-        n_si_coeffs=int(si_tilt_free.B.shape[0]),
+        n_si_coeffs=int(si_basis.B.shape[0]),
         n_si_drift_coeffs=_drift_size(si_colouring),
         relay=relay,
         oversample=int(oversample),
         clock_rad=float(clock),
-        si_basis=si_tilt_free.B,
+        si_basis=si_basis.B,
         si_drift=si_colouring,
         throughput_nm=tuple(float(v) for v in throughput_nm),
         throughput_response=tuple(float(v) for v in response),
     )
 
-    ipc = InterpixelCapacitance.from_kernel(header.coupling_kernel())
-    detector = IntegratingDetector(
-        pixel_scale_arcsec=pixel_scale,
-        shape=tuple(detector_shape),
-        qe=1.0,
-        response=ChargeResponse(header.diffusion_sigma_um),
-        pixel_pitch_um=(header.pixel_pitch_um, header.pixel_pitch_um),
-        ipc=ipc,
-        gain_e_per_dn=header.gain_e_per_dn,
-        readout=CoaddedReadout() if readout is None else readout,
-        read_noise_e_rms=header.read_noise_e_rms,
-        dark_current_e_per_pixel_s=header.dark_current_e_per_pixel_s,
-    )
-
-    nominal = optics.nominal_state()
-    r_k = np.asarray(
-        optics.reference_node_fractions(nodes_nm=nodes, state=nominal),
-        dtype=np.float64,
-    )
-    zero_point = ZeroPoint.build(
-        band=band,
-        aperture=ReferenceAperture("infinite", None, None, name),
-        nodes_nm=jnp.asarray(nodes),
-        weights_nm=jnp.asarray(weights),
-        response=optics.response_at(jnp.asarray(nodes)),
-        reference_node_fractions=r_k,
-        pixel_solid_angle_sr=header.pixar_sr,
-        photmjsr=header.photmjsr,
-        gain=detector.gain_e_per_dn,
-        data_unit=header.bunit,
-        provenance=tuple((str(k), str(v)) for k, v in header.provenance),
-        path=train,
-        readout=detector.readout.label,
-    )
+    detector = _detector(header, pixel_scale, detector_shape, readout)
+    zero_point = _zero_point(optics, detector, header, band, nodes, weights)
     instrument = ox.Instrument(name, detector=detector, zero_points=(zero_point,))
     baseline = (
         None

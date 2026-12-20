@@ -29,6 +29,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, canonical, is_concrete
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.precision import like, precision_of
@@ -39,7 +40,6 @@ from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import array_leaf, optional_float_leaf, optional_leaf
 from physicaloptix.proper import proper_trim
-from physicaloptix.sources import point_source
 from physicaloptix.transforms import Fraunhofer, Fresnel
 
 _DM_MAGNIFICATION_RTOL = 1e-6  # tol: algorithm, 1 ppm of the tabulated pitch ratio
@@ -417,6 +417,14 @@ def dm_median_volts(volts, *, volt_quantum, live):
     return _live_median(quantized, live)
 
 
+def _roman_tilt(n, pupil_diam_pix, px, py):
+    """Separable column and row tilts about the integer pupil origin."""
+    u = (jnp.arange(n, dtype=px.dtype) - n // 2) / pupil_diam_pix
+    col = jnp.exp(1j * two_pi * px * u)
+    row = jnp.exp(1j * two_pi * py * u)
+    return row[:, None] * col[None, :]
+
+
 class RomanCompact(eqx.Module):
     """Monochromatic compact Roman coronagraph train on prescription grids.
 
@@ -548,15 +556,8 @@ class RomanCompact(eqx.Module):
         scale = self.lam0_nm / wl
         px = like(source_y_lod, field.data) * scale
         py = like(source_x_lod, field.data) * scale
-        field = point_source(field, position_lod=(px, py))
-        if self.n_small % 2 == 0:
-            # the tilt is referenced to half-pixel coordinates; restore the
-            # prescription's integer-centered reference (a constant phase)
-            field = Field(
-                data=field.data * jnp.exp(-1j * jnp.pi * dx * (px + py)),
-                grid=field.grid,
-                plane=field.plane,
-            )
+        tilt = _roman_tilt(self.n_small, self.pupil_diam_pix, px, py)
+        field = Field(field.data * tilt, field.grid, field.plane)
         stages["entrance"] = field.data * dx
         field = self._dm(field, self.dm1_surface_m, wl, self.dm1_wfe_m)
         stages["dm1"] = field.data * dx
@@ -637,44 +638,20 @@ class RomanCompact(eqx.Module):
         focal = PixelGrid.focal(
             m, dout, Frame(wl, self.primary_diameter_m, "circumscribed")
         )
-        flipped = fpm[::-1, ::-1]
-        if self.kind == "spc":
-            fwd = Fraunhofer(
-                field.grid,
-                focal,
-                plane_in=PlaneKind.PUPIL,
-                plane_out=PlaneKind.FOCAL,
-                on_undersampled="record",
-            )
-            at_mask = fwd.forward(field)
-            stages["fpm"] = self._mask_plane_record(at_mask, field.grid, dout)
-            masked = Field(
-                data=at_mask.data * flipped, grid=focal, plane=PlaneKind.FOCAL
-            )
-            back = Fraunhofer(
-                self._pupil_grid(int(self.pupil_diam_pix)),
-                focal,
-                plane_in=PlaneKind.PUPIL,
-                plane_out=PlaneKind.FOCAL,
-                on_undersampled="record",
-            )
-            return back.backward(masked)
-        clear = fpm[0, 0]
-        field = Field(data=field.data * clear, grid=field.grid, plane=field.plane)
-        mft = Fraunhofer(
-            field.grid,
-            focal,
-            plane_in=PlaneKind.PUPIL,
-            plane_out=PlaneKind.FOCAL,
-            on_undersampled="record",
-        )
-        at_mask = mft.forward(field)
+        hlc = self.kind == "hlc"
+        if hlc:
+            clear = fpm[0, 0]
+            field = Field(field.data * clear, field.grid, field.plane)
+            region = jnp.real(fpm) != jnp.real(clear)
+            fpm = jnp.where(region, fpm - 1.0, jnp.zeros((), dtype=fpm.dtype))
+
+        forward = Fraunhofer(field.grid, focal, on_undersampled="record")
+        at_mask = forward.forward(field)
         stages["fpm"] = self._mask_plane_record(at_mask, field.grid, dout)
-        region = jnp.real(fpm) != jnp.real(clear)
-        correction = jnp.where(region, fpm - 1.0, jnp.zeros((), dtype=fpm.dtype))[
-            ::-1, ::-1
-        ]
-        back = mft.backward(
-            Field(data=at_mask.data * correction, grid=focal, plane=PlaneKind.FOCAL)
-        )
-        return Field(data=field.data + back.data, grid=field.grid, plane=field.plane)
+        masked = Field(at_mask.data * fpm[::-1, ::-1], focal, PlaneKind.FOCAL)
+        if hlc:
+            correction = forward.backward(masked)
+            return Field(field.data + correction.data, field.grid, field.plane)
+
+        grid = self._pupil_grid(int(self.pupil_diam_pix))
+        return Fraunhofer(grid, focal, on_undersampled="record").backward(masked)

@@ -1,6 +1,7 @@
 """Analytic anchors for the Roman compact coronagraph train."""
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.numerics import eps
@@ -9,6 +10,7 @@ from physicaloptix.proper import proper_trim
 
 from instrumentarium.roman import (
     RomanCompact,
+    _roman_tilt,
     dm_median_volts,
     dm_strokes_from_volts,
     dm_surface,
@@ -775,3 +777,33 @@ def test_dm_median_volts_quantizes_then_takes_the_live_median():
 def test_dm_median_volts_rejects_a_live_mask_of_the_wrong_shape():
     with pytest.raises(ValueError, match="live"):
         dm_median_volts(np.zeros((4, 4)), volt_quantum=0.5, live=np.ones(4, bool))
+
+
+@pytest.mark.parametrize("n", [16, 15])
+def test_source_tilt_is_the_integer_centred_plane_wave(n):
+    """Fails if the tilt origin moves off n // 2 or the half-pixel phase returns.
+
+    Closed form exp(2 pi i (px (j - n//2) + py (i - n//2)) / D). For even n this
+    equals the earlier half-pixel-centred tilt times its constant phase
+    exp(-i pi (px + py) / D) (exact algebra); the tolerance is a few ulps of the
+    largest phase argument.
+    """
+    diam = 10.0
+    px, py = jnp.asarray(1.7), jnp.asarray(-0.6)
+    got = np.asarray(_roman_tilt(n, diam, px, py))
+    idx = np.arange(n) - n // 2
+    want = np.exp(
+        2j * np.pi * (float(px) * idx[None, :] + float(py) * idx[:, None]) / diam
+    )
+    phase_scale = 2 * np.pi * (abs(float(px)) + abs(float(py))) * n / diam
+    atol = 16 * eps(got.real.dtype) * (1.0 + phase_scale)
+    np.testing.assert_allclose(got, want, rtol=0, atol=atol)
+    if n % 2 == 0:
+        centred = np.arange(n) - (n - 1) / 2
+        legacy = np.exp(
+            2j
+            * np.pi
+            * (float(px) * centred[None, :] + float(py) * centred[:, None])
+            / diam
+        ) * np.exp(-1j * np.pi * (float(px) + float(py)) / diam)
+        np.testing.assert_allclose(got, legacy, rtol=0, atol=atol)

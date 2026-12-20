@@ -39,6 +39,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import nm2m
 from hwoutils.leaves import canonical, is_traced
 from hwoutils.precision import complex_of, float_dtype, like, precision_of
 from jaxtyping import Array, ArrayLike
@@ -46,7 +47,8 @@ from physicaloptix.elements import array_leaf, noll_zernike
 from physicaloptix.proper import (
     PilotBeam,
     ellipse_mask,
-    ffts,
+    fft_backward,
+    fft_forward,
     mft2,
     noll_z6,
     plan_lens,
@@ -58,7 +60,7 @@ from physicaloptix.proper import (
     szoom_weights,
 )
 
-from instrumentarium.roman import dm_surface
+from instrumentarium.roman import _roman_tilt, dm_surface
 
 __all__ = [
     "POLARIZATION_PAIRS",
@@ -160,7 +162,7 @@ class RomanFull(eqx.Module):
         arrays: Element arrays by key, centered; DM keys hold actuator heights in
             meters (positive into the DM) beside ``<key>_influence``.
         program: The compiled program.
-        n: PixelGrid size.
+        n: Even PixelGrid size.
         lam_m: Wavelength in meters.
         pupil_diam_pix: Entrance beam diameter in samples.
         final_dx_m: Sample spacing at the last plane.
@@ -172,6 +174,11 @@ class RomanFull(eqx.Module):
     lam_m: float = eqx.field(converter=float, static=True)
     pupil_diam_pix: float = eqx.field(converter=float, static=True)
     final_dx_m: float = eqx.field(converter=float, static=True)
+
+    def __check_init__(self):
+        """Require self-inverse half-grid shifts between corner and center layouts."""
+        if self.n % 2:
+            raise ValueError(f"grid size n={self.n} must be an even integer")
 
     def __call__(self, *, taps=()):
         """Run the train.
@@ -201,10 +208,13 @@ class RomanFull(eqx.Module):
                 a = a / jnp.sqrt(jnp.sum(jnp.abs(a) ** 2))
             elif kind == "dm":
                 a = self._dm(a, ins)
-            elif kind == "hlc_fpm":
-                a = shift_center(self._hlc_fpm(shift_center(a), ins))
-            elif kind == "spc_fpm":
-                a = shift_center(self._spc_fpm(shift_center(a), ins))
+            elif kind in ("hlc_fpm", "spc_fpm"):
+                pupil = shift_center(fft_backward(a))
+                if kind == "hlc_fpm":
+                    pupil = self._hlc_fpm(pupil, ins)
+                else:
+                    pupil = self._spc_fpm(pupil, ins)
+                a = fft_forward(shift_center(pupil))
         out["end"] = shift_center(a)
         return out
 
@@ -225,22 +235,22 @@ class RomanFull(eqx.Module):
         )
         return a * jnp.exp(2 * jnp.pi * 1j / self.lam_m * shift_center(2 * surface))
 
-    def _hlc_fpm(self, w, ins):
+    def _hlc_fpm(self, pupil, ins):
+        """Apply the Babinet correction between centered pupil fields."""
         _, fpm_key, mask_key, sampling = ins
         fpm = self.arrays[fpm_key]
-        w0 = ffts(w, 1) * fpm[0, 0]
-        wf = mft2(w0, sampling, self.pupil_diam_pix, fpm.shape[0], -1)
+        incident = pupil * fpm[0, 0]
+        wf = mft2(incident, sampling, self.pupil_diam_pix, fpm.shape[0], -1)
         wf = wf * (self.arrays[mask_key] * (fpm - 1))
-        wf = mft2(wf, sampling, self.pupil_diam_pix, self.n, +1)
-        return ffts(w0 + wf, -1)
+        return incident + mft2(wf, sampling, self.pupil_diam_pix, self.n, +1)
 
-    def _spc_fpm(self, w, ins):
+    def _spc_fpm(self, pupil, ins):
+        """Apply the shaped-pupil mask between centered pupil fields."""
         _, fpm_key, sampling, n_mft = ins
         fpm = self.arrays[fpm_key]
-        w0 = proper_trim(ffts(w, 1), n_mft)
-        w0 = mft2(w0, sampling, self.pupil_diam_pix, fpm.shape[1], -1) * fpm
-        w0 = mft2(w0, sampling, self.pupil_diam_pix, self.n, +1)
-        return ffts(w0, -1)
+        trimmed = proper_trim(pupil, n_mft)
+        wf = mft2(trimmed, sampling, self.pupil_diam_pix, fpm.shape[1], -1)
+        return mft2(wf * fpm, sampling, self.pupil_diam_pix, self.n, +1)
 
 
 def source_tilt(n, pupil_diam_pix, source_x_lod, source_y_lod, lam0_m, lam_m):
@@ -267,8 +277,7 @@ def source_tilt(n, pupil_diam_pix, source_x_lod, source_y_lod, lam0_m, lam_m):
     lam0_m, lam_m = like(lam0_m, pupil_diam_pix), like(lam_m, pupil_diam_pix)
     xt = like(source_y_lod, pupil_diam_pix) * lam0_m / lam_m
     yt = like(source_x_lod, pupil_diam_pix) * lam0_m / lam_m
-    x = (jnp.arange(n, dtype=pupil_diam_pix.dtype) - n // 2) / (pupil_diam_pix / 2.0)
-    return jnp.exp(1j * jnp.pi * (xt * x[None, :] + yt * x[:, None]))
+    return _roman_tilt(n, pupil_diam_pix, xt, yt)
 
 
 def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):
@@ -306,34 +315,49 @@ def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):
     return (w @ field @ w.T) / like(mag, field)
 
 
-def _table_at(coeffs, lams, lam_m):
-    """Linear interpolation of ``coeffs[..., nlam, :]`` over wavelength in one step."""
-    k = int(np.clip(np.searchsorted(lams, lam_m, side="right") - 1, 0, lams.size - 2))
-    slope = (coeffs[k + 1] - coeffs[k]) / (lams[k + 1] - lams[k])
-    return slope * (lam_m - lams[k]) + coeffs[k]
-
-
-def _polab(zamp_array, zpha_array, lam_m, pupil_diam_pix, condition):
-    dir_out = 0 if abs(condition) == 1 else 1
-    dir_in = 0 if condition < 0 else 1
-    nlam = zamp_array.shape[2]
-    if nlam == 6:
-        lams = (np.arange(6) * 100 + 450) * 1.0e-9
-    else:
-        lams = (np.arange(11) * 50 + 450) * 1.0e-9
-    if not lams[0] <= lam_m <= lams[-1]:
-        raise ValueError(f"wavelength {lam_m} m is outside the polarization table")
-    zamp = _table_at(np.asarray(zamp_array)[dir_out, dir_in], lams, lam_m)
-    zpha = _table_at(np.asarray(zpha_array)[dir_out, dir_in], lams, lam_m)
+def _polarization_basis(pupil_diam_pix):
+    """Noll 2 through 22 sampled once on the common polarization grid."""
     n = round(pupil_diam_pix * 1.1)
     n = (n // 2) * 2
     x = (np.arange(n) - n // 2) / (pupil_diam_pix / 2.0)
     xx, yy = np.meshgrid(x, x)
     rho, theta = np.hypot(xx, yy), np.arctan2(yy, xx)
-    basis = np.stack([noll_zernike(j, rho, theta) for j in range(2, 23)])
-    amp = zamp[0] + np.einsum("i,ijk->jk", zamp[1:], basis)
-    pha = np.einsum("i,ijk->jk", zpha[1:], basis)
-    return amp, pha
+    return np.stack([noll_zernike(j, rho, theta) for j in range(2, 23)])
+
+
+def _polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, conditions):
+    """Evaluate amplitude and phase in the requested polarization pair order."""
+    if zamp.shape[2] == 6:
+        lams = (np.arange(6) * 100 + 450) * nm2m
+    else:
+        lams = (np.arange(11) * 50 + 450) * nm2m
+    if not lams[0] <= lam_m <= lams[-1]:
+        raise ValueError(f"wavelength {lam_m} m is outside the polarization table")
+
+    pairs = np.asarray(conditions, dtype=int)
+    dir_out = np.abs(pairs) - 1
+    dir_in = (pairs > 0).astype(int)
+    k = min(np.searchsorted(lams, lam_m, side="right") - 1, lams.size - 2)
+
+    def coefficients(table):
+        """Interpolate the selected pairs at the common wavelength.
+
+        Args:
+            table: Coefficients indexed by output, input, wavelength and mode.
+
+        Returns:
+            One row of coefficients per requested pair.
+        """
+        rows = np.asarray(table)[dir_out, dir_in]
+        slope = (rows[:, k + 1] - rows[:, k]) / (lams[k + 1] - lams[k])
+        return rows[:, k] + slope * (lam_m - lams[k])
+
+    amp = coefficients(zamp)
+    pha = coefficients(zpha)
+    basis = _polarization_basis(pupil_diam_pix)
+    amplitude = amp[:, 0, None, None] + np.einsum("pi,iyx->pyx", amp[:, 1:], basis)
+    phase = np.einsum("pi,iyx->pyx", pha[:, 1:], basis)
+    return amplitude, phase
 
 
 def polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, condition):
@@ -358,14 +382,13 @@ def polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, condition):
     Raises:
         ValueError: For another condition or a wavelength outside the table.
     """
-    if condition in (-2, -1, 1, 2):
-        return _polab(zamp, zpha, lam_m, pupil_diam_pix, condition)
     if condition == 10:
-        maps = [_polab(zamp, zpha, lam_m, pupil_diam_pix, c) for c in (-1, 1, -2, 2)]
-        amp = (maps[0][0] + maps[1][0] + maps[2][0] + maps[3][0]) / 4
-        pha = (maps[0][1] + maps[1][1] + maps[2][1] + maps[3][1]) / 4
-        return amp, pha
-    raise ValueError(f"unsupported polarization condition {condition}")
+        amp, pha = _polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, (-1, 1, -2, 2))
+        return amp.mean(axis=0), pha.mean(axis=0)
+    if condition not in POLARIZATION_PAIRS:
+        raise ValueError(f"unsupported polarization condition {condition}")
+    amp, pha = _polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, (condition,))
+    return amp[0], pha[0]
 
 
 def polarization_pair_maps(zamp, zpha, lam_m, pupil_diam_pix) -> tuple[Array, Array]:
@@ -387,13 +410,9 @@ def polarization_pair_maps(zamp, zpha, lam_m, pupil_diam_pix) -> tuple[Array, Ar
     Raises:
         ValueError: For a wavelength outside the table.
     """
-    maps = [
-        _polab(zamp, zpha, lam_m, pupil_diam_pix, cond) for cond in POLARIZATION_PAIRS
-    ]
+    amp, pha = _polarization_maps(zamp, zpha, lam_m, pupil_diam_pix, POLARIZATION_PAIRS)
     dtype = float_dtype()
-    amps = jnp.asarray(np.stack([amp for amp, _ in maps]), dtype=dtype)
-    phas = jnp.asarray(np.stack([pha for _, pha in maps]), dtype=dtype)
-    return amps, phas
+    return jnp.asarray(amp, dtype=dtype), jnp.asarray(pha, dtype=dtype)
 
 
 def unpolarized_intensity(

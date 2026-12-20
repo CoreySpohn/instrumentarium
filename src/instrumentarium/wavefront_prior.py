@@ -89,22 +89,20 @@ def map_agreement(candidate_nm, reference_nm, support):
 def _zernike_modes(pupil_amplitude, noll, diameter_samples=None):
     """Noll modes (unit rms, nanometers per unit coefficient) on the pupil array.
 
-    The modes are constructed once on a concrete pupil grid.
     The default STPSF disk spans the first and last pixel centers unless
     ``diameter_samples`` (the disk diameter in pixels) is given.
     """
     if isinstance(pupil_amplitude, jax.core.Tracer):
         raise TypeError("Zernike modes require a concrete pupil_amplitude")
-    npup = np.asarray(pupil_amplitude).shape[0]
+    npup = np.shape(pupil_amplitude)[0]
     grid = PixelGrid.pupil(npup)
     if diameter_samples is None:
         diameter = _stpsf_disk_diameter(npup)
     else:
         diameter = diameter_samples / npup
-    # The optics builder returns JAX arrays even when the geometry is concrete.
     with jax.ensure_compile_time_eval():
         stack = zernike_basis(grid, max(noll), rms_nm=1.0, diameter=diameter).B
-    return np.asarray(stack, float)[[j - 1 for j in noll]]
+        return jnp.take(stack, np.asarray(noll) - 1, axis=0)
 
 
 class AlignmentTerm(eqx.Module):
@@ -146,7 +144,7 @@ class AlignmentTerm(eqx.Module):
         Raises:
             TypeError: The pupil is a JAX tracer.
         """
-        return jnp.asarray(_zernike_modes(pupil_amplitude, self.noll))
+        return _zernike_modes(pupil_amplitude, self.noll)
 
     def log_prob(self, coeffs_nm):
         """Log density of the leaves (normalized Gaussian, mean zero).
@@ -480,7 +478,7 @@ def build_si_mode_prior(
         A ``SiModePrior`` and a dictionary of its calibration settings.
     """
     noll = tuple(noll)
-    modes = _zernike_modes(pupil_amplitude, noll, diameter_samples)
+    modes = np.asarray(_zernike_modes(pupil_amplitude, noll, diameter_samples), float)
     index = np.flatnonzero(np.any(modes != 0, axis=0).ravel())
     q, _ = np.linalg.qr(modes.reshape(len(noll), -1)[:, index].T)
     sigma_nm = si_sigmas_nm(si_table, noll, floor_nm)
