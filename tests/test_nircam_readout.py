@@ -1,0 +1,310 @@
+"""Synthetic native calints and independent checks of NIRCam read timing."""
+
+import json
+from dataclasses import replace
+from statistics import NormalDist
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optixstuff as ox
+import pytest
+from chargedup import RampReadout, ReadOffsets
+from hwoutils.provenance import build_stamps
+from hwoutils.testing import ulps
+from test_error_budget_registry import READOUT_CELLS, register
+
+from instrumentarium import (
+    NIRCAM_READ_PATTERNS,
+    NRCALONG_F444W_HEADER,
+    SUB320A335R,
+    ReadNoiseCalibration,
+    estimate_read_offsets,
+    nircam_offset_detector,
+    ramp_readout,
+    validate_read_offsets,
+)
+
+DECISIONS = {
+    cell: register(f"readout {cell}", tails=2, level=1e-4 / len(READOUT_CELLS))
+    for cell in READOUT_CELLS
+}
+GAIN = 2.5
+FLOOR = 0.9
+SLOPE = 0.005
+SCALES = (1.5, 0.8)
+RMS = (0.55, 0.44, 0.23)
+LEVELS = (20.0, 220.0)
+CENTER = (23, 19)
+WINDOW = replace(SUB320A335R, name="synthetic", shape=(48, 64))
+NY, NX = WINDOW.shape
+Y, X = np.indices(WINDOW.shape)
+EXCLUDE = np.hypot(X - CENTER[0], Y - CENTER[1]) < 6
+SETTINGS = dict(
+    gain_e_per_dn=GAIN,
+    subarray=WINDOW,
+    read_pattern="MEDIUM8",
+    n_groups=5,
+    exclude=EXCLUDE,
+)
+
+
+def _sigma(name):
+    return NormalDist().inv_cdf(1 - DECISIONS[name].tail_level)
+
+
+def test_subarray_and_group_timing():
+    """Fails if drops are counted after the last group or included in averaging."""
+    window = SUB320A335R
+    assert (window.name, window.detector) == ("SUB320A335R", "NRCALONG")
+    assert window.origin == (492, 1502) and window.shape == (320, 320)
+    assert window.fast_axis == -1 and window.n_outputs == 1
+    assert not window.has_reference_pixels and window.frame_time_s == 1.06904
+    for pattern, skipped in (("MEDIUM8", 2), ("DEEP8", 12)):
+        assert NIRCAM_READ_PATTERNS[pattern] == (8, skipped)
+        ramp = ramp_readout(pattern, 5, window)
+        assert isinstance(ramp, RampReadout)
+        assert ramp.n_frames_per_group == 8
+        # Four spacings between five group centers, plus one group of reads
+        # to go from reset to the last frame. Integer frame counts are exact.
+        effective = (5 - 1) * (8 + skipped)
+        assert ramp.frames_per_ramp == effective + 8
+        plan = ox.FramePlan(ramp.frames_per_ramp * window.frame_time_s, 1)
+        rates = ox.Rates((ox.Band(4440, 4440),), "electron", planet=jnp.ones(1))
+        mean, _ = ramp.charge_moments(rates, plan, dark=0, cic=0, excess=1)
+        expected = effective * 1.06904
+        # One cast, a division by the ramp length and a multiplication.
+        assert abs(mean.item() - expected) <= ulps(3, mean[0])
+
+
+def _synthetic(pairs, rms=RMS):
+    """Independent draws in DN/s with two scene levels for a resolved slope."""
+    rng = np.random.default_rng(0)
+    exposures = []
+    n = 2 * pairs + 1
+    for i in range(4):
+        rate = rng.choice(LEVELS, WINDOW.shape)
+        rate[EXCLUDE] = 500
+        read = np.full((n, NY, NX), FLOOR / SCALES[0])
+        poisson = np.broadcast_to(rate * SLOPE / SCALES[1], read.shape)
+        sci = rate + rng.normal(size=read.shape) * np.sqrt(FLOOR + SLOPE * rate)
+        sci += rng.normal(size=(n, NY, 1)) * rms[0]
+        sci += rng.normal(size=(n, 1, NX)) * rms[1]
+        sci += rng.normal(size=(n, 1, 1)) * rms[2] * (-1) ** X
+        dq = np.zeros_like(sci, dtype=np.uint32)
+        dq[::2, 0, 0] = 1
+        dq[1::2, 0, 1:3] = (2, 4)
+        dq[:, 1, 0] = 8
+        sci[dq & 7 != 0] = 1e6
+        read[1::2, 2, 0] = np.nan
+        sci[::2, 3, 0] = np.inf
+        sci[-1] = 1e6
+        exposures.append(
+            dict(
+                sci=sci,
+                dq=dq,
+                var_rnoise=read,
+                var_poisson=poisson,
+                programme="synthetic",
+                observation="trial",
+                exposure=str(i),
+            )
+        )
+    return exposures
+
+
+def test_recovery_and_orientation():
+    """Fails for a lost pair factor, parity, gain power, DQ bit or transposed axis.
+
+    Sample variances have standard error v sqrt(2/df) including median
+    scatter pi v_white/(2 n). The parity contrast averages NX column errors.
+    With two equally likely rate levels the white fit is the line through
+    two sample variances. Propagate their independent errors into slope and
+    intercept, allowing the fitted lines one degree each per pair.
+    """
+    exposures = _synthetic(24)
+    # One unflagged jump must be clipped, even on the first white fit.
+    exposures[0]["sci"][0, 4, 4] += 1e6
+    cal, diag = estimate_read_offsets(exposures, **SETTINGS)
+    assert dict(cal.provenance)["exposures"] == "0,1,2,3"
+    count = 4 * 24
+    pixels = int((~EXCLUDE).sum() - 5)
+    np.testing.assert_array_equal(diag["pixel_counts"], np.full(count, pixels))
+    low, high = LEVELS
+    white = FLOOR + SLOPE * np.array(LEVELS)
+    median = np.pi * white.mean() / 2
+    row, column, alt = np.square(RMS)
+    col_total = column + median / NY
+    for name, rms, truth, total, df in (
+        ("row", cal.offsets.row_rms, row, row + median / NX, count * (NY - 1)),
+        ("column", cal.offsets.column_rms, column, col_total, count * (NX - 2)),
+        ("alternating", cal.offsets.alternating_rms, alt, alt + col_total / NX, count),
+    ):
+        assert abs((float(rms) / GAIN) ** 2 - truth) < _sigma(name) * total * np.sqrt(
+            2 / df
+        )
+    se_low, se_high = white * np.sqrt(4 / (count * (pixels - NY - NX)))
+    floor_se = np.hypot(high * se_low, low * se_high) / (high - low)
+    slope_se = np.hypot(se_low, se_high) / (high - low)
+    for name, measured, expected, se in (
+        ("floor", cal.variance_floor / GAIN**2, FLOOR, floor_se),
+        ("slope", cal.variance_slope / GAIN, SLOPE, slope_se),
+        ("rnoise", cal.rnoise_scale, SCALES[0], floor_se * SCALES[0] / FLOOR),
+        ("poisson", cal.poisson_scale, SCALES[1], slope_se * SCALES[1] / SLOPE),
+    ):
+        assert abs(measured - expected) < _sigma(name) * se, name
+
+    # Poison the excluded disk. Changing its content and the storage axes
+    # must preserve every signed pair estimate exactly.
+    for exp in exposures:
+        exp["sci"][::2, EXCLUDE] = 1e6
+        for key in ("sci", "dq", "var_rnoise", "var_poisson"):
+            exp[key] = exp[key].swapaxes(1, 2)
+    swapped = replace(WINDOW, shape=(NX, NY), fast_axis=0)
+    other, transposed = estimate_read_offsets(
+        exposures, **(SETTINGS | dict(subarray=swapped, exclude=EXCLUDE.T))
+    )
+    assert other.offsets.fast_axis == 0
+    for name in diag:
+        np.testing.assert_array_equal(diag[name], transposed[name])
+    # The fit reorders pixels in each QR reduction.
+    for field in ("variance_floor", "variance_slope", "rnoise_scale", "poisson_scale"):
+        value = getattr(cal, field)
+        assert abs(getattr(other, field) - value) <= ulps(NY * NX, value)
+    for field in ("row_rms", "column_rms", "alternating_rms"):
+        value = getattr(cal.offsets, field)
+        assert abs(getattr(other.offsets, field) - value) <= ulps(NY * NX, value)
+
+
+def test_missing_lines_preserve_parity():
+    """Fails if an empty column shifts the even/odd origin or changes its sign."""
+    exposure = _synthetic(1)[0]
+    exposure["dq"][0, 0, :] = 1
+    exposure["dq"][1, :, 0] = 4
+    _, diag = estimate_read_offsets([exposure], **SETTINGS)
+    assert diag["row_counts"][0, 0] == diag["column_counts"][0, 0] == 0
+    assert np.isnan(diag["row"][0, 0]) and np.isnan(diag["column"][0, 0])
+    columns = diag["column"][0]
+    # Exact contrast using original column numbers after masking column zero.
+    expected = (columns[2::2].mean() - columns[1::2].mean()) / 2
+    assert diag["alternating"][0] == expected
+
+
+@pytest.mark.slow(
+    reason="512 independent parity contrasts to resolve median sampling bias"
+)
+def test_zero_offsets():
+    """Fails if median or parity sampling noise is reported as read noise.
+
+    At zero signal in the offset modes, the scatter is the median error
+    alone. Use the brightest retained white level and shortest lines as an
+    upper bound on that variance, then its chi-square standard error over
+    the independent lines (one parity contrast per pair).
+    """
+    count = 512
+    cal, diag = estimate_read_offsets(_synthetic(count // 4, (0, 0, 0)), **SETTINGS)
+    median = np.pi * (FLOOR + SLOPE * max(LEVELS)) / 2
+    row = median / diag["row_counts"].min()
+    col = median / diag["column_counts"].min()
+    for name, rms, variance, df in (
+        ("zero row", cal.offsets.row_rms, row, count * (NY - 1)),
+        ("zero column", cal.offsets.column_rms, col, count * (NX - 2)),
+        ("zero alternating", cal.offsets.alternating_rms, col / NX, count),
+    ):
+        assert (float(rms) / GAIN) ** 2 < _sigma(name) * variance * np.sqrt(2 / df)
+
+
+def test_held_out_whitening():
+    """Fails if fitting sees the held half or whitening loses column noise.
+
+    The variance ratio has fractional standard error sqrt(2/n_test + 2/n_fit)
+    from independent halves. Each line supplies one normalized mean. Each
+    annulus uses its retained pixel count and the smaller training scene
+    level sample. A missing column contribution adds at least
+    (NY - 5) * column_variance / max_white outside the disk.
+    """
+    exposures = _synthetic(16)
+    seen = []
+
+    def fit(train, **kwargs):
+        seen.append([exp["exposure"] for exp in train])
+        return estimate_read_offsets(train, **kwargs)
+
+    options = dict(center=CENTER, radial_bins=[0, 12, 80, 90], **SETTINGS)
+    report = validate_read_offsets(exposures, fit, **options)
+    assert seen == [["0", "2"], ["1", "3"]]
+    json.dumps(report, allow_nan=False)
+
+    def rows_only(train, **kwargs):
+        cal, _ = estimate_read_offsets(train, **kwargs)
+        return replace(cal, offsets=ReadOffsets(cal.offsets.row_rms, 0))
+
+    control = validate_read_offsets(exposures, rows_only, **options)
+    pairs = 2 * 16
+    for fold in ("even", "odd"):
+        case = report[f"train_{fold}"]
+        assert sum(case["dof"]) == pairs * (NY * NX - 5)
+        assert case["chi2_per_dof"][-1] is None
+        for axis, size in (("row", NY), ("column", NX)):
+            band = _sigma(f"{fold} {axis}") * np.sqrt(4 / (pairs * (size - 2)))
+            assert abs(case[f"{axis}_mean_variance"] - 1) < band
+        fit_count = pairs * ((~EXCLUDE).sum() - 5 - NY - NX) / 2
+        for i, region in enumerate(("inner", "outer")):
+            band = _sigma(f"{fold} {region}") * np.sqrt(
+                2 / case["dof"][i] + 2 / fit_count
+            )
+            assert abs(case["chi2_per_dof"][i] - 1) < band
+        excess = (NY - 5) * RMS[1] ** 2 / (FLOOR + SLOPE * 500)
+        lower = (1 + excess) * (
+            1 - _sigma(f"{fold} control") * np.sqrt(4 / (pairs * NX))
+        )
+        assert control[f"train_{fold}"]["column_mean_variance"] > lower > 2
+
+
+def test_detector_covariance():
+    """Fails if calibration stamps, parity or covariance units change at the seam.
+
+    Build the dense shared-pixel covariance independently and compare it
+    with the detector's marginal variance and mode projections. Allow one
+    rounding per term of the mode product and the four diagonal terms.
+    """
+    subarray = replace(WINDOW, shape=(3, 4))
+    cal = ReadNoiseCalibration(
+        ReadOffsets(*RMS), FLOOR, SLOPE, *SCALES, GAIN, subarray, "DEEP8", 4
+    )
+    detector = nircam_offset_detector(cal)
+    assert detector.readout_pattern == "DEEP8" and detector.product_level == "calints"
+    assert detector.shape == subarray.shape
+    plan = ox.RampPlan(20 * subarray.frame_time_s, 4, 2)
+    rate = jnp.arange(12, dtype=detector.variance_floor.dtype).reshape(1, 3, 4)
+    band = ox.Band(4440, 4440)
+    rates = ox.Rates((band,), "electron", planet=rate)
+    _, marginal = detector.mean_and_variance(rates, plan)
+    row, col = np.indices(subarray.shape).reshape(2, -1)
+    expected = (
+        np.diag(FLOOR + SLOPE * np.asarray(rate).ravel())
+        + RMS[0] ** 2 * (row[:, None] == row)
+        + RMS[1] ** 2 * (col[:, None] == col)
+        + RMS[2] ** 2 * (-1) ** (col[:, None] + col)
+    ) / 2
+    modes = jax.vmap(detector.offsets.project)(jnp.eye(12).reshape(12, 3, 4))
+    actual = np.asarray(modes @ modes.T) / 2
+    np.fill_diagonal(actual, np.asarray(marginal).ravel())
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=float(ulps(12, marginal.max()))
+    )
+    header = NRCALONG_F444W_HEADER
+    point = ox.ZeroPoint.build(
+        band=band,
+        aperture=ox.ReferenceAperture("infinite", None, None, "nircam"),
+        nodes_nm=jnp.array([4440.0]),
+        weights_nm=jnp.ones(1),
+        response=jnp.ones(1),
+        reference_node_fractions=jnp.ones(1),
+        pixel_solid_angle_sr=header.pixar_sr,
+        photmjsr=header.photmjsr,
+        gain=GAIN,
+        data_unit=header.bunit,
+    )
+    stamps = build_stamps(zero_point_conversion=point.conversion_digest())
+    assert set(stamps) <= set(detector.built_at)

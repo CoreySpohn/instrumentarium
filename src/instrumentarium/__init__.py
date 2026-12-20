@@ -1,6 +1,5 @@
 """NIRCam and Roman Coronagraph optical-path models built on physicaloptix."""
 
-from instrumentarium import nircam_noise as nircam_noise
 from instrumentarium.nircam import (
     MaskSampling,
     NIRCamBand,
@@ -17,6 +16,16 @@ from instrumentarium.nircam_observation import (
     lyot_outline,
     nircam_instrument,
 )
+from instrumentarium.nircam_readout import (
+    NIRCAM_READ_PATTERNS,
+    SUB320A335R,
+    NIRCamSubarray,
+    ReadNoiseCalibration,
+    estimate_read_offsets,
+    nircam_offset_detector,
+    ramp_readout,
+    validate_read_offsets,
+)
 from instrumentarium.roman import RomanCompact
 from instrumentarium.roman_full import RomanFull, compile_train
 from instrumentarium.wavefront_prior import (
@@ -31,7 +40,9 @@ from instrumentarium.wavefront_prior import (
 )
 
 __all__ = [
+    "NIRCAM_READ_PATTERNS",
     "NRCALONG_F444W_HEADER",
+    "SUB320A335R",
     "AlignmentTerm",
     "LagModelRecord",
     "MaskSampling",
@@ -40,6 +51,8 @@ __all__ = [
     "NIRCamInputs",
     "NIRCamInstrument",
     "NIRCamOptics",
+    "NIRCamSubarray",
+    "ReadNoiseCalibration",
     "RomanCompact",
     "RomanFull",
     "SiModePrior",
@@ -48,10 +61,14 @@ __all__ = [
     "build_nircam",
     "build_si_mode_prior",
     "compile_train",
+    "estimate_read_offsets",
     "field_term_opd_nm",
     "lyot_outline",
     "map_agreement",
     "mask_plane_field",
     "nircam_instrument",
+    "nircam_offset_detector",
+    "ramp_readout",
     "si_sigmas_nm",
+    "validate_read_offsets",
 ]

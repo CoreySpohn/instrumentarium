@@ -14,21 +14,22 @@ from pathlib import Path
 import pytest
 
 TOTAL_LEVEL = 1e-3
-DRAW_SHAPE = (3, 4)
-DRAW_STATISTICS = (
-    *(("row", i) for i in range(DRAW_SHAPE[0])),
-    *(("column", j) for j in range(DRAW_SHAPE[1])),
-    *(("pixel", i, j) for i in range(DRAW_SHAPE[0]) for j in range(DRAW_SHAPE[1])),
-)
-MOMENT_CHANGES = ("none", "no slope", "no row", "no column")
-MOMENT_SIGNALS = (0.01, 1.0, 100.0)
-MOMENT_OFFSETS = (None, 3.0)
-MOMENT_CELLS = tuple(
-    (changes, signal, offset, statistic)
-    for changes in MOMENT_CHANGES
-    for signal in MOMENT_SIGNALS
-    for offset in MOMENT_OFFSETS
-    for statistic in ("mean", "variance")
+READOUT_CELLS = (
+    "row",
+    "column",
+    "alternating",
+    "floor",
+    "slope",
+    "rnoise",
+    "poisson",
+    "zero row",
+    "zero column",
+    "zero alternating",
+    *(
+        f"{fold} {stat}"
+        for fold in ("even", "odd")
+        for stat in ("row", "column", "inner", "outer", "control")
+    ),
 )
 
 
@@ -57,11 +58,8 @@ class Allocation:
 
 # Keys also describe the literal parts of each registration in the test sources.
 ALLOCATIONS = {
-    "N4 draw {}": Allocation(
-        tuple(f"N4 draw {cell}" for cell in DRAW_STATISTICS), 2, 1e-4
-    ),
-    "N4 moment {}": Allocation(
-        tuple(f"N4 moment {cell}" for cell in MOMENT_CELLS), 2, 1e-4
+    "readout {}": Allocation(
+        tuple(f"readout {cell}" for cell in READOUT_CELLS), 2, 1e-4
     ),
 }
 UNSPENT_LEVEL = TOTAL_LEVEL - fsum(row.level for row in ALLOCATIONS.values())
@@ -87,11 +85,11 @@ def test_stochastic_error_budget():
 
 def test_register_validates_each_request():
     """A misspelled generated name or changed per-cell budget must fail."""
-    name = f"N4 draw {DRAW_STATISTICS[0]}"
-    level = 1e-4 / len(DRAW_STATISTICS)
+    name = f"readout {READOUT_CELLS[0]}"
+    level = 1e-4 / len(READOUT_CELLS)
     assert register(name, tails=2, level=level).tail_level == level / 2
     with pytest.raises(ValueError, match="unknown"):
-        register("N4 draw unknown", tails=2, level=level)
+        register("readout unknown", tails=2, level=level)
     with pytest.raises(ValueError, match="mismatched"):
         register(name, tails=1, level=level)
     with pytest.raises(ValueError, match="mismatched"):
@@ -141,14 +139,7 @@ def test_registry_matches_test_sources():
     assert used == {name for row in ALLOCATIONS.values() for name in row.names}
 
 
-_SHARED_TABLES = {
-    "DRAW_SHAPE",
-    "DRAW_STATISTICS",
-    "MOMENT_CELLS",
-    "MOMENT_CHANGES",
-    "MOMENT_OFFSETS",
-    "MOMENT_SIGNALS",
-}
+_SHARED_TABLES = {"READOUT_CELLS"}
 
 
 def _is_register(func):
