@@ -56,7 +56,9 @@ jobs:
       - name: Quick tier with warnings as errors
         run: |
           status=0
-          for file in tests/test_*.py tests/validation/test_*.py tests/benchmark/test_*.py; do
+          for file in tests/test_*.py tests/integration/test_*.py tests/benchmark/test_*.py; do
+            # An unmatched pattern stays literal; skip it rather than pass it to pytest.
+            [ -e "$file" ] || continue
             result=0
             pytest "$file" -m "not slow" -q -p no:cacheprovider --timeout=300 || result=$?
             # A file containing only slow tests has no selected cases.
@@ -92,7 +94,9 @@ jobs:
       - name: Quick tier
         run: |
           status=0
-          for file in tests/test_*.py tests/validation/test_*.py tests/benchmark/test_*.py; do
+          for file in tests/test_*.py tests/integration/test_*.py tests/benchmark/test_*.py; do
+            # An unmatched pattern stays literal; skip it rather than pass it to pytest.
+            [ -e "$file" ] || continue
             result=0
             pytest "$file" -m "not slow" -q -p no:cacheprovider --timeout=300 || result=$?
             # A file containing only slow tests has no selected cases.
