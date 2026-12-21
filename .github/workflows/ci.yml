@@ -90,7 +90,7 @@ jobs:
           echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           # One resolve, so pinned siblings satisfy the package floors.
-          uv pip install --python .venv/bin/python -e ".[test]" --override .github/sibling-pins.txt ruff==0.17.3 deptry ty==0.0.96
+          uv pip install --python .venv/bin/python -e ".[test]" --override .github/sibling-pins.txt jax==0.12.1 jaxlib==0.12.1 ruff==0.17.3 deptry ty==0.0.96
 
       - name: Lint and formatting
         run: |
@@ -184,7 +184,7 @@ jobs:
           uv venv .venv --python 3.12
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           # One resolve, so pinned siblings satisfy the package floors.
-          uv pip install --python .venv/bin/python -e ".[docs,test]" --override .github/sibling-pins.txt
+          uv pip install --python .venv/bin/python -e ".[docs,test]" --override .github/sibling-pins.txt jax==0.12.1 jaxlib==0.12.1
 
       # Every Python fence in README.md and docs runs as a test. A block that cannot run on a
       # runner carries the info string `python notest` and a one-line reason above it.
