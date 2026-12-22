@@ -262,10 +262,13 @@ class SlopeNoise(eqx.Module):
             shape (planes, pieces, y, x). A plane is an integration, or the whole
             exposure if the file holds the average of its integrations. A pixel without
             a slope counts as unbroken, because its charge still reaches its neighbors.
-        read_variance_e2: Variance of the read noise of one group, (y, x).
+        read_variance_e2: Variance of the read noise of one group in the file, (y, x).
+        read_variance_scale: Factor on that variance, which the choice of weights by the
+            pipeline does not know.
         dark_e_per_s: Dark current that the pipeline subtracted, (y, x).
-        offsets_e_per_s: Standard deviations, in the slope of one integration, of the
-            offsets of a row, of a column and of the alternating pattern. Or None.
+        offsets_e_per_s: Standard deviations, in the slope of one unbroken ramp of a
+            faint pixel, of the offsets of a row, of a column and of the alternating
+            pattern. Or None.
         group_time_s: Time from one group to the next.
         photon_factors: Photon variance of a slope times the group time, over the rate,
             by groups in the piece and by power of the weights, (n_groups + 1, 6).
@@ -279,6 +282,7 @@ class SlopeNoise(eqx.Module):
 
     pieces: Array
     read_variance_e2: Array
+    read_variance_scale: Array
     dark_e_per_s: Array
     offsets_e_per_s: Array | None
     group_time_s: Array
@@ -305,6 +309,14 @@ class SlopeNoise(eqx.Module):
         pixel carries the weights of that pixel to its neighbors. Beside a star that
         saturates this overstates the variance of an aperture by about 1 percent.
 
+        An offset shifts every pixel of its line in one group and is drawn anew in the
+        next. So a slope with other weights than those of a faint, unbroken ramp takes
+        up more of it: 2 times the standard deviation after a jump in the middle. The
+        part that such pixels do not share with the faint ones is in their own noise.
+        The variance of each pixel is exact, and so is its covariance with every faint
+        pixel that lost nothing. Two pixels of a line that both lost groups, or are both
+        bright, share more than is said here.
+
         Args:
             detector: The detector that the frame was read with. A fit may have moved
                 its values.
@@ -313,9 +325,7 @@ class SlopeNoise(eqx.Module):
             plan: The plan of the exposure.
             one_set_of_offsets: Describe the offsets of all integrations by those of
                 their average. The score of a law costs as the square of the number of
-                sets. The variance of each pixel stays exact, and so does its covariance
-                with every pixel that lost nothing. The covariance of two pixels of a
-                line that both lost integrations is off by a fraction of the offset.
+                sets. What is exact above stays exact.
 
         Returns:
             Variances of shape (1, y, x) in electrons squared, the first with the margin
@@ -344,20 +354,22 @@ class SlopeNoise(eqx.Module):
         planes = _normalized(jnp.sum(cubes, axis=1), axis=0)
         share = planes[:, None] * _normalized(weight, axis=1)
         photon = jnp.sum(share**2 * self.photon_factors[m, power], axis=(0, 1))
-        after = jnp.sum(share**2 * self.read_factors[m, power], axis=(0, 1)) * read
+        spread = jnp.sum(share**2 * self.read_factors[m, power], axis=(0, 1))
 
         window = _window(detector)
-        after = after[window] * groups**2
+        after = self.read_variance_scale * (read * spread)[window] * groups**2
         offsets = None
         if self.offsets_e_per_s is not None:
             widths, weights = self.offsets_e_per_s * time_s, planes[:, *window]
+            shared = jnp.sum(weights**2, axis=0)
             if one_set_of_offsets or len(planes) == 1:
-                # Weights that add up to one overlap with even weights by exactly 1 / I.
-                even = 1 / plan.n_frames
-                if len(planes) > 1:
-                    extra = jnp.sum(weights**2, axis=0) - even
-                    after = after + extra * jnp.sum(widths**2)
-                widths, weights = widths * jnp.sqrt(even), None
+                shared, weights = 1 / plan.n_frames, None
+            # Any weights that give a slope overlap with the even ones by the square of
+            # the even ones. What a pixel takes up beyond that is its own.
+            own = spread[window] / self.read_factors[-1, 0]
+            after = after + (own - shared) * jnp.sum(widths**2)
+            if weights is None:
+                widths = widths * jnp.sqrt(shared)
             offsets = ReadOffsets(
                 *widths[:, None], weights=None if weights is None else weights[None]
             )
@@ -398,6 +410,7 @@ def read_nircam_frame(
     target: str,
     instrument: str,
     offsets: ReadNoiseCalibration | None = None,
+    read_variance_scale: ArrayLike = 1.0,
     dark_e_per_s: ArrayLike = 0.0,
     pointing_offset_mas: ArrayLike = (0.0, 0.0),
     settings: Iterable[str] = (),
@@ -420,6 +433,10 @@ def read_nircam_frame(
         instrument: Name of the instrument in the observatory.
         offsets: Read offsets from ``estimate_read_offsets``, for this read pattern and
             number of groups. None leaves them out.
+        read_variance_scale: Factor on VAR_RNOISE. The pipeline takes that from
+            differences of two frames, in which the offsets of the lines count too. So
+            with ``offsets`` give the ``rnoise_scale`` of the same calibration, or the
+            offsets are in the noise twice.
         dark_e_per_s: Dark current that the pipeline subtracted, a scalar or a map of
             the subarray. Its photon noise stays in the frame.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
@@ -436,7 +453,7 @@ def read_nircam_frame(
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
     step = n_frames + int(header["GROUPGAP"])
-    if not np.isclose(group_time_s, step * frame_time_s, rtol=1e-3):
+    if not np.isclose(group_time_s, step * frame_time_s, rtol=1e-3, atol=0):
         raise ValueError(f"TGROUP is {group_time_s} s and not {step} frames")
     plan = FramePlan(
         (n_groups - 1) * group_time_s + n_frames * frame_time_s, n_integrations
@@ -495,6 +512,7 @@ def read_nircam_frame(
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
         read_variance_e2=as_float_leaf(_cut(read, detector)),
+        read_variance_scale=as_float_leaf(read_variance_scale),
         dark_e_per_s=as_float_leaf(_cut(dark, detector)),
         offsets_e_per_s=None if offsets is None else _widths(offsets, header, detector),
         group_time_s=as_float_leaf(group_time_s),
@@ -549,6 +567,7 @@ def _widths(calibration, header, detector):
     offsets = calibration.offsets
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:
         raise ValueError("offsets need rows along the last axis")
+    # Measured in counts that were divided by the flat, whose mean is in the new gain.
     widths = jnp.stack([offsets.row_rms, offsets.column_rms, offsets.alternating_rms])
     return widths * detector.hardware.gain_e_per_dn / calibration.gain_e_per_dn
 

@@ -69,6 +69,43 @@ energy = replace(out.intensity().integrated(), quantity="stellar_flux_fraction")
 pixels = integrate_detector_pixels(energy, resolved["detector_oversample"])
 ```
 
+## NIRCam frames and their noise
+
+{mod}`instrumentarium.nircam_frames` turns a slope image of the JWST pipeline into
+electrons, with the detector that a camera reads and the noise that a fit needs.
+
+```python notest
+from instrumentarium import NRCALONG_F444W_HEADER, SUB320A335R
+from instrumentarium.nircam_frames import (
+    nircam_detector,
+    nircam_zero_point,
+    open_nircam_file,
+    read_nircam_frame,
+)
+
+detector = nircam_detector(
+    NRCALONG_F444W_HEADER, SUB320A335R, flat=flat, origin_yx=(95, 118), shape=(110, 110)
+)
+exposure, frame, noise = read_nircam_frame(
+    *open_nircam_file("roll1_calints.fits"),
+    detector,
+    identity="roll 1",
+    target="science star",
+    instrument="F444W",
+    offsets=read_noise,  # from estimate_read_offsets
+)
+grid_noise = noise(detector, charge_e, exposure.plan)
+```
+
+- `charge_e` is the light at which the photon noise is held, for example that of the last
+  fit: electrons per pixel before the coupling, as `detector.gather` returns them.
+- Prefer files with one plane per integration (`rateints`, `calints`). There the two
+  variances of the file say exactly which groups each pixel lost to jumps and saturation.
+- The variances of the file are not the noise. The pipeline gives the photon noise of other
+  weights than those of its slopes, taken from the data. In unbroken ramps they are off by
+  up to 14 percent, and by up to a factor of two where an integration is lost.
+- The gain, the flat and the dark current are not in the file. The caller gives them.
+
 ## Frames and the y inversion
 
 - The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,

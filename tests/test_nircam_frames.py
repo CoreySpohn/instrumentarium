@@ -116,16 +116,13 @@ def draw_ramps(rng, repeats, light, *, offsets=None):
     groups = np.array(apply_kernel(jnp.asarray(groups), kernel))
     groups += rng.normal(size=groups.shape) * READ_E
     if offsets is not None:
-        row, column, alternating = (
-            rng.normal(size=(repeats, N_INTS, *size)) * width
-            for size, width in zip(
-                ((SHAPE[0], 1), (1, SHAPE[1]), (1, 1)), offsets, strict=True
-            )
-        )
+        # An offset is new in every group. This makes its slope as wide as asked.
+        in_a_group = GROUP_TIME_S * np.sqrt((N_GROUPS**3 - N_GROUPS) / 12)
         signs = 1 - 2 * (np.arange(SHAPE[1]) % 2)
-        drift = row + column + alternating * signs
-        times = np.arange(N_GROUPS)[:, None, None] * GROUP_TIME_S
-        groups += drift[:, :, None] * times
+        lines = (((SHAPE[0], 1), 1), ((1, SHAPE[1]), 1), ((1, 1), signs))
+        for width, (size, pattern) in zip(offsets, lines, strict=True):
+            drawn = rng.normal(size=(repeats, N_INTS, N_GROUPS, *size))
+            groups += drawn * pattern * width * in_a_group
     return groups / GAIN
 
 
@@ -217,8 +214,10 @@ def one_file(flags, **options):
 
 
 def offsets_calibration():
+    """The offsets as they are measured, in counts divided by the flat."""
+    widths = np.array(OFFSETS_E_PER_S) / flat_map().mean()
     return ReadNoiseCalibration(
-        RateOffsets(*OFFSETS_E_PER_S), 1, 0, 1, 1, GAIN, SUBARRAY, "SHALLOW4", N_GROUPS
+        RateOffsets(*widths), 1, 0, 1, 1, GAIN, SUBARRAY, "SHALLOW4", N_GROUPS
     )
 
 
@@ -447,6 +446,16 @@ def test_offsets_are_those_of_a_coadd():
     expected = coadd.log_prob((frame.data - mean) / TIME_S)
     expected -= mean.size * np.log(TIME_S)
     np.testing.assert_allclose(score.log_prob, expected, rtol=1e-7)
+
+    # Without light the weights are even. A jump in the middle of 8 groups makes the
+    # offsets of that integration (8^3 - 8) / 2 / (4^3 - 4) times as large in variance.
+    y, x = (a - o for a, o in zip((5, 5), ORIGIN, strict=True))
+    quiet = dataclasses.replace(noise, offsets_e_per_s=None)
+    more = noise(detector, 0 * charge, exposure.plan).after
+    more = (more - quiet(detector, 0 * charge, exposure.plan).after)[0, y, x]
+    h = weights[:, y, x] / weights[:, y, x].sum()
+    expected = h[0] ** 2 * (504 / 120 - 1) * (row * TIME_S) ** 2
+    assert abs(more / expected - 1) < 1e-5
 
     # One set for all integrations keeps each variance and each covariance with a pixel
     # that lost nothing.
