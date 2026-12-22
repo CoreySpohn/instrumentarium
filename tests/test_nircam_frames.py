@@ -53,7 +53,6 @@ N_GROUPS, N_FRAMES, GAP, N_INTS = 8, 4, 1, 3
 FRAME_TIME_S = SUBARRAY.frame_time_s
 GROUP_TIME_S = (N_FRAMES + GAP) * FRAME_TIME_S
 TIME_S = N_INTS * ((N_GROUPS - 1) * GROUP_TIME_S + N_FRAMES * FRAME_TIME_S)
-READ_E = 9.4 / np.sqrt(N_FRAMES)
 UNUSABLE, SATURATED, JUMP = 1, 2, 4
 HEADER = {
     "NGROUPS": N_GROUPS,
@@ -82,6 +81,12 @@ def flat_map():
     return 1.03 * (1 + 0.04 * np.sin(1.7 * x + 0.9 * y))
 
 
+def read_map():
+    """Read noise of a group in electrons. It varies by 10 percent between pixels."""
+    y, x = np.indices(SHAPE)
+    return 9.4 / np.sqrt(N_FRAMES) * (1 + 0.1 * np.sin(2.3 * x + 1.1 * y**2))
+
+
 def light_map():
     """Electrons/s of light in each pixel, before the flat: a spot on a background."""
     y, x = np.indices(SHAPE)
@@ -94,6 +99,7 @@ def flag_map():
     flags[:, 5:, 8, 8] = SATURATED
     flags[:, 3:, 8, 7] = SATURATED
     flags[0, 4, 5, 5] = JUMP  # one integration of three
+    flags[1, 3, 4, 12] = JUMP  # a faint pixel with 9 percent more read noise
     flags[1, 2, 10, 4:9] = JUMP
     flags[0, 3, 11, 9] = flags[0, 6, 11, 9] = JUMP
     flags[2, :, 6, 11] = SATURATED  # one integration without a slope
@@ -122,7 +128,7 @@ def draw_ramps(rng, repeats, light, *, offsets=None):
             level += rng.poisson(collected, level.shape)
             groups[:, :, g] += level / N_FRAMES
     groups = np.array(apply_kernel(jnp.asarray(groups), kernel))
-    groups += rng.normal(size=groups.shape) * READ_E
+    groups += rng.normal(size=groups.shape) * read_map()
     if offsets is not None:
         # An offset is new in every group. This makes its slope as wide as asked.
         in_a_group = GROUP_TIME_S * np.sqrt((N_GROUPS**3 - N_GROUPS) / 12)
@@ -168,9 +174,9 @@ def fit_ramps(groups, flags, *, old_weights=False):
         for k, pattern in enumerate(patterns):
             at = which == k
             for a, b in pieces_of(pattern):
-                y, m = good[:, i, at, a:b], b - a
+                y, m, noise = good[:, i, at, a:b], b - a, read_map()[at]
                 signal = np.maximum((y[..., -1] - y[..., 0]) * GAIN, 0)
-                ratio = signal / np.sqrt(READ_E**2 + signal)
+                ratio = signal / np.sqrt(noise**2 + signal)
                 power = np.select(
                     [ratio < limit for limit in (5, 10, 20, 50, 100)],
                     [0, 0.4, 1, 3, 6],
@@ -179,7 +185,7 @@ def fit_ramps(groups, flags, *, old_weights=False):
                 x = np.arange(m) - (m - 1) / 2
                 w = np.abs(x) ** power[..., None]
                 slope = np.sum(w * x * y, -1) / np.sum(w * x * x, -1) / GROUP_TIME_S
-                read = 12 * (READ_E / GAIN / GROUP_TIME_S) ** 2 / (m**3 - m)
+                read = 12 * (noise / GAIN / GROUP_TIME_S) ** 2 / (m**3 - m)
                 photons = median[:, at] / (GROUP_TIME_S * GAIN * (m - 1))
                 weight = 1 / (read + photons) if old_weights else 1 / read
                 top[:, i, at] += slope * weight
@@ -306,7 +312,7 @@ def test_scatter_of_sampled_ramps_is_the_noise():
     check("mean", 1 + pulls * np.sqrt(2 / len(data)))
     variance = data.var(0, ddof=1).ravel() / np.diag(covariance)
     lossy = damaged().ravel()
-    assert lossy.sum() == 13
+    assert lossy.sum() == 14
     check("whole", variance[~lossy])
     check("lossy", variance[lossy])
     rows, columns = np.indices(WINDOW)
@@ -323,7 +329,7 @@ def test_scatter_of_sampled_ramps_is_the_noise():
         check(cell, totals / np.sum(weights @ covariance * weights, axis=1))
 
 
-def weights_by_hand(flags, rate, old_weights):
+def weights_by_hand(flags, rate, noise, old_weights):
     """Weights of an average slope on each electron, by read, and its read variance."""
     step = N_FRAMES + GAP
     parts, shares = [], []
@@ -332,13 +338,13 @@ def weights_by_hand(flags, rate, old_weights):
         for a, b in pieces_of(flags[i]):
             m = b - a
             signal = rate * GROUP_TIME_S * (m - 1)
-            ratio = signal / np.sqrt(READ_E**2 + signal)
+            ratio = signal / np.sqrt(noise**2 + signal)
             power = (0, 0.4, 1, 3, 6, 10)[int(np.sum(ratio >= [5, 10, 20, 50, 100]))]
             x = np.arange(m) - (m - 1) / 2
             w = np.abs(x) ** power * x
             share = m**3 - m
             if old_weights:
-                share = 1 / (12 * READ_E**2 / share + signal / (m - 1) ** 2)
+                share = 1 / (12 * noise**2 / share + signal / (m - 1) ** 2)
             slope[i, a:b] += share * w / (w @ x)
             total += share
         parts.append(slope / max(total, 1e-300))
@@ -348,7 +354,7 @@ def weights_by_hand(flags, rate, old_weights):
     for g in range(N_GROUPS):
         for read in range(N_FRAMES):
             electrons[:, : g * step + read + 1] += groups[:, g, None] / N_FRAMES
-    return electrons.ravel(), np.sum(groups**2) * READ_E**2
+    return electrons.ravel(), np.sum(groups**2) * noise**2
 
 
 @pytest.mark.parametrize("version", ["2.0.1", "3.0.0"])
@@ -371,7 +377,7 @@ def test_covariance_of_coupled_slopes(version):
     seen = np.asarray(apply_kernel(jnp.asarray(rate), kernel))
     weights, read_noise = zip(
         *(
-            weights_by_hand(flags[:, :, y, x], seen[y, x], old)
+            weights_by_hand(flags[:, :, y, x], seen[y, x], read_map()[y, x], old)
             for y, x in np.ndindex(SHAPE)
         ),
         strict=True,
@@ -397,9 +403,9 @@ def test_average_of_the_pipeline():
     """Fails if a file with one plane is read as if it held one integration.
 
     Its slopes are those of the average made here. A pixel that lost nothing has the
-    same noise. In the others the likeliest loss is guessed: for a jump, a lost
-    integration and saturation it is the right one. Two losses at once are not guessed,
-    and there the variance is off by up to a third.
+    same noise. In the others the likeliest loss is guessed, against the read noise of
+    the array. Here that puts the variance off by 18 percent at most, and by a third
+    where one integration is lost and the others saturate.
     """
     detector, flags = detector_of(), flag_map()
     options = dict(offsets=offsets_calibration())
@@ -417,10 +423,8 @@ def test_average_of_the_pipeline():
     clean = ~damaged()
     # A guess reaches the neighbors through the square of the coupling.
     np.testing.assert_allclose(ratio[clean], 1, rtol=1e-4)
-    # Another jump in every integration, a jump and saturation, a loss and saturation.
-    limits = {(9, 9): 0.15, (9, 6): 0.15, (7, 8): 0.35}
     for y, x in np.argwhere(~clean):
-        limit = limits.get((y + ORIGIN[0], x + ORIGIN[1]), 0.01)
+        limit = 0.35 if (y + ORIGIN[0], x + ORIGIN[1]) == (7, 8) else 0.2
         assert abs(ratio[y, x] - 1) < limit
 
 
