@@ -7,6 +7,7 @@ and the sources of both.
 """
 
 from collections.abc import Iterable, Mapping
+from itertools import combinations_with_replacement
 from typing import Any
 
 import equinox as eqx
@@ -91,20 +92,16 @@ def nircam_detector(
 ) -> IntegratingDetector:
     """Build the detector whose reading is the mean of a frame.
 
-    It holds what one array has whatever is observed: pixels, diffusion, coupling, gain
-    and flat. Read noise and lost groups differ between frames, so the noise comes from
-    the exposure. ``variance`` of this detector is photon noise alone.
-    The dark current is zero, because the pipeline has subtracted it.
+    It holds what the array has whatever is observed. Read noise and lost groups differ
+    between frames, so the exposure has the noise, and ``variance`` of this detector is
+    photon noise alone. The dark current is zero, because the pipeline subtracted it.
 
     Args:
         calibration: Pixel area, gain, coupling and diffusion.
-        subarray: Size of the array and the time of one frame. One frame is reset, and
-            no light collected, between two integrations.
-        flat: The flat that the pipeline divided by, on the subarray. Pixels where it is
-            zero or not finite count as one, as in the pipeline. The mean of the others
-            goes into the gain. Without a flat, a file that the pipeline divided by one
-            gives the right light, and photon noise that is off by the flat's departure
-            from one.
+        subarray: Size of the array and the time of one frame.
+        flat: The flat of the pipeline, on the subarray. Pixels where it is zero or not
+            finite count as one, as they do there. Without it, a file that was divided
+            by a flat gives the right light, but its photon noise is that of a flat one.
         origin_yx: First row and column of a window in the subarray, from zero.
         shape: Shape of the window, or None for the whole subarray.
         oversample: Light samples per pixel side.
@@ -112,8 +109,7 @@ def nircam_detector(
     Returns:
         The detector. A second filter on this array names the same one.
     """
-    support = None
-    gain = calibration.gain_e_per_dn
+    support, gain = None, calibration.gain_e_per_dn
     if flat is not None:
         flat = np.asarray(flat, dtype=np.float64)
         support = np.isfinite(flat) & (flat > 0)
@@ -137,8 +133,8 @@ def nircam_detector(
 class SlopeNoise(eqx.Module):
     """How the slopes of one frame scatter around the light that made them.
 
-    It names nothing, so a compiled function of it serves every frame of one shape.
-    Arrays with the axes (y, x) lie on ``detector.charge_grid``.
+    A compiled function of it serves every frame of one shape. Arrays with the axes
+    (y, x) lie on ``detector.charge_grid``.
 
     Attributes:
         pieces: Groups in each unbroken piece of the ramps, 0 for none, integers of
@@ -146,9 +142,8 @@ class SlopeNoise(eqx.Module):
             unbroken, because its charge still reaches its neighbors.
         read_variance_e2: Variance of the read noise of one group, (y, x).
         dark_e_per_s: Dark current that the pipeline subtracted.
-        offsets_e_per_s: Standard deviations, in the slope of one unbroken ramp of a
-            faint pixel, of the offsets of a row, of a column and of the alternating
-            pattern. Or None.
+        offsets_e_per_s: Standard deviations of the offsets of a row, of a column and of
+            alternating columns, in the slope of one unbroken faint ramp. Or None.
         group_time_s: Time from one group to the next.
         photon_factors: Photon variance of a slope times the group time, over the rate,
             by groups in the piece and by power of the weights, (n_groups + 1, 6).
@@ -168,35 +163,24 @@ class SlopeNoise(eqx.Module):
     photons_share_pieces: bool = eqx.field(static=True)
 
     def __call__(
-        self,
-        detector: IntegratingDetector,
-        charge_e: Array,
-        plan: FramePlan,
+        self, detector: IntegratingDetector, charge_e: Array, plan: FramePlan
     ) -> GridNoise:
         """Return the noise of the frame for a given light, as a set of one exposure.
 
-        The photon noise is that of ``charge_e`` and never of the recorded value, pixel
-        by pixel. A caller that holds the noise at its last fit passes the charge of
-        that fit. The coupling is that of the detector, as in the mean.
+        The photon noise is that of ``charge_e`` and never of the recorded value. The
+        charge of a pixel carries the weights of that pixel to its neighbors, which
+        beside a star that saturates overstates the variance of an aperture by about 1
+        percent.
 
-        Each recorded pixel weights the reads in its own way, and here the charge of a
-        pixel carries the weights of that pixel to its neighbors. Beside a star that
-        saturates this overstates the variance of an aperture by about 1 percent.
-
-        An offset shifts every pixel of its line in one group and is drawn anew in the
-        next. So a slope with other weights than those of a faint, unbroken ramp takes
-        up more of it: 2 times the standard deviation after a jump in the middle. The
-        part that such pixels do not share with the faint ones is in their own noise.
-        The variance of each pixel is exact, and so is its covariance with every faint
-        pixel that lost nothing. Two pixels of a line that lost different integrations
-        are given the covariance of two whole ones, where the truth is a part of it, or
-        none if they have no integration in common.
+        With offsets the variance of each pixel is exact, and so is its covariance with
+        a faint pixel that lost nothing. Two pixels of a line that lost different
+        integrations are given the covariance of two whole ones, where the truth is a
+        part of it, or none if they have no integration in common.
 
         Args:
-            detector: The detector that the frame was read with. A fit may have moved
-                its values.
+            detector: The detector of the frame. A fit may have moved its values.
             charge_e: Electrons that light leaves in each pixel in the time of the plan,
-                before coupling: the result of ``detector.gather``, all sources added.
+                before coupling, as ``detector.gather`` returns them.
             plan: The plan of the exposure.
 
         Returns:
@@ -290,43 +274,37 @@ def read_nircam_frame(
 ) -> tuple[Exposure, Frame]:
     """Turn a slope image of the pipeline into electrons with their noise.
 
-    The integrations are averaged here, with the weights that the pipeline gives them in
-    its own average, one over VAR_RNOISE. A file that holds the average of several is
-    refused: it does not say which of them lost groups. So is one whose times, shape or
-    names in the header are not those of the detector.
+    The integrations are averaged with the weights that the pipeline gives them, one
+    over VAR_RNOISE. A file is refused if it holds only their average, which does not
+    say which of them lost groups, or if its header is not that of the detector.
 
     Args:
         planes: ``sci``, ``dq``, ``var_poisson`` and ``var_rnoise`` of the whole
             subarray, of shape (integration, ny, nx), or (ny, nx) if there is only one.
         header: Values by FITS keyword, of both the primary and the SCI header.
-        detector: From ``nircam_detector``. Its window says which pixels to keep. A file
-            that was not divided by a flat needs a detector that has one.
-        calibration: What the detector was built from. It holds the gain without the
-            mean of the flat.
-        subarray: What the detector was built from. It holds the names.
+        detector: From ``nircam_detector``. A file that was not divided by a flat needs
+            a detector that has one.
+        calibration: What the detector was built from: the gain without its flat.
+        subarray: What the detector was built from: the names in the header.
         identity: Name of the exposure.
         target: Name of the target in the sky.
         instrument: Name of the instrument in the observatory.
         offsets: Read offsets from ``estimate_read_offsets``, for this subarray, read
             pattern and number of groups. None leaves them out.
-        read_variance_scale: Factor on VAR_RNOISE. The pipeline takes that from
-            differences of two frames, in which the offsets of the lines count too. So
-            with ``offsets`` give the ``rnoise_scale`` of the same calibration, or the
-            offsets are in the noise twice.
-        read_noise_dn: Image of the read noise reference file that the header names in
-            R_READNO, cut to the subarray: the noise between two reads, in counts. It
-            tells the pieces of a pixel that kept all groups in no integration, such as
-            one that saturates. Without it such a pixel is marked ``SUSPECT``.
-        dark_e_per_s: Dark current that the pipeline subtracted. Its photon noise stays
-            in the frame.
+        read_variance_scale: Factor on VAR_RNOISE, which holds the offsets of the lines
+            too. With ``offsets`` give the ``rnoise_scale`` of the same calibration.
+        read_noise_dn: Image of the reference file that the header names in R_READNO,
+            cut to the subarray: the noise between two reads, in counts. Without it, a
+            pixel that lost groups in every integration is marked ``SUSPECT``.
+        dark_e_per_s: Dark current that was subtracted. Its photon noise remains.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
             None is the center, and is refused if the header has a dither.
         settings: Settings of the observatory that hold during the exposure.
         unknown_flags: Names in ``NIRCAM_FLAGS`` that make a value unknown.
 
     Returns:
-        The exposure and the frame. ``exposure.noise(detector, charge_e, plan)`` gives
-        the ``GridNoise`` of the frame for a given light and the plan of the exposure.
+        The exposure and the frame. ``exposure.noise(detector, charge_e, plan)`` is the
+        noise of the frame for a given light.
     """
     from astropy.time import Time
 
@@ -430,13 +408,11 @@ def _timing(header, detector, subarray):
     known = NIRCAM_READ_PATTERNS.get(header["READPATT"], pattern)
     if n_frames < 1 or gap < 0 or pattern != known:
         raise ValueError(f"{header['READPATT']} cannot be {pattern} frames and gap")
-    frame_time_s, ours = float(header["TFRAME"]), float(detector.hardware.read_time_s)
-    if not np.isclose(frame_time_s, ours, rtol=1e-3, atol=0):
-        raise ValueError(f"TFRAME is {frame_time_s} s and the detector takes {ours} s")
-    step, group_time_s = n_frames + gap, float(header["TGROUP"])
-    if not np.isclose(group_time_s, step * frame_time_s, rtol=1e-3, atol=0):
-        raise ValueError(f"TGROUP is {group_time_s} s and not {step} frames")
-    return n_frames, step, group_time_s, frame_time_s
+    step, ours = n_frames + gap, float(detector.hardware.read_time_s)
+    for key, seconds in (("TFRAME", ours), ("TGROUP", step * ours)):
+        if not np.isclose(float(header[key]), seconds, rtol=1e-3, atol=0):
+            raise ValueError(f"{key} is {header[key]} s and the detector's {seconds} s")
+    return n_frames, step, float(header["TGROUP"]), float(header["TFRAME"])
 
 
 def _in_electrons(planes, header, detector, calibration):
@@ -459,12 +435,7 @@ def _in_electrons(planes, header, detector, calibration):
     else:
         flat = 1.0 if hardware.flat is None else np.asarray(hardware.flat)
         scale = np.asarray(hardware.gain_e_per_dn) * flat / _dn_scale(unit)
-    arrays = (
-        slope * scale,
-        dq,
-        var_photon * scale**2,
-        var_read * scale**2,
-    )
+    arrays = (slope * scale, dq, var_photon * scale**2, var_read * scale**2)
     return tuple(array.reshape(-1, *hardware.shape) for array in arrays)
 
 
@@ -520,24 +491,17 @@ def _slope_factors(n_groups, n_frames, step):
     return photon, read
 
 
-def _pieces_within(groups, count, longest):
-    """Yield the lengths of up to ``count`` pieces, longest first, in ``groups``."""
-    yield ()
-    if count:
-        for m in range(min(groups, longest), 1, -1):
-            for rest in _pieces_within(groups - m, count - 1, m):
-                yield (m, *rest)
-
-
 def _ways_to_lose_groups(n_groups):
-    """Return the ways to cut a ramp, and what the file shows of each.
+    """Return the lengths of the pieces of each way to cut a ramp, fewest pieces first.
 
-    Returns:
-        Lengths of the pieces, one row per way, those with fewest pieces first, and the
-        sums of m^3 - m and of m - 1 behind the two variances.
+    With them come the sums of m^3 - m and of m - 1 that the two variances show.
     """
-    ways = sorted(_pieces_within(n_groups, _MAX_PIECES, n_groups), key=len)[1:]
-    table = np.array([way + (0,) * (_MAX_PIECES - len(way)) for way in ways])
+    lengths = (0, *range(n_groups, 1, -1))
+    ways = combinations_with_replacement(lengths, _MAX_PIECES)
+    ways = sorted(
+        (way for way in ways if 0 < sum(way) <= n_groups), key=np.count_nonzero
+    )
+    table = np.array(ways)
     return table, np.sum(table**3 - table, 1), np.sum(np.maximum(table - 1, 0), 1)
 
 
@@ -554,19 +518,12 @@ def _count_groups(
     array, and its slope takes the place of the median rate, over the gain of the
     pipeline. That gain is the one that relates slope and VAR_POISSON of bright pixels.
 
-    Args:
-        slope: Electrons/s, shape (integrations, ny, nx).
-        var_photon: VAR_POISSON of the slope.
-        var_read: VAR_RNOISE of the slope.
-        good: Where an integration has a slope.
-        lossy: Where it has one and lost groups.
-        n_groups: Groups of a whole ramp.
-        group_time_s: Time from one group to the next.
-        read_e2: Read variance of one group by the reference file, (ny, nx), or None.
+    Planes have the axes (integration, y, x) and are in electrons and seconds. ``good``
+    says where there is a slope, and ``lossy`` where one lost groups.
 
     Returns:
-        The pieces, (integrations, pieces, ny, nx), the read variance of one group,
-        (ny, nx), and where not exactly one way to lose groups explains the file.
+        The pieces, (integration, piece, y, x), the read variance of one group, (y, x),
+        and where not exactly one way to lose groups explains the file.
     """
     whole = good & ~lossy
     if read_e2 is None and not whole.any():
