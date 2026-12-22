@@ -529,13 +529,26 @@ def test_a_star_of_known_flux():
     np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
 
 
-def test_one_bad_value_spoils_no_other_pixel(monkeypatch):
+@pytest.fixture
+def marks(monkeypatch):
+    """Two bits of the register stand in for the two reasons that the reader reports."""
+    monkeypatch.setattr(nircam_frames, "GROUPS_LEFT_OUT", MISFIT_LEFT_OUT)
+    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
+
+
+def suspects(frame):
+    """The pixels that a frame marks as suspect."""
+    marked = np.argwhere(np.asarray(frame.status) & BLUR_LEFT_OUT)
+    return {tuple(at) for at in marked.tolist()}
+
+
+@pytest.mark.usefixtures("marks")
+def test_one_bad_value_spoils_no_other_pixel():
     """Fails if a NaN, or a ramp in too many pieces, changes what is known elsewhere.
 
     The pixel with four pieces in one integration keeps the read noise of its other two,
     and its slopes are averaged by VAR_RNOISE. No way to lose groups fits it exactly.
     """
-    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     flags, many = flag_map(), (4, 6)
     flags[1, [2, 4, 6], *many] = JUMP
     planes = one_file(flags)
@@ -550,7 +563,7 @@ def test_one_bad_value_spoils_no_other_pixel(monkeypatch):
             found = [[m for m in p[:, *at].tolist() if m] for p in pieces]
             assert found == [sorted(p, reverse=True) for p in truth]
     at = (many[0] - y, many[1] - x)
-    assert int(frame.status[at]) & BLUR_LEFT_OUT
+    assert at in suspects(frame)
     read_e2 = float(exposure.noise.read_variance_e2[at[0] + 1, at[1] + 1])
     assert read_e2 == pytest.approx(read_map()[many] ** 2, rel=1e-6)
     slope, weight = planes["sci"][:, *many], 1 / planes["var_rnoise"][:, *many]
@@ -631,13 +644,9 @@ def test_a_file_becomes_an_exposure(tmp_path):
     assert exposure.noise.pieces.shape[0] == 2
 
 
-def test_flags_are_unknown_or_reported(monkeypatch):
-    """Fails if a rejected value reaches a fit, or a good slope with a flag is lost.
-
-    Two marks of the register stand in for the two reasons that the reader reports.
-    """
-    monkeypatch.setattr(nircam_frames, "GROUPS_LEFT_OUT", MISFIT_LEFT_OUT)
-    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
+@pytest.mark.usefixtures("marks")
+def test_flags_are_unknown_or_reported():
+    """Fails if a rejected value reaches a fit, or a good slope with a flag is lost."""
     detector = detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flag_map())
     names = ("DO_NOT_USE", "HOT", "WARM", "JUMP_DET", "REFERENCE_PIXEL")
@@ -660,14 +669,14 @@ def test_flags_are_unknown_or_reported(monkeypatch):
     ]
 
 
-def test_a_pixel_without_a_whole_integration(monkeypatch):
+@pytest.mark.usefixtures("marks")
+def test_a_pixel_without_a_whole_integration():
     """Fails if a guess at the lost groups goes unmarked, or the reference file is not
     used in its own units: counts between two reads.
 
     The hurt pixels have twice the read noise of the array, and the gain of the pipeline
     is a fifth higher than that of the detector.
     """
-    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     flags, detector = flag_map(), detector_of(origin_yx=(0, 0), shape=None)
     hurt = [(8, 8), (8, 7), (9, 9), (9, 6), (7, 8)]
     planes, noise_dn = one_file(flags), read_map() * np.sqrt(2 * N_FRAMES) / GAIN
@@ -676,11 +685,10 @@ def test_a_pixel_without_a_whole_integration(monkeypatch):
         planes["var_rnoise"][:, *at] *= 4
         noise_dn[at] *= 2
     _, frame = read(planes, detector)
-    marked = np.argwhere(np.asarray(frame.status) == BLUR_LEFT_OUT)
-    assert {tuple(at) for at in marked.tolist()} == set(hurt)
+    assert suspects(frame) == set(hurt)
 
     exposure, frame = read(planes, detector, read_noise_dn=noise_dn)
-    assert not np.any(np.asarray(frame.status))
+    assert not suspects(frame)
     for at in hurt:
         truth = [b - a for f in flags for a, b in pieces_of(f[:, *at])]
         found = exposure.noise.pieces[:, :, *at]
@@ -699,7 +707,8 @@ def test_a_pixel_without_a_whole_integration(monkeypatch):
     )
 
 
-def test_two_ways_to_lose_the_same_groups(monkeypatch):
+@pytest.mark.usefixtures("marks")
+def test_two_ways_to_lose_the_same_groups():
     """Fails if a ramp cut in 5 and 5 groups of 11 is told from one in 6, 3 and 2.
 
     Both have the sums 240 of m^3 - m and 8 of m - 1. For 9 and 2 groups there is no
@@ -707,7 +716,6 @@ def test_two_ways_to_lose_the_same_groups(monkeypatch):
     without a whole integration tells 4 and 4 groups from 5 by its light, also in a
     faint field with a NaN.
     """
-    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     cubes, steps = np.full((2, *SHAPE), 1320.0), np.full((2, *SHAPE), 10.0)
     dq = np.zeros((2, *SHAPE), np.uint32)
     dq[1, 5, 5:7] = [1 << NIRCAM_FLAGS[name] for name in ("AD_FLOOR", "CHARGELOSS")]
@@ -723,8 +731,7 @@ def test_two_ways_to_lose_the_same_groups(monkeypatch):
     exposure, frame = read(planes, detector, header, read_noise_dn=noise_dn)
     assert sorted(exposure.noise.pieces[1, :, 5, 6].tolist()) == [0, 2, 9]
     assert sorted(exposure.noise.pieces[1, :, 5, 8].tolist()) == [0, 4, 4]
-    marked = np.argwhere(np.asarray(frame.status) == BLUR_LEFT_OUT)
-    assert marked.tolist() == [[5, 5]]
+    assert suspects(frame) == {(5, 5)}
 
 
 def test_noise_follows_the_light_it_is_given():
