@@ -31,6 +31,7 @@ READOUT_CELLS = (
         for stat in ("row", "column", "inner", "outer", "control")
     ),
 )
+SLOPE_CELLS = ("mean", "whole", "lossy", "row", "column", "core", "aperture")
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,9 @@ class Allocation:
 ALLOCATIONS = {
     "readout {}": Allocation(
         tuple(f"readout {cell}" for cell in READOUT_CELLS), 2, 1e-4
+    ),
+    "slope scatter {}": Allocation(
+        tuple(f"slope scatter {cell}" for cell in SLOPE_CELLS), 2, 1e-4
     ),
 }
 UNSPENT_LEVEL = TOTAL_LEVEL - fsum(row.level for row in ALLOCATIONS.values())
@@ -139,7 +143,7 @@ def test_registry_matches_test_sources():
     assert used == {name for row in ALLOCATIONS.values() for name in row.names}
 
 
-_SHARED_TABLES = {"READOUT_CELLS"}
+_SHARED_TABLES = {"READOUT_CELLS", "SLOPE_CELLS"}
 
 
 def _is_register(func):

@@ -660,10 +660,10 @@ def _wavefront(modes, weight, xy_m, drift):
     return basis, colouring
 
 
-def _detector(header, pixel_scale, detector_shape, readout):
+def _detector(header, pixel_scale, detector_shape, readout, **changes):
     """Build the charge response and readout from the detector calibration."""
     ipc = InterpixelCapacitance.from_kernel(header.coupling_kernel())
-    return IntegratingDetector(
+    settings = dict(
         pixel_scale_arcsec=pixel_scale,
         shape=tuple(detector_shape),
         qe=1.0,
@@ -675,6 +675,7 @@ def _detector(header, pixel_scale, detector_shape, readout):
         read_noise_e_rms=header.read_noise_e_rms,
         dark_current_e_per_pixel_s=header.dark_current_e_per_pixel_s,
     )
+    return IntegratingDetector(**(settings | changes))
 
 
 def _zero_point(optics, detector, header, band, nodes, weights):
