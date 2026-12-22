@@ -455,7 +455,8 @@ def test_contract_of_an_optic(basis):
 
     A tilt joins the telescope modes, to show their sign and scale. The share of light
     that passes comes from the pupil alone. The struts and the surfaces scatter light
-    widely, so a fifth of the source may miss the grid.
+    widely, so a fifth of the source may miss the grid. Behind this mask the cells of a
+    32-sample pupil miss a tenth of an even sky, which ``uniform`` has.
     """
     optic = _optic(basis)
     x, _ = optic.entrance.grid.coordinates()
@@ -501,6 +502,7 @@ def test_contract_of_an_optic(basis):
         pose=pose,
         tilt=("tilt", 4 * LOD / BAND.low_nm * np.array([np.cos(clock), np.sin(clock)])),
         spilled=0.2,
+        sky_rtol=0.15,
     )
 
 
