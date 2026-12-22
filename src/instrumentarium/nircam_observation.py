@@ -60,10 +60,12 @@ from chargedup import (
     IntegratingDetector,
     InterpixelCapacitance,
 )
+from coronagraphoto.observatory import ZeroPoint as MeasuredZeroPoint
 from hwoutils.constants import nm2um
+from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import like
-from jaxtyping import Array
+from jaxtyping import Array, ArrayLike
 from optixstuff import (
     AbstractObservationOptics,
     AbstractStampedOpdSurface,
@@ -110,6 +112,7 @@ __all__ = [
     "WavefrontSurface",
     "lyot_outline",
     "nircam_instrument",
+    "nircam_zero_point",
     "throughput_breaks_nm",
 ]
 
@@ -660,10 +663,10 @@ def _wavefront(modes, weight, xy_m, drift):
     return basis, colouring
 
 
-def _detector(header, pixel_scale, detector_shape, readout):
+def _detector(header, pixel_scale, detector_shape, readout, **changes):
     """Build the charge response and readout from the detector calibration."""
     ipc = InterpixelCapacitance.from_kernel(header.coupling_kernel())
-    return IntegratingDetector(
+    settings = dict(
         pixel_scale_arcsec=pixel_scale,
         shape=tuple(detector_shape),
         qe=1.0,
@@ -675,6 +678,7 @@ def _detector(header, pixel_scale, detector_shape, readout):
         read_noise_e_rms=header.read_noise_e_rms,
         dark_current_e_per_pixel_s=header.dark_current_e_per_pixel_s,
     )
+    return IntegratingDetector(**(settings | changes))
 
 
 def _zero_point(optics, detector, header, band, nodes, weights):
@@ -699,6 +703,31 @@ def _zero_point(optics, detector, header, band, nodes, weights):
         path=optics.path,
         readout=detector.readout.label,
     )
+
+
+def nircam_zero_point(
+    calibration: NIRCamHeader,
+    detector: IntegratingDetector,
+    relative_response: Transmission,
+    *,
+    fraction_passed: ArrayLike | None,
+) -> MeasuredZeroPoint:
+    """Return the electrons per second of a source of 1 Jy, all pixels together.
+
+    Args:
+        calibration: PHOTMJSR and PIXAR_SR. PHOTMJSR may be newer than the one in a
+            frame, which only undoes what was done to that file.
+        detector: From ``nircam_frames.nircam_detector``. It holds the gain.
+        relative_response: Relative electrons per photon against wavelength.
+        fraction_passed: Share of the light that the pupil stop passed when PHOTMJSR was
+            measured, or None if PHOTMJSR is corrected for the stop.
+
+    Returns:
+        The gain of a ``coronagraphoto.observatory.Instrument``.
+    """
+    jy_per_dn = mjy_per_sr_to_jy(calibration.photmjsr, calibration.pixar_sr)
+    rate = detector.hardware.gain_e_per_dn / jy_per_dn
+    return MeasuredZeroPoint(rate, relative_response, fraction_passed)
 
 
 def nircam_instrument(

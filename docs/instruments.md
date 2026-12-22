@@ -69,6 +69,96 @@ energy = replace(out.intensity().integrated(), quantity="stellar_flux_fraction")
 pixels = integrate_detector_pixels(energy, resolved["detector_oversample"])
 ```
 
+## NIRCam frames and their noise
+
+{mod}`instrumentarium.nircam_frames` turns a slope image of the JWST pipeline into
+electrons, with the detector that a camera reads and the noise that a fit needs.
+
+```python notest
+from instrumentarium import NRCALONG_F444W_HEADER, SUB320A335R
+from instrumentarium.nircam_frames import (
+    nircam_detector,
+    open_nircam_file,
+    read_nircam_frame,
+)
+
+detector = nircam_detector(
+    NRCALONG_F444W_HEADER, SUB320A335R, flat=flat, origin_yx=(95, 118), shape=(110, 110)
+)
+exposure, frame = read_nircam_frame(
+    *open_nircam_file("roll1_calints.fits"),
+    detector,
+    NRCALONG_F444W_HEADER,
+    SUB320A335R,
+    identity="roll 1",
+    target="science star",
+    instrument="F444W",
+    offsets=read_noise,  # from estimate_read_offsets
+    read_variance_scale=read_noise.rnoise_scale,
+)
+grid_noise = exposure.noise(detector, charge_e, exposure.plan)
+```
+
+`charge_e` is the light at which the photon noise is held, for example that of the last
+fit: electrons per pixel before the coupling, as `detector.gather` returns them. The gain,
+the flat and the dark current are not in the file. The caller gives them.
+
+### Units
+
+Each factor enters once, and in one place.
+
+| From | To | Multiply by | Where |
+|------|----|-------------|-------|
+| MJy/sr in the file | counts/s, flat-fielded | 1 / PHOTMJSR | `read_nircam_frame` |
+| counts/s, flat-fielded | counts/s as recorded | flat, if the file was divided by it | `read_nircam_frame` |
+| counts/s as recorded | electrons/s | gain | `read_nircam_frame` |
+| electrons/s | electrons in the frame | time | `read_nircam_frame` |
+| Jy of a star | electrons/s, all pixels | gain / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_observation.nircam_zero_point` |
+| Jy of a star | photons/s/m^2/nm | 1 / (h wavelength) | `hwoutils.conversions` |
+
+- The time is that from the reset to the last read, summed over the integrations. So the
+  frame holds what the detector gives for the light of the whole exposure.
+- The flat of the file is undone, because photon noise counts recorded electrons, and
+  because the detector applies the same map to the light.
+
+### The noise of a slope
+
+The pipeline [fits a line](https://stcal.readthedocs.io/en/latest/stcal/ramp_fitting/description.html)
+to the groups of a ramp. A jump or saturation breaks the ramp into pieces, and each piece is
+fitted by itself. The weights grow toward the ends of a piece as the signal to noise does.
+The variance of a slope is linear in the light:
+
+    variance = rate * photon + read
+
+Both terms follow from how many groups each piece has. The file does not hold these numbers,
+but its two variances name them. For pieces of `m` groups, VAR_RNOISE goes as one over the sum
+of `m^3 - m`, and VAR_POISSON as one over the sum of `m - 1`. What stands above the sums is
+the same in all integrations of a pixel, so one integration that kept its groups gives the
+pieces of the others. That needs a file with one plane per integration (`rateints` or
+`calints`). A file that holds their average is refused.
+
+A pixel that lost groups in every integration, such as one that saturates, needs
+`read_noise_dn`: the read noise reference file that the header names in R_READNO. Without it
+its pieces are a guess, and the pixel is marked `SUSPECT`. So is one whose two variances fit
+two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to three pieces.
+
+- **The version of the pipeline.** Up to 2.0.1 the pieces of a ramp were also weighted by their
+  photon noise. The fit without it came with stcal 1.19.0
+  ([change log](https://github.com/spacetelescope/stcal/blob/main/CHANGES.rst)), and the first
+  pipeline that requires that one is 3.0.0
+  ([change log](https://github.com/spacetelescope/jwst/blob/main/CHANGES.rst),
+  [requirements](https://github.com/spacetelescope/jwst/blob/3.0.0/pyproject.toml)). CAL_VER
+  selects the rule. Pipeline 2.0 also runs with a later stcal, and its files do not say so: after
+  a jump the wrong rule errs by up to 22 percent in variance.
+- **The variances of the file are not the noise.** They belong to other weights than those of
+  the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.
+- **Lines of pixels share offsets.** Each row, each column and the alternating columns have
+  their own in every group. VAR_RNOISE holds them too, so give `offsets` together with the
+  `rnoise_scale` of the same calibration as `read_variance_scale`.
+- **Flags.** {data}`~instrumentarium.nircam_flags.NIRCAM_UNKNOWN_FLAGS` lists those that make a
+  value unknown. The meaning of each is in the
+  [documentation of the pipeline](https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html).
+
 ## Frames and the y inversion
 
 - The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,
