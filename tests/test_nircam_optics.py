@@ -626,7 +626,7 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
 
 
 def test_what_a_channel_has():
-    """Fails if a part that the inputs lack leaves a stage, or a gap is silent.
+    """Fails if a part that the inputs lack leaves a stage, or a misfit is silent.
 
     Without mask, stop and surface the optic images through the open pupil.
     """
@@ -656,3 +656,23 @@ def test_what_a_channel_has():
         nircam_optics(
             whole, Band(2800.0, 3600.0), SQUARE, si_tilt_reference_nm=None, **surface
         )
+    # The response of another filter: beyond the band, inside it, and zero over it.
+    for table in (
+        ([3650.0, 3700.0], [0.8, 0.5]),
+        ([3100.0, 3700.0], [0.8, 0.5]),
+        ([2500.0, 2900.0, 3700.0], [1.0, 0.0, 0.0]),
+    ):
+        with pytest.raises(ValueError, match="response"):
+            nircam_optics(whole, BAND, SQUARE, response=Transmission(*table), **surface)
+    single = dataclasses.replace(
+        whole, si_opd_nm=jnp.asarray(_si_maps()[0]), si_wavelength_nm=2100.0
+    )
+    with pytest.raises(ValueError, match="measured at 2100"):
+        nircam_optics(single, BAND, SQUARE, si_tilt_reference_nm=None)
+    # One wavelength, as a header in meters rounds it.
+    line = Band(2100.0 * (1 + 1e-15), 2100.0 * (1 + 1e-15))
+    nircam_optics(single, line, SQUARE, si_tilt_reference_nm=None)
+    with pytest.raises(ValueError, match="parity of the pointing"):
+        nircam_optics(whole, BAND, ((-SCALE, 0.0), (0.0, SCALE)))
+    other = nircam_optics(whole, BAND, SQUARE, n_si_modes=5, si_prefix="lw")
+    assert other.path.stage("si_modes").basis.names == ("lw_z4", "lw_z5")

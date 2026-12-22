@@ -24,6 +24,7 @@ they are turned over in y here, once: a path that rises toward +V3 moves the ima
 toward -y.
 """
 
+import math
 from collections.abc import Sequence
 
 import equinox as eqx
@@ -52,7 +53,11 @@ from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import AffineFraunhofer, FullBandFraunhofer
 
-from instrumentarium.nircam import NIRCamInputs, _stpsf_disk_diameter
+from instrumentarium.nircam import (
+    _WAVELENGTH_MATCH_RTOL,
+    NIRCamInputs,
+    _stpsf_disk_diameter,
+)
 from instrumentarium.nircam_observation import _si_wedge_correction_nm, lyot_outline
 
 __all__ = ["nircam_optics"]
@@ -70,6 +75,7 @@ def nircam_optics(
     response: Transmission | None = None,
     n_ote_modes: int = 11,
     n_si_modes: int = 11,
+    si_prefix: str = "si",
     mask_oversample: int = 4,
 ) -> LiveOptics:
     """Build the optic of one NIRCam channel over one band.
@@ -84,6 +90,7 @@ def nircam_optics(
     ``si_support``  the support of the instrument's surface
     ``si_opd``      the instrument's measured path
     ``si_modes``    changes of it, as named modes ``si_z4``, ``si_z5``, ...
+                    or with another ``si_prefix``
     ==============  ==========================================================
 
     The telescope modes ``ote_z4``, ``ote_z5``, ... are ``optic.modes``. All modes start
@@ -99,12 +106,18 @@ def nircam_optics(
 
     Args:
         inputs: The prescription. Its ``si_opd_nm`` is taken as the same path at every
-            wavelength, unless ``si_map`` is given.
+            wavelength, unless ``si_map`` is given. The band has to hold the one
+            wavelength that it was measured at.
         band: Wavelengths that the optic accepts.
         basis_arcsec: The detector's pixel basis ``((a, b), (c, d))`` in arcsec, which
-            maps steps in (column, row) to (x, y). Only its rotation is used.
+            maps steps in (column, row) to (x, y). Only its rotation is used. Its
+            determinant is positive: on which side of north the detector shows east
+            is the parity of the pointing.
         si_map: Path of the instrument as ``(wavelengths_nm, maps_nm)``, linear in
-            wavelength between the measured ones. They have to span the band.
+            wavelength between the measured ones. They have to span the band. The maps
+            are in nm and positive where the light is late, so a path of STPSF, in
+            meters and of the other sign, is multiplied by -1e9 first. This holds for
+            the maps of ``inputs`` too, and ``NIRCamInputs.from_bundle`` does it.
         si_tilt_reference_nm: Wavelength at which the wedge of the coronagraph leaves no
             tilt in the instrument's path as it is given: in the maps of STPSF 3350 nm
             in the long channel, and 2100 nm in the short one, where the default is
@@ -116,9 +129,17 @@ def nircam_optics(
             mean.
         n_ote_modes: Highest Noll mode of the telescope. Three or less gives none.
         n_si_modes: The same for the instrument.
-        mask_oversample: Samples of the mask per lambda/D. With 2 or 4 the error is the
-            same, 4e-6 of the peak of the star's own image for a mask with squares and
-            edges at 256 pupil samples, and 2 is faster.
+        si_prefix: Start of the names of the instrument's modes. The two channels see
+            one telescope and have surfaces of their own, so a fit of both needs two
+            prefixes, for example ``"sw"`` and ``"lw"``.
+        mask_oversample: Samples of the mask per lambda/D. The error is 4e-6 of the peak
+            of the image, with 2 as well as with 4, for a star on the axis and squares
+            and edges far from it, at 256 pupil samples. It grows toward an edge,
+            because a sample is on one side of it or the other. For a source on an edge
+            of a small square, at 32 pupil samples, 4 samples differ from 32 by 12 to 27
+            percent of its peak and by up to a quarter of its light at one wavelength.
+            Two lambda/D from the edge it is 1 percent. More samples help slowly: with
+            16 a source on the edge still differs by 3 to 6 percent.
 
     Returns:
         The optic. ``dataclasses.replace(optic, modes=...)`` takes other telescope
@@ -129,6 +150,12 @@ def nircam_optics(
             measured over the whole band, if the response is missing or does not cover
             it, or if the curve of the wedge does not reach its mean.
     """
+    if not np.linalg.det(np.asarray(basis_arcsec, dtype=float)) > 0:
+        raise ValueError(
+            "the pixel basis needs a positive determinant; a negative one mirrors the "
+            "pupil and the mask. If it says that east lies left of north, that "
+            "handedness is the parity of the pointing, so leave the mirror out here"
+        )
     diameter_m, count = inputs.pupil_diameter_m, inputs.pupil_amplitude.shape[0]
     pupil = PixelGrid.pupil(count)
     amplitude = as_float_leaf(inputs.pupil_amplitude)
@@ -157,7 +184,7 @@ def nircam_optics(
     surface = _si_surface(inputs, band, pupil, si_map, si_tilt_reference_nm, response)
     if surface is not None:
         stages.append(Stage("si_opd", surface))
-    si_modes = _modes("si", n_si_modes, passed, pupil, diameter_m)
+    si_modes = _modes(si_prefix, n_si_modes, passed, pupil, diameter_m)
     if si_modes is not None:
         screen = PhaseScreen(si_modes, pupil, wavelength_nm=band.center_nm)
         stages.append(Stage("si_modes", screen))
@@ -183,6 +210,17 @@ def _si_surface(inputs, band, pupil, si_map, reference_nm, response):
     """Return the stage of the instrument's path, referred to the tilt of the band."""
     if si_map is None and inputs.si_opd_nm is None:
         return None
+    at_nm = inputs.si_wavelength_nm
+    if si_map is None and not math.isclose(
+        at_nm,
+        min(max(at_nm, band.low_nm), band.high_nm),
+        rel_tol=_WAVELENGTH_MATCH_RTOL,
+        abs_tol=0,
+    ):
+        raise ValueError(
+            f"the instrument's path was measured at {at_nm} nm, outside {band}; give "
+            "si_map with maps that span the band"
+        )
     tilt = 0.0
     if reference_nm is not None and inputs.focal_mask is not None:
         if response is None:
