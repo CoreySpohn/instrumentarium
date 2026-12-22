@@ -115,7 +115,7 @@ def nircam_detector(
         flat = np.asarray(flat, dtype=np.float64)
         support = np.isfinite(flat) & (flat > 0)
         mean = flat[support].mean()
-        flat, gain = np.where(support, flat, mean) / mean, gain * mean
+        flat, gain = np.where(support, flat, 1.0) / mean, gain * mean
     hardware = _detector(
         calibration,
         rad2arcsec * np.sqrt(calibration.pixar_sr),

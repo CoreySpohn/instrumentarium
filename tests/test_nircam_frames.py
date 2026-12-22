@@ -523,19 +523,23 @@ def test_a_star_of_known_flux():
 def test_electrons_are_the_recorded_ones(header):
     """Fails if a file before or after the flat field does not match its detector.
 
-    Without a flat in the detector the frame of a divided file is the light itself.
+    Without a flat in the detector the frame of a divided file is the light itself. The
+    pipeline divides by one where its flat has no value.
     """
-    counts, flat = light_map() * flat_map() / GAIN, flat_map()
+    flat = flat_map()
+    flat[5, 5], flat[6, 9] = 1, 1
+    light = light_map() * flat * TIME_S
+    counts = light / TIME_S / GAIN
     if header["S_FLAT"]:
         counts = counts / flat * PHOTMJSR
     planes = one_file(0 * flag_map()) | {"sci": np.stack([counts] * N_INTS)}
     y, x = (slice(o, o + n) for o, n in zip(ORIGIN, WINDOW, strict=True))
-    _, frame = read(planes, detector_of(flat=flat), header)
-    recorded = (light_map() * flat_map() * TIME_S)[y, x]
-    np.testing.assert_allclose(frame.data, recorded, rtol=1e-12)
     if header["S_FLAT"]:
         _, even = read(planes, detector_of(flat=None), header)
-        np.testing.assert_allclose(even.data, light_map()[y, x] * TIME_S, rtol=1e-12)
+        np.testing.assert_allclose(even.data, (light / flat)[y, x], rtol=1e-12)
+    flat[5, 5], flat[6, 9] = 0, np.nan
+    _, frame = read(planes, detector_of(flat=flat), header)
+    np.testing.assert_allclose(frame.data, light[y, x], rtol=1e-12)
 
 
 def test_a_file_becomes_an_exposure(tmp_path):
