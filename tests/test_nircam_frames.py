@@ -356,7 +356,7 @@ def slopes_by_hand(shape, origin, light, old_weights=False):
     )
 
 
-@pytest.mark.parametrize("version", ["2.0.1", "3.0.0"])
+@pytest.mark.parametrize("version", ["1.20.2", "3.0.0rc1"])
 def test_covariance_of_coupled_slopes(version):
     """Fails if a jump, a weight or the coupling enters the covariance wrongly.
 
@@ -365,7 +365,7 @@ def test_covariance_of_coupled_slopes(version):
     neighbors, which costs up to 1.2 percent of the variance of a sum around saturated
     pixels, and nothing where neighbors weight their ramps alike.
     """
-    old = version < "3"
+    old = version == "1.20.2"
     flags, detector = flag_map(), detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flags, old_weights=old)
     exposure, _ = read(planes, detector, HEADER | {"CAL_VER": version})

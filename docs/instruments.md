@@ -142,6 +142,14 @@ A pixel that lost groups in every integration, such as one that saturates, needs
 its pieces are a guess, and the pixel is marked `SUSPECT`. So is one whose two variances fit
 two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to three pieces.
 
+- **The version of the pipeline.** Up to 2.0.1 the pieces of a ramp were also weighted by their
+  photon noise. The fit without it came with stcal 1.19.0
+  ([change log](https://github.com/spacetelescope/stcal/blob/main/CHANGES.rst)), and the first
+  pipeline that requires that one is 3.0.0
+  ([change log](https://github.com/spacetelescope/jwst/blob/main/CHANGES.rst),
+  [requirements](https://github.com/spacetelescope/jwst/blob/3.0.0/pyproject.toml)). CAL_VER
+  selects the rule. Pipeline 2.0 also runs with a later stcal, and its files do not say so: after
+  a jump the wrong rule errs by up to 22 percent in variance.
 - **The variances of the file are not the noise.** They belong to other weights than those of
   the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.
 - **Lines of pixels share offsets.** Each row, each column and the alternating columns have

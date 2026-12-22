@@ -19,6 +19,7 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.status import REGISTER, REJECTED
 from jaxtyping import Array, ArrayLike
 from optixstuff import FramePlan, Pointing
+from packaging.version import Version
 from priorities import GridNoise, ReadOffsets
 
 from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
@@ -154,7 +155,7 @@ class SlopeNoise(eqx.Module):
         read_factors: Read variance of a slope times the group time squared, over that
             of one group, same shape.
         photons_share_pieces: Whether the pipeline weighted the pieces of a ramp by
-            their photon noise too, as it did before version 3.0.
+            their photon noise too, as it did before version 3.0.0.
     """
 
     pieces: Array
@@ -397,7 +398,7 @@ def read_nircam_frame(
         group_time_s=as_float_leaf(group_time_s),
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
-        photons_share_pieces=int(str(header["CAL_VER"]).split(".")[0]) < 3,
+        photons_share_pieces=Version(str(header["CAL_VER"])).release < (3,),
     )
     exposure = _ReadExposure(
         identity,
