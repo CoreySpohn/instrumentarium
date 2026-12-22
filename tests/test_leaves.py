@@ -89,24 +89,11 @@ def _narrow(value):
     return np.asarray(value, np.complex64 if np.iscomplexobj(value) else np.float32)
 
 
-def _wide(value):
-    """NumPy float64 or complex128, the input a float32 build must narrow."""
-    return np.asarray(value, complex if np.iscomplexobj(value) else float)
-
-
-@pytest.mark.parametrize("case", list(_leaf_cases(_wide)))
-def test_converted_fields_are_strong_leaves(case, precision):
-    """NumPy arrays and scalars given at construction are stored as strongly
-    typed arrays of the active dtype whatever their own width: float32 (a
-    complex value complex64) under x32 from float64 input, float64 (complex128)
-    under x64 from float32 input. Truth source: the leaf rule; dtypes are
-    exact, so there is no tolerance."""
-    x64 = precision == np.dtype("float64")
-    module, names, kind = _leaf_cases(_narrow if x64 else _wide)[case]
-    expected = {
-        "float": jnp.float64 if x64 else jnp.float32,
-        "complex": jnp.complex128 if x64 else jnp.complex64,
-    }[kind]
+@pytest.mark.parametrize("case", list(_leaf_cases(_narrow)))
+def test_converted_fields_are_strong_leaves(case):
+    """Host float32 and complex64 values become strong float64 and complex128 leaves."""
+    module, names, kind = _leaf_cases(_narrow)[case]
+    expected = {"float": jnp.float64, "complex": jnp.complex128}[kind]
     for name in names:
         leaf = getattr(module, name)
         assert isinstance(leaf, jax.Array), name
@@ -114,10 +101,7 @@ def test_converted_fields_are_strong_leaves(case, precision):
         assert not leaf.weak_type, name
 
 
-@pytest.mark.float32_only(
-    reason="checks narrowing of host floats and phasors to float32 and complex64"
-)
-def test_roman_full_arrays_are_strong_leaves_of_their_kind_under_x32():
+def test_roman_full_arrays_are_strong_leaves_of_their_kind():
     """Each array keeps its kind (a phasor stays complex, a mask stays boolean)
     in the active precision. Truth source: the leaf rule; exact dtypes."""
     model = RomanFull(
@@ -132,7 +116,8 @@ def test_roman_full_arrays_are_strong_leaves_of_their_kind_under_x32():
         pupil_diam_pix=1.0,
         final_dx_m=1e-5,
     )
-    want = {"tilt": jnp.complex64, "map": jnp.float32, "mask": jnp.bool_}
+    want = {"tilt": jnp.complex128, "map": jnp.float64, "mask": jnp.bool_}
     for key, dtype in want.items():
+        assert isinstance(model.arrays[key], jax.Array)
         assert model.arrays[key].dtype == dtype, key
         assert not model.arrays[key].weak_type, key

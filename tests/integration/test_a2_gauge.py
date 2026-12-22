@@ -67,8 +67,7 @@ def test_each_basis_is_orthogonal_to_piston_tip_and_tilt_under_its_weight(name):
     Truth source: the nominal weights (the entrance pupil amplitude for the OTE basis,
     the Lyot amplitude times the SI support for the SI basis) and the pupil
     coordinates, with the cosine formed in float64 on the host from the stored modes.
-    Tolerance basis: floating-point, ``ulps(64, 1)`` in the active lane (the projection
-    is made on the host in float64 and stored at the lane precision).
+    Tolerance basis: floating-point, ``ulps(64, 1)`` in float64.
     Fails if: a mode is a true tilt (the mutant below appends the x coordinate, whose
     cosine with the tilt is one).
     """
@@ -202,7 +201,6 @@ def _tilted_columns():
     return _whitened_jacobian(eqx.tree_at(where, fx.model, tilted), fx.data)
 
 
-@pytest.mark.float64_only(reason="a float64 Jacobian of the keyed forward")
 @pytest.mark.medium(reason="a forward-mode Jacobian of 48 leaves through the forward")
 @vv.case("scene-fits", "code-verification", basis="spike")
 def test_the_pointing_of_each_exposure_is_observable_beside_every_nuisance():
@@ -240,7 +238,6 @@ def test_the_pointing_of_each_exposure_is_observable_beside_every_nuisance():
     assert min(alone) > 0.6
 
 
-@pytest.mark.float64_only(reason="a float64 Jacobian of the keyed forward")
 @pytest.mark.medium(reason="a forward-mode Jacobian of 48 leaves through the forward")
 def test_a_true_tilt_in_the_ote_basis_makes_the_pointing_unobservable():
     """The failing mutant of A2(ii): a tilt mode in the OTE basis of both epochs."""
@@ -251,7 +248,6 @@ def test_a_true_tilt_in_the_ote_basis_makes_the_pointing_unobservable():
     assert joint < 0.1 * POINTING_MIN
 
 
-@pytest.mark.float64_only(reason="a float64 Jacobian of the keyed forward")
 @pytest.mark.medium(reason="a forward-mode Jacobian of 48 leaves through the forward")
 @vv.case("scene-fits", "code-verification", basis="spike")
 def test_the_registration_is_observable_beside_the_nuisances_and_the_pointing():

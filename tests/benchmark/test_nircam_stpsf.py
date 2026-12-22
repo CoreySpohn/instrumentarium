@@ -60,7 +60,6 @@ from instrumentarium import NIRCamBand, NIRCamInputs
 # Full-resolution comparisons require external reference data and a larger machine.
 pytestmark = [
     pytest.mark.slow,
-    pytest.mark.float64_only(reason="external STPSF validation reference values"),
 ]
 
 fits = pytest.importorskip("astropy.io.fits")

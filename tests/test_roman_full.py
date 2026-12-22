@@ -140,11 +140,11 @@ def test_unknown_step_rejected():
         )
 
 
-@pytest.mark.float32_only(reason="checks complex64 propagation with x64 disabled")
-def test_runs_without_x64():
+def test_end_field_is_finite_and_complex128():
+    """Fails if propagation loses precision or yields a nonfinite field."""
     _, model = _model()
     end = model()["end"]
-    assert end.dtype == jnp.complex64
+    assert end.dtype == jnp.complex128
     assert bool(jnp.all(jnp.isfinite(end)))
 
 
@@ -187,9 +187,6 @@ def test_build_helpers_are_public_on_roman_full():
         assert callable(getattr(roman_full, name))
 
 
-@pytest.mark.float64_only(
-    reason="wavefront command finite differences at a 1e-11 m step"
-)
 def test_dm_height_jacobian_matches_finite_differences():
     """A directional derivative through one actuator equals central differences."""
     inf_dx, pitch = 0.2e-3, 1e-3
@@ -471,9 +468,6 @@ def test_unpolarized_intensity_equal_maps_matches_single_run():
     )
 
 
-@pytest.mark.float64_only(
-    reason="three-term identity bound is derived in float64 rounding units"
-)
 def test_unpolarized_intensity_satisfies_mean_aberration_identity():
     """I_unpol - |E_10|^2 matches its three-term field decomposition.
 
@@ -510,9 +504,6 @@ def test_unpolarized_intensity_satisfies_mean_aberration_identity():
     assert rel_residual <= 2 * _fft_levels() * eps(i_unpol.dtype) * amplification
 
 
-@pytest.mark.float64_only(
-    reason="second-order aberration scaling ladder across four perturbation levels"
-)
 def test_unpolarized_minus_mean_aberration_scales_as_second_order():
     """Image-summed |I_unpol - |E_10|^2| falls at order 2 as perturbation shrinks.
 
@@ -536,9 +527,6 @@ def test_unpolarized_minus_mean_aberration_scales_as_second_order():
         assert 1.9 <= order <= 2.1
 
 
-@pytest.mark.float64_only(
-    reason="mutation control verifying sensitivity of the 1e-12 identity check"
-)
 def test_unpolarized_intensity_identity_rejects_coherent_and_mean_mutants():
     """Coherent-mean and mean-aberration mutants differ by >1e-6 and fail identity.
 
@@ -629,9 +617,6 @@ def test_unpolarized_intensity_weights_and_image_callable():
     )
 
 
-@pytest.mark.float64_only(
-    reason="widening a float32 model callback to complex128 requires x64"
-)
 def test_unpolarized_intensity_keeps_model_dtype_when_image_widens():
     """A widening image callback still returns the model's float32 precision.
 
@@ -717,9 +702,6 @@ def test_unpolarized_intensity_rejects_invalid_weights_and_pair_arrays():
         )
 
 
-@pytest.mark.float64_only(
-    reason="first- and second-order finite-difference gradient check at eps=1e-4"
-)
 def test_unpolarized_intensity_check_grads_through_non_pair_leaf():
     """First and second reverse-mode derivatives match finite differences under jit.
 

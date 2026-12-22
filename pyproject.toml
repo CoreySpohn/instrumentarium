@@ -99,7 +99,7 @@ filterwarnings = [
     # JAX 0.8.1 dot_general reverse mode projects complex cotangents to real inputs.
     "ignore:Casting complex values to real discards the imaginary part:numpy.exceptions.ComplexWarning:jax[.]_src[.]lax[.]lax$:5518",
 ]
-# The default run includes the slow tier in the selected precision lane; the quick tier
+# The default run includes the slow tier in float64; the quick tier
 # uses `-m "not slow"`. `-n auto` is deliberately NOT set: the instrument models hold
 # large arrays and one worker per core exhausts memory long before parallelism pays.
 markers = [

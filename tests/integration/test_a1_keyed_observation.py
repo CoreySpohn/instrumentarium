@@ -89,7 +89,6 @@ def _permuted(model, families):
 PERMUTED = [(name,) for name in FAMILIES] + [FAMILIES]
 
 
-@pytest.mark.float64_only(reason="the permutation bound is 16 ulp of the float64 peak")
 @pytest.mark.medium(reason="five permuted models through the NIRCam forward")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("families", PERMUTED, ids="+".join)
@@ -129,7 +128,6 @@ def _si_by_the_epoch_key(self, model, row):
     return (*record[:5], si, *record[6:])
 
 
-@pytest.mark.float64_only(reason="the permutation bound is 16 ulp of the float64 peak")
 @pytest.mark.medium(reason="a permuted model through the NIRCam forward")
 @pytest.mark.parametrize(
     ("mutant", "families"),
@@ -186,7 +184,6 @@ PERTURBATIONS = {
 }
 
 
-@pytest.mark.float64_only(reason="unreferenced rows compare bit for bit in float64")
 @pytest.mark.medium(reason="a perturbed model through the NIRCam forward")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("name", PERTURBATIONS)
@@ -214,7 +211,6 @@ def test_perturbing_one_record_changes_only_the_rows_that_reference_it(name):
             assert np.array_equal(a, b), row
 
 
-@pytest.mark.float64_only(reason="the mutant is judged against the float64 baseline")
 @pytest.mark.medium(reason="a perturbed model through the NIRCam forward")
 def test_a_fixed_state_read_fails_the_perturbation_test(monkeypatch):
     """The failing mutant of A1(b): every row reads stop state 0."""
@@ -331,9 +327,6 @@ def _position_errors():
     return errors
 
 
-@pytest.mark.float64_only(
-    reason="the companion is the difference of two float64 images"
-)
 @pytest.mark.medium(reason="a direct Fourier sum and two forwards")
 @vv.case("scene-fits", "code-verification", basis="spike")
 @vv.seam("skyscapes", "instrumentarium")
@@ -368,9 +361,6 @@ def _mirrored_parity(self, east, north, parity):
 _ORIGINAL_OFFSETS = Pointing.detector_offsets_arcsec
 
 
-@pytest.mark.float64_only(
-    reason="the companion is the difference of two float64 images"
-)
 @pytest.mark.medium(reason="a direct Fourier sum and two forwards")
 @pytest.mark.parametrize("mutant", [_swapped_axes, _mirrored_parity])
 def test_swapped_axes_and_mirrored_parity_fail_the_position_test(mutant, monkeypatch):

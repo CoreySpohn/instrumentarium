@@ -252,7 +252,7 @@ def test_a_one_cell_disk_equals_the_planet_of_equal_node_flux(step_arcsec):
     degrees, dither 11 and -7 mas) falls between detector pixels. The compared
     images are the rows minus the star-only row.
     Tolerance basis: 1e-6 of the peak of the image with the planet, the spec value, and
-    not below 64 ulp at the lane precision (measured 2e-16 of the peak in float64).
+    not below 64 ulp in float64 (measured 2e-16 of the peak in float64).
     Fails if: the detector pixel solid angle replaces the cell solid angle (the mutant
     below), or the cell is not rendered.
     """

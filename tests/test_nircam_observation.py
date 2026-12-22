@@ -717,7 +717,6 @@ def test_each_wavefront_leaf_drives_its_own_surface(name):
 
 
 @pytest.mark.medium(reason="compiles the relay forward and its fwd and rev tangents")
-@pytest.mark.float64_only(reason="finite differences at eps=1e-4")
 def test_drift_leaf_gradient_through_the_forward():
     """The gradient of the node images in the OTE drift coordinates is exact.
 

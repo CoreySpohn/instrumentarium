@@ -303,7 +303,7 @@ def _roman_phase(offset):
         ),
     ],
 )
-def test_instrument_forward_precision(forward, make_inputs, roundings, precision):
+def test_instrument_forward_precision(forward, make_inputs, roundings):
     """Allow roundoff at the peak amplitude or intensity of each output plane.
 
     Each 2D transform includes two one-dimensional sums. Budget four pupil
@@ -319,15 +319,12 @@ def test_instrument_forward_precision(forward, make_inputs, roundings, precision
         forward: Public instrument propagation or a sequence of public stages.
         make_inputs: Construction of this path's example inputs.
         roundings: Single-precision rounding budget at each output's peak.
-        precision: Session working dtype.
     """
     args = make_inputs()
-    if precision == np.float32:
-        for leaf in jax.tree.leaves(forward(*args)):
-            assert np.finfo(leaf.dtype).dtype == precision
-    else:
-        assert_precision_closed(forward, *canonical(args, precision="float32"))
-        precision_pair(forward, args, bound=float(ulps(roundings, np.float32(1))))
+    for leaf in jax.tree.leaves(forward(*args)):
+        assert np.finfo(leaf.dtype).dtype == np.float64
+    assert_precision_closed(forward, *canonical(args, precision="float32"))
+    precision_pair(forward, args, bound=float(ulps(roundings, np.float32(1))))
 
 
 def test_live_voltage_median_at_float_limit(precision):
@@ -352,7 +349,6 @@ def test_live_voltage_median_at_float_limit(precision):
             np.testing.assert_array_equal(result, expected)
 
 
-@pytest.mark.float64_only(reason="mixed strong precisions require x64")
 def test_dm_rejects_mixed_command_and_calibration_precision():
     """Fails if calibration silently narrows a strong voltage or voltage step."""
     volts = jnp.ones((1, 1), dtype=np.float32)

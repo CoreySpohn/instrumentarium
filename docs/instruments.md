@@ -430,8 +430,8 @@ combining the two matching input pairs for that output direction.
 The schedule is fixed per wavelength, so the model is differentiable with
 respect to array values (DM heights, maps, mask transmissions) but not with
 respect to wavelength, distances, or the region a focal mask treats as
-patterned. The model follows the global `jax_enable_x64` setting. Agreement with
-PROPER at rounding needs x64.
+patterned. Enable `jax_enable_x64` before building the model for agreement with
+PROPER at double precision.
 
 ### Validation
 
