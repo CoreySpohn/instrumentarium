@@ -89,6 +89,7 @@ exposure, frame = read_nircam_frame(
     *open_nircam_file("roll1_calints.fits"),
     detector,
     NRCALONG_F444W_HEADER,
+    SUB320A335R,
     identity="roll 1",
     target="science star",
     instrument="F444W",
@@ -135,6 +136,11 @@ of `m^3 - m`, and VAR_POISSON as one over the sum of `m - 1`. What stands above 
 the same in all integrations of a pixel, so one integration that kept its groups gives the
 pieces of the others. That needs a file with one plane per integration (`rateints` or
 `calints`). A file that holds their average is refused.
+
+A pixel that lost groups in every integration, such as one that saturates, needs
+`read_noise_dn`: the read noise reference file that the header names in R_READNO. Without it
+its pieces are a guess, and the pixel is marked `SUSPECT`. So is one whose two variances fit
+two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to three pieces.
 
 - **The variances of the file are not the noise.** They belong to other weights than those of
   the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.

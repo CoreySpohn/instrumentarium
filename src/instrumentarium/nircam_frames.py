@@ -24,6 +24,7 @@ from priorities import GridNoise, ReadOffsets
 from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
 from instrumentarium.nircam_observation import NIRCamHeader, _detector
 from instrumentarium.nircam_readout import (
+    NIRCAM_READ_PATTERNS,
     NIRCamSubarray,
     ReadNoiseCalibration,
     _dn_scale,
@@ -273,6 +274,7 @@ def read_nircam_frame(
     header: Mapping[str, Any],
     detector: IntegratingDetector,
     calibration: NIRCamHeader,
+    subarray: NIRCamSubarray,
     *,
     identity: str,
     target: str,
@@ -281,7 +283,7 @@ def read_nircam_frame(
     read_variance_scale: float = 1.0,
     read_noise_dn: ArrayLike | None = None,
     dark_e_per_s: float = 0.0,
-    pointing_offset_mas: ArrayLike = (0.0, 0.0),
+    pointing_offset_mas: ArrayLike | None = None,
     settings: Iterable[str] = (),
     unknown_flags: Iterable[str] = NIRCAM_UNKNOWN_FLAGS,
 ) -> tuple[Exposure, Frame]:
@@ -289,7 +291,8 @@ def read_nircam_frame(
 
     The integrations are averaged here, with the weights that the pipeline gives them in
     its own average, one over VAR_RNOISE. A file that holds the average of several is
-    refused: it does not say which of them lost groups.
+    refused: it does not say which of them lost groups. So is one whose times, shape or
+    names in the header are not those of the detector.
 
     Args:
         planes: ``sci``, ``dq``, ``var_poisson`` and ``var_rnoise`` of the whole
@@ -299,11 +302,12 @@ def read_nircam_frame(
             that was not divided by a flat needs a detector that has one.
         calibration: What the detector was built from. It holds the gain without the
             mean of the flat.
+        subarray: What the detector was built from. It holds the names.
         identity: Name of the exposure.
         target: Name of the target in the sky.
         instrument: Name of the instrument in the observatory.
-        offsets: Read offsets from ``estimate_read_offsets``, for this read pattern and
-            number of groups. None leaves them out.
+        offsets: Read offsets from ``estimate_read_offsets``, for this subarray, read
+            pattern and number of groups. None leaves them out.
         read_variance_scale: Factor on VAR_RNOISE. The pipeline takes that from
             differences of two frames, in which the offsets of the lines count too. So
             with ``offsets`` give the ``rnoise_scale`` of the same calibration, or the
@@ -315,6 +319,7 @@ def read_nircam_frame(
         dark_e_per_s: Dark current that the pipeline subtracted. Its photon noise stays
             in the frame.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
+            None is the center, and is refused if the header has a dither.
         settings: Settings of the observatory that hold during the exposure.
         unknown_flags: Names in ``NIRCAM_FLAGS`` that make a value unknown.
 
@@ -325,15 +330,21 @@ def read_nircam_frame(
     from astropy.time import Time
 
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
-    n_frames = int(header["NFRAMES"])
-    group_time_s, frame_time_s = float(header["TGROUP"]), float(header["TFRAME"])
+    n_frames, step, group_time_s, frame_time_s = _timing(header, detector, subarray)
     if not 0 < read_variance_scale < np.inf:
         raise ValueError("read_variance_scale must be positive")
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
-    step = n_frames + int(header["GROUPGAP"])
-    if not np.isclose(group_time_s, step * frame_time_s, rtol=1e-3, atol=0):
-        raise ValueError(f"TGROUP is {group_time_s} s and not {step} frames")
+    if int(header["VPARITY"]) != -1:
+        raise ValueError("the camera needs an image with north up and east left")
+    if pointing_offset_mas is None:
+        dither = [float(header.get(key, 0.0)) for key in ("XOFFSET", "YOFFSET")]
+        if any(dither):
+            raise ValueError(
+                f"the telescope was dithered by {dither} arcsec: give the place of the "
+                "star behind the mask as pointing_offset_mas"
+            )
+        pointing_offset_mas = (0.0, 0.0)
     plan = FramePlan(
         (n_groups - 1) * group_time_s + n_frames * frame_time_s, n_integrations
     )
@@ -376,13 +387,13 @@ def read_nircam_frame(
     window = _window(detector)
 
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
-    if int(header["VPARITY"]) != -1:
-        raise ValueError("the camera needs an image with north up and east left")
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
         read_variance_e2=as_float_leaf(read_variance_scale * _cut(read, detector)),
         dark_e_per_s=as_float_leaf(dark_e_per_s),
-        offsets_e_per_s=None if offsets is None else _widths(offsets, header, detector),
+        offsets_e_per_s=None
+        if offsets is None
+        else _widths(offsets, header, detector, subarray),
         group_time_s=as_float_leaf(group_time_s),
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
@@ -409,6 +420,24 @@ def read_nircam_frame(
     return exposure, frame
 
 
+def _timing(header, detector, subarray):
+    """Return the timing of a group, if the file is one of this detector."""
+    for key, ours in (("SUBARRAY", subarray.name), ("DETECTOR", subarray.detector)):
+        if header.get(key, ours) != ours:
+            raise ValueError(f"{key} is {header[key]} and the detector is {ours}")
+    n_frames, gap = pattern = int(header["NFRAMES"]), int(header["GROUPGAP"])
+    known = NIRCAM_READ_PATTERNS.get(header["READPATT"], pattern)
+    if n_frames < 1 or gap < 0 or pattern != known:
+        raise ValueError(f"{header['READPATT']} cannot be {pattern} frames and gap")
+    frame_time_s, ours = float(header["TFRAME"]), float(detector.hardware.read_time_s)
+    if not np.isclose(frame_time_s, ours, rtol=1e-3, atol=0):
+        raise ValueError(f"TFRAME is {frame_time_s} s and the detector takes {ours} s")
+    step, group_time_s = n_frames + gap, float(header["TGROUP"])
+    if not np.isclose(group_time_s, step * frame_time_s, rtol=1e-3, atol=0):
+        raise ValueError(f"TGROUP is {group_time_s} s and not {step} frames")
+    return n_frames, step, group_time_s, frame_time_s
+
+
 def _in_electrons(planes, header, detector, calibration):
     """Return slope, flags and variances of the subarray in electrons and seconds."""
     hardware = detector.hardware
@@ -416,8 +445,10 @@ def _in_electrons(planes, header, detector, calibration):
         np.asarray(planes[name], dtype=np.float64)
         for name in ("sci", "var_poisson", "var_rnoise")
     )
-    if slope.shape[-2:] != hardware.shape or slope.ndim not in (2, 3):
-        raise ValueError(f"expected planes of {hardware.shape}, got {slope.shape}")
+    dq = np.asarray(planes["dq"])
+    shapes = {plane.shape for plane in (slope, dq, var_photon, var_read)}
+    if len(shapes) > 1 or slope.shape[-2:] != hardware.shape or slope.ndim > 3:
+        raise ValueError(f"expected planes of {hardware.shape}, got {sorted(shapes)}")
     unit = {"bunit": header["BUNIT"], "photmjsr": header.get("PHOTMJSR")}
     if header.get("S_FLAT") != "COMPLETE":
         # The detector applies its flat to the light, and here the file already has it.
@@ -429,7 +460,7 @@ def _in_electrons(planes, header, detector, calibration):
         scale = np.asarray(hardware.gain_e_per_dn) * flat / _dn_scale(unit)
     arrays = (
         slope * scale,
-        np.asarray(planes["dq"]),
+        dq,
         var_photon * scale**2,
         var_read * scale**2,
     )
@@ -450,10 +481,13 @@ def _cut(array, detector):
     return np.pad(array, margin)[..., y : y + ny, x : x + nx]
 
 
-def _widths(calibration, header, detector):
+def _widths(calibration, header, detector, subarray):
     """Offsets of one integration in electrons/s, for a frame like the calibration's."""
+    theirs = calibration.subarray
     made_for = (calibration.read_pattern, calibration.n_groups)
-    if made_for != (header["READPATT"], int(header["NGROUPS"])):
+    made_for += (theirs.name, theirs.detector)
+    used_for = (header["READPATT"], int(header["NGROUPS"]))
+    if made_for != (*used_for, subarray.name, subarray.detector):
         raise ValueError(f"the offsets were measured with {made_for}")
     offsets = calibration.offsets
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:

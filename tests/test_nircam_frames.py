@@ -235,8 +235,8 @@ def detector_of(**changes):
 
 
 def read(planes, detector, header=HEADER, **options):
-    options = NAMES | options
-    return read_nircam_frame(planes, header, detector, CALIBRATION, **options)
+    known = (detector, CALIBRATION, SUBARRAY)
+    return read_nircam_frame(planes, header, *known, **(NAMES | options))
 
 
 def light_on(detector):
@@ -577,8 +577,9 @@ def test_a_file_becomes_an_exposure(tmp_path):
     matrix of the pipeline, ROLL_REF - VPARITY * V3I_YANG.
     """
     frame_time_s = 10.73677
-    timing = dict(NGROUPS=5, NINTS=2, NFRAMES=8, GROUPGAP=2, TFRAME=frame_time_s)
-    header = HEADER | timing | {"TGROUP": 10 * frame_time_s}
+    timing = dict(NGROUPS=5, NINTS=2, NFRAMES=8, GROUPGAP=2, READPATT="MEDIUM8")
+    header = HEADER | timing | {"TFRAME": frame_time_s, "XOFFSET": 0.005}
+    header["TGROUP"] = 10 * frame_time_s
     rng = np.random.default_rng(0)
     planes = {
         name: rng.uniform(1, 2, (2, *SHAPE)).astype(">f4")
@@ -594,17 +595,22 @@ def test_a_file_becomes_an_exposure(tmp_path):
         file["SCI" if key in in_sci else 0].header[key] = value
     file.writeto(tmp_path / "calints.fits")
 
+    detector = eqx.tree_at(
+        lambda d: d.hardware.read_time_s, detector_of(), jnp.asarray(frame_time_s)
+    )
+    options = NAMES | dict(pointing_offset_mas=(5, -3), settings=("stop moved",))
     exposure, frame = read_nircam_frame(
         *open_nircam_file(tmp_path / "calints.fits"),
-        detector_of(),
-        CALIBRATION,
-        **NAMES,
+        *(detector, CALIBRATION, SUBARRAY),
+        **options,
     )
-    _, direct = read(planes, detector_of(), header)
+    _, direct = read(planes, detector, header, **options)
     np.testing.assert_array_equal(frame.data, direct.data)
     assert abs(float(exposure.plan.frame_time_s) - 515.4) < 0.05
     assert int(exposure.plan.n_frames) == 2
     assert float(exposure.pointing.roll_deg) == pytest.approx(70.9)
+    assert exposure.pointing.offset_mas.tolist() == [5, -3]
+    assert exposure.settings == ("stop moved",)
     assert exposure.start.scale == "utc"
     assert exposure.start.jd1 + exposure.start.jd2 == 2460252.75
     assert (exposure.identity, exposure.target) == ("roll 1", "star")
@@ -749,7 +755,12 @@ def test_refusals():
     """Fails if a frame that does not fit its header or detector gives numbers."""
     detector, bare = detector_of(), detector_of(flat=None)
     planes = one_file(flag_map())
-    other = dataclasses.replace(offsets_calibration(), n_groups=5)
+    offsets = offsets_calibration()
+    fewer = dataclasses.replace(offsets, n_groups=5)
+    elsewhere = dataclasses.replace(SUBARRAY, name="SUB320A430R")
+    elsewhere = dataclasses.replace(offsets, subarray=elsewhere)
+    full = {"TFRAME": 10.73677, "TGROUP": 5 * 10.73677}
+    short = planes | {"var_rnoise": planes["var_rnoise"][:1]}
     cut = {name: plane[:, 1:] for name, plane in planes.items()}
     averaged = {name: plane[0] for name, plane in planes.items()}
     cases = [
@@ -759,7 +770,16 @@ def test_refusals():
         ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),
         ("east left", planes, detector, {"VPARITY": 1}, {}),
-        ("measured with", planes, detector, {}, {"offsets": other}),
+        ("measured with", planes, detector, {}, {"offsets": fewer}),
+        ("measured with", planes, detector, {}, {"offsets": elsewhere}),
+        ("rows along", planes, detector, {"FASTAXIS": 2}, {"offsets": offsets}),
+        ("TFRAME is", planes, detector, full, {}),
+        ("SUBARRAY is", planes, detector, {"SUBARRAY": "SUB320A430R"}, {}),
+        ("DETECTOR is", planes, detector, {"DETECTOR": "NRCA2"}, {}),
+        ("frames and gap", planes, detector, {"NFRAMES": 7, "GROUPGAP": -2}, {}),
+        ("frames and gap", planes, detector, {"READPATT": "DEEP8"}, {}),
+        ("dithered", planes, detector, {"YOFFSET": -0.015}, {}),
+        ("expected planes", short, detector, {}, {}),
         ("expected planes", cut, detector, {}, {}),
         ("must be positive", planes, detector, {}, {"read_variance_scale": -0.1}),
         ("kept all", planes | {"dq": planes["dq"] | JUMP}, detector, {}, {}),
