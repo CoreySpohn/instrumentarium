@@ -49,7 +49,7 @@ from test_nircam_relay import (
 )
 
 from instrumentarium import (
-    NRCALONG_F444W_HEADER,
+    NRCALONG_F444W_MASK335R_HEADER,
     MaskSampling,
     NIRCamInputs,
     nircam_instrument,
@@ -116,7 +116,7 @@ def scene(*, separation_arcsec=None, pa_deg=0.0, contrast=0.0, star=None, colour
     )
 
 
-def rich_instrument(header=NRCALONG_F444W_HEADER):
+def rich_instrument(header=NRCALONG_F444W_MASK335R_HEADER):
     """The full test prescription behind the NIRCam builder (three nodes)."""
     return nircam_instrument(
         _inputs(),
@@ -142,7 +142,7 @@ def clean_pupil():
     return ((xx**2 + yy**2) <= 0.3**2).astype(float)
 
 
-def clean_instrument(*, header=NRCALONG_F444W_HEADER, band=None, oversample=4):
+def clean_instrument(*, header=NRCALONG_F444W_MASK335R_HEADER, band=None, oversample=4):
     """The round pupil behind a stop of 0.45 of the array, nothing else in the path."""
     xx, yy = np.meshgrid(_centred(NPUP), _centred(NPUP))
     inputs = NIRCamInputs(
@@ -155,7 +155,7 @@ def clean_instrument(*, header=NRCALONG_F444W_HEADER, band=None, oversample=4):
 
 def gaussian_instrument(
     *,
-    header=NRCALONG_F444W_HEADER,
+    header=NRCALONG_F444W_MASK335R_HEADER,
     throughput=RAMP,
     sigma=0.12,
     band=None,

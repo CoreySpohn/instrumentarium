@@ -66,7 +66,7 @@ def test_public_names_are_the_instrument_exports():
     """The optical models are package exports."""
     assert instrumentarium.__all__ == [
         "NIRCAM_READ_PATTERNS",
-        "NRCALONG_F444W_HEADER",
+        "NRCALONG_F444W_MASK335R_HEADER",
         "SUB320A335R",
         "AlignmentTerm",
         "LagModelRecord",

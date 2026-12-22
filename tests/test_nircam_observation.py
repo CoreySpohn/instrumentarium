@@ -57,7 +57,7 @@ from test_nircam_relay import (
 )
 
 from instrumentarium import (
-    NRCALONG_F444W_HEADER,
+    NRCALONG_F444W_MASK335R_HEADER,
     MaskSampling,
     NIRCamHeader,
     lyot_outline,
@@ -101,7 +101,7 @@ def build(throughput=KINKED, *, order=7, field_lod=0.0, band=BAND, **extra):
     return nircam_instrument(
         inputs,
         band,
-        header=extra.pop("header", NRCALONG_F444W_HEADER),
+        header=extra.pop("header", NRCALONG_F444W_MASK335R_HEADER),
         lyot_amplitude=_lyot(),
         sampling=MaskSampling(2),
         throughput=throughput,
@@ -492,11 +492,11 @@ def _scene():
     )
 
 
-def _forward(header=NRCALONG_F444W_HEADER, *, detector_gain=None):
+def _forward(header=NRCALONG_F444W_MASK335R_HEADER, *, detector_gain=None):
     from photomancy.image import ImageModel, ObservationForward, ObservationTable
 
     built = _built(3, 0.0, False)
-    if header is not NRCALONG_F444W_HEADER:
+    if header is not NRCALONG_F444W_MASK335R_HEADER:
         built = build(FLAT, order=3, header=header)
     instrument = built.instrument
     if detector_gain is not None:
@@ -568,18 +568,22 @@ def test_real_integrating_detector_runs_through_the_keyed_forward():
     assert np.all(np.isfinite(image)) and image.max() > 0
     assert np.unravel_index(image.argmax(), image.shape) == (5, 5)
 
-    other_header = dataclasses.replace(NRCALONG_F444W_HEADER, gain_e_per_dn=3.64)
+    other_header = dataclasses.replace(
+        NRCALONG_F444W_MASK335R_HEADER, gain_e_per_dn=3.64
+    )
     doubled, _ = _forward(other_header)
     np.testing.assert_allclose(doubled, image, rtol=float(ulps(256, 1.0)), atol=0)
     with pytest.raises(ValueError, match="gain"):
         _forward(detector_gain=3.64)
 
     uncoupled, _ = _forward(
-        dataclasses.replace(NRCALONG_F444W_HEADER, ipc_alpha=0.0, ipc_beta=0.0)
+        dataclasses.replace(NRCALONG_F444W_MASK335R_HEADER, ipc_alpha=0.0, ipc_beta=0.0)
     )
     assert uncoupled.max() > image.max()
     kernel_centre = (
-        1.0 - 4 * NRCALONG_F444W_HEADER.ipc_alpha - 4 * NRCALONG_F444W_HEADER.ipc_beta
+        1.0
+        - 4 * NRCALONG_F444W_MASK335R_HEADER.ipc_alpha
+        - 4 * NRCALONG_F444W_MASK335R_HEADER.ipc_beta
     )
     assert image.max() / uncoupled.max() > kernel_centre - 0.5 * (1 - kernel_centre)
     assert isinstance(built.header, NIRCamHeader)

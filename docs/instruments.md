@@ -75,7 +75,7 @@ pixels = integrate_detector_pixels(energy, resolved["detector_oversample"])
 electrons, with the detector that a camera reads and the noise that a fit needs.
 
 ```python notest
-from instrumentarium import NRCALONG_F444W_HEADER, SUB320A335R
+from instrumentarium import NRCALONG_F444W_MASK335R_HEADER, SUB320A335R
 from instrumentarium.nircam_frames import (
     nircam_detector,
     open_nircam_file,
@@ -83,12 +83,16 @@ from instrumentarium.nircam_frames import (
 )
 
 detector = nircam_detector(
-    NRCALONG_F444W_HEADER, SUB320A335R, flat=flat, origin_yx=(95, 118), shape=(110, 110)
+    NRCALONG_F444W_MASK335R_HEADER,
+    SUB320A335R,
+    flat=flat,
+    origin_yx=(95, 118),
+    shape=(110, 110),
 )
 exposure, frame = read_nircam_frame(
     *open_nircam_file("roll1_calints.fits"),
     detector,
-    NRCALONG_F444W_HEADER,
+    NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
     identity="roll 1",
     target="science star",
@@ -285,6 +289,45 @@ energies, whereas {func}`physicaloptix.ifs.pixel_integrate` returns the window
 mean of an intensity: on aligned windows the first is `oversample**2` times
 the second.
 
+## NIRCam as a live optic
+
+{func}`~instrumentarium.nircam_optics.nircam_optics` puts the same prescription into a
+`physicaloptix.live.LiveOptics`, which every camera and fit reads. It gives the images of
+the path above at any wavelength of a band.
+
+```python notest
+from instrumentarium.nircam_optics import nircam_optics
+from optixstuff.light import Pose, Wavefront
+from optixstuff.spectral import Band
+
+optic = nircam_optics(
+    inputs, Band(3880.0, 4986.0), detector.grid.basis, si_map=si_map, response=response
+)
+star = optic.columns(
+    [0.01, 0.0],  # the star on the mask, in arcsec
+    None,
+    nodes_nm,
+    detector.cells(),
+    Wavefront(("ote_z5",), [12.0]),  # nm
+    Pose([0.0, 0.02]),  # where the detector sits, in arcsec
+)
+```
+
+| What moves by a positive amount | The image | The star on the mask | The same as |
+|---------------------------------|-----------|----------------------|-------------|
+| pointing, `offset_arcsec` | moves with it | moves, and leaks another amount of light | a tilt of the path in front of the mask |
+| detector, `Pose` | moves with it | stays | a tilt of the path behind the mask |
+
+A path that rises toward +x or +y of the detector moves the image that way. The maps of
+the telescope are in the frame of V2 and V3, which the relay turns over in y. The path of
+the instrument is measured at some wavelengths and linear between them. It is not
+extended beyond them.
+
+Two exposures at different rolls that share an unknown image of the star tell the change
+of the pointing from the change of the detector's place. They do not tell a pointing that
+both share from a shift that both share: on a planet away from the mask the two look the
+same.
+
 ## The observation instrument
 
 {func}`~instrumentarium.nircam_instrument` assembles what a keyed forward model
@@ -305,8 +348,9 @@ The relay reflects y once. The relay path owns that map as
 neither the optics nor the caller reflect anything. The clock of the detector
 basis is a static fact of the SIAF map and is checked against every grid the
 optics are called with. The charge-diffusion width, read noise and dark current
-are fields of `NIRCamHeader`; the width of `NRCALONG_F444W_HEADER` is the STPSF
-default, a heuristic prior and not a measured sensor constant.
+are fields of `NIRCamHeader`; the width of `NRCALONG_F444W_MASK335R_HEADER` is the
+STPSF default, a heuristic prior and not a measured sensor constant. Its `PHOTMJSR` was
+measured behind the mask 335R and its Lyot stop, and is not that of the clear pupil.
 
 ## Validation
 

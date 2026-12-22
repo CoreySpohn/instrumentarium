@@ -105,7 +105,7 @@ from instrumentarium.nircam import (
 )
 
 __all__ = [
-    "NRCALONG_F444W_HEADER",
+    "NRCALONG_F444W_MASK335R_HEADER",
     "NIRCamHeader",
     "NIRCamInstrument",
     "NIRCamOptics",
@@ -170,10 +170,11 @@ class NIRCamHeader:
         return np.array([[b, a, b], [a, 1.0 - 4.0 * a - 4.0 * b, a], [b, a, b]])
 
 
-# Public header and reference-file values of the F444W long-wavelength channel of
-# detector NRCALONG (the module A mask 335R observations): the calibration reference
-# files are named by their CRDS id.
-NRCALONG_F444W_HEADER = NIRCamHeader(
+# Public header and reference-file values of filter F444W on detector NRCALONG, for the
+# subarray SUB320A335R behind the mask 335R and its Lyot stop. The reference files are
+# named by their CRDS id. PHOTMJSR was measured through that stop. The clear pupil has
+# another value, and with this one an optic without a stop makes a source too faint.
+NRCALONG_F444W_MASK335R_HEADER = NIRCamHeader(
     photmjsr=2.486000061,
     pixar_sr=9.20944023299612e-14,
     gain_e_per_dn=1.82,

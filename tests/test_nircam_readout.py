@@ -16,7 +16,7 @@ from test_error_budget_registry import READOUT_CELLS, register
 
 from instrumentarium import (
     NIRCAM_READ_PATTERNS,
-    NRCALONG_F444W_HEADER,
+    NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
     ReadNoiseCalibration,
     estimate_read_offsets,
@@ -341,7 +341,7 @@ def test_detector_covariance():
     np.testing.assert_allclose(
         actual, expected, rtol=0, atol=float(ulps(12, marginal.max()))
     )
-    header = NRCALONG_F444W_HEADER
+    header = NRCALONG_F444W_MASK335R_HEADER
     point = ox.ZeroPoint.build(
         band=band,
         aperture=ox.ReferenceAperture("infinite", None, None, "nircam"),

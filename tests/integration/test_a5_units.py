@@ -28,10 +28,10 @@ from photomancy import image
 from skyscapes.disk import AbstractDisk
 from skyscapes.scene import Star
 
-from instrumentarium import NRCALONG_F444W_HEADER
+from instrumentarium import NRCALONG_F444W_MASK335R_HEADER
 
 GAIN = 1.7
-HEADER = dataclasses.replace(NRCALONG_F444W_HEADER, gain_e_per_dn=GAIN)
+HEADER = dataclasses.replace(NRCALONG_F444W_MASK335R_HEADER, gain_e_per_dn=GAIN)
 JANSKY_MJY = 1e-6  # one jansky in megajansky
 ANCHOR_RTOL = 1e-4  # the spec: anchors to 1e-4
 IMAGE_RTOL = 1e-6  # the spec: images to 1e-6 of the peak
@@ -105,7 +105,10 @@ def _anchor_errors(header=HEADER, **kwargs):
 
     The expected values come from the header values and the source flux alone.
     """
-    photmjsr, pixar_sr = NRCALONG_F444W_HEADER.photmjsr, NRCALONG_F444W_HEADER.pixar_sr
+    photmjsr, pixar_sr = (
+        NRCALONG_F444W_MASK335R_HEADER.photmjsr,
+        NRCALONG_F444W_MASK335R_HEADER.pixar_sr,
+    )
     electron_rate = GAIN * JANSKY_MJY / (photmjsr * pixar_sr)
     data_sum = JANSKY_MJY / pixar_sr
     return {

@@ -10,7 +10,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from coronagraphoto.exposure import Exposure
+from coronagraphoto.observation import expected
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from hwoutils.testing import ulps
+from optixstuff import FramePlan, Pointing
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.spectral import Band, Transmission
@@ -19,9 +23,18 @@ from physicaloptix.elements import ModeBasis, SampledPhaseScreen
 from physicaloptix.path import reference_node_fractions
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import AffineFraunhofer
+from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
 from test_nircam_relay import DIAMETER_M, NPUP, SCALE, _inputs, _lyot, _si_cube
 
-from instrumentarium import NRCALONG_F444W_HEADER, MaskSampling, nircam_instrument
+from instrumentarium import (
+    NRCALONG_F444W_MASK335R_HEADER,
+    SUB320A335R,
+    MaskSampling,
+    nircam_instrument,
+)
+from instrumentarium.nircam_frames import nircam_detector
+from instrumentarium.nircam_observation import nircam_zero_point
 from instrumentarium.nircam_optics import TabulatedPhaseScreen, nircam_optics
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
@@ -50,10 +63,17 @@ def _si_maps():
     return np.stack([first, second, 0.5 * first])
 
 
+def _channel():
+    """The synthetic prescription, with a stop that no reflection leaves as it is."""
+    stop = _lyot()
+    stop[22:26, 9:13] = 0.0
+    return dataclasses.replace(_inputs(), lyot_amplitude=jnp.asarray(stop))
+
+
 @functools.cache
 def _optic(basis=SQUARE):
     return nircam_optics(
-        _inputs(),
+        _channel(),
         BAND,
         basis,
         si_map=(SI_NM, _si_maps()),
@@ -103,10 +123,10 @@ def test_images_equal_the_keyed_model():
     rule = BandRule.from_band(BAND, order=5)
     for order, nodes in ((5, rule.nodes_nm), (3, optic.coarse(rule, 3).nodes_nm)):
         built = nircam_instrument(
-            _inputs(),
+            _channel(),
             BAND,
-            header=NRCALONG_F444W_HEADER,
-            lyot_amplitude=_lyot(),
+            header=NRCALONG_F444W_MASK335R_HEADER,
+            lyot_amplitude=np.asarray(_channel().lyot_amplitude),
             sampling=MaskSampling(2),
             throughput=RESPONSE,
             basis_arcsec=ROLLED,
@@ -122,6 +142,11 @@ def test_images_equal_the_keyed_model():
         )
         si_map = np.tensordot(si, optic.path.stage("si_modes").basis.B, axes=1)
         si_basis = np.asarray(keyed.si_basis).reshape(len(si), -1).T
+        si_mixed = np.linalg.lstsq(si_basis, si_map.ravel(), rcond=None)[0]
+        atol = float(ulps(1024, np.abs(si_map).max()))
+        np.testing.assert_allclose(
+            si_basis @ si_mixed, si_map.ravel(), rtol=0, atol=atol
+        )
         state = eqx.tree_at(lambda s: s.placement.shift_m, keyed.nominal_state(), shift)
         expected = keyed.node_fractions(
             nodes_nm=built.quadrature.nodes_nm[0],
@@ -131,7 +156,7 @@ def test_images_equal_the_keyed_model():
             margin_px=2,
             opd_nm=built.baseline_opd_nm
             + jnp.tensordot(jnp.asarray(mixed), built.ote_basis.B, axes=1),
-            si_coeffs=np.linalg.lstsq(si_basis, si_map.ravel(), rcond=None)[0],
+            si_coeffs=si_mixed,
             si_drift_coeffs=jnp.zeros(0),
             state=state,
         ).data / fine.cell_area("grid")
@@ -254,12 +279,12 @@ def test_a_tilt_counts_by_the_side_of_the_mask():
         replace_fn=lambda opd: opd + size_nm[0] * x + size_nm[1] * y,
     )
     atol = float(ulps(256, 1 / LOD**2))
-    for image, expected in (
+    for image, target in (
         (front, pointed),
         (read(measured), pointed),
         (read(behind), shifted),
     ):
-        np.testing.assert_allclose(image, expected, rtol=0, atol=atol)
+        np.testing.assert_allclose(image, target, rtol=0, atol=atol)
     assert np.abs(pointed - shifted).max() > 0.1 * pointed.max()
 
 
@@ -479,6 +504,85 @@ def test_contract_of_an_optic(basis):
     )
 
 
+@pytest.mark.medium(reason="compiles the camera with a star and a planet")
+@vv.seam("instrumentarium", "coronagraphoto")
+@vv.case("image-radiometry", "code-verification", basis="spike")
+def test_the_common_camera_reads_it():
+    """Fails if the camera of every other design cannot read NIRCam, or loses light.
+
+    A planet at 0.5 arcsec has a thousandth of its star. Its electrons are its photons
+    times the calibrated area and the share of light that the optic puts on the charge
+    grid, summed over samples of half a pixel. What diffuses over the edge of the grid
+    is a share of 1e-4. A pose of one pixel moves the star by one column, and a pointing
+    of one pixel makes another image of it.
+    """
+    detector = nircam_detector(
+        NRCALONG_F444W_MASK335R_HEADER,
+        SUB320A335R,
+        origin_yx=(147, 147),
+        shape=(27, 27),
+        oversample=2,
+    )
+    optic, rule = _optic(), BandRule.from_band(BAND, order=2)
+    passed = reference_node_fractions(
+        optic.path,
+        optic.entrance,
+        rule.nodes_nm[:1],
+        through="si_support",
+        without=("focal_mask",),
+    )
+    curve = Transmission([BAND.low_nm, BAND.high_nm], [0.7, 0.4])
+    gain = nircam_zero_point(
+        NRCALONG_F444W_MASK335R_HEADER, detector, curve, fraction_passed=passed[0]
+    )
+    flux, contrast, plan = 1e4, 1e-3, FramePlan(100.0, 4)
+    table = [2900.0, 3200.0, 3500.0, 3700.0], [0.0, 90.0, 180.0]
+    model = GridPhysicalModel(*map(jnp.array, table), jnp.full((1, 4, 3), contrast))
+    still = dict.fromkeys(("e", "i_rad", "W_rad", "w_rad", "M0_rad"), 0.0)
+    scene = Scene.from_classical(
+        FlatStar(flux),
+        Planet(jnp.ones(1), model),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=0.0,
+        dist_pc=10.0,
+        a_AU=jnp.array([5.0]),
+        **still,
+    )
+    pixel = detector.grid.basis[0][0]
+
+    def look(offset=0.0, shift=0.0):
+        instrument = Instrument(optic, "long wave", rule, gain, Pose([shift, 0.0]))
+        observatory = Observatory(
+            Telescope(25.4), {"long wave": detector}, {"F335M": instrument}
+        )
+        exposure = Exposure(
+            "one",
+            target="star",
+            instrument="F335M",
+            start_s=0.0,
+            pointing=Pointing(0.0, [1e3 * offset, 0.0]),
+            plan=plan,
+        )
+        return expected({"star": scene}, observatory, exposure)[1].charge
+
+    charge = look()
+    star, planet = np.asarray(charge.data)[:2]
+    north = jnp.array([0.0, 0.5])
+    fine = charge.grid.refined(2)
+    light = _images(optic, north[None], rule.nodes_nm, fine).data[0]
+    share = light.sum(axis=(1, 2)) * fine.cell_area("grid")
+    per_node = share * gain.electrons_per_photon_m2(rule) * rule.weights_nm
+    electrons = float(per_node.sum()) * flux * contrast * plan.live_time_s
+    np.testing.assert_allclose(planet.sum(), electrons, rtol=5e-4)
+
+    shifted = np.asarray(look(shift=pixel).data)[0]
+    pointed = np.asarray(look(offset=pixel).data)[0]
+    np.testing.assert_allclose(
+        shifted[:, 1:], star[:, :-1], rtol=0, atol=1e-8 * star.max()
+    )
+    assert np.abs(pointed - shifted).max() > star.max()
+
+
 def test_path_between_measured_wavelengths():
     """Fails if phase and not path is interpolated, or a table is extended.
 
@@ -509,7 +613,7 @@ def test_what_a_channel_has():
 
     Without mask, stop and surface the optic images through the open pupil.
     """
-    whole = _inputs()
+    whole = _channel()
     assert [stage.name for stage in _optic().path.stages] == [
         "ote_opd",
         "inversion",

@@ -26,7 +26,7 @@ from scipy.stats import multivariate_normal
 from test_error_budget_registry import SLOPE_CELLS, register
 
 from instrumentarium import (
-    NRCALONG_F444W_HEADER,
+    NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
     ReadNoiseCalibration,
 )
@@ -46,7 +46,9 @@ DECISIONS = {
 SHAPE = (16, 18)
 ORIGIN, WINDOW = (3, 2), (11, 13)
 SUBARRAY = dataclasses.replace(SUB320A335R, name="synthetic", shape=SHAPE)
-CALIBRATION = dataclasses.replace(NRCALONG_F444W_HEADER, diffusion_sigma_um=2.0)
+CALIBRATION = dataclasses.replace(
+    NRCALONG_F444W_MASK335R_HEADER, diffusion_sigma_um=2.0
+)
 GAIN, PHOTMJSR = CALIBRATION.gain_e_per_dn, CALIBRATION.photmjsr
 N_GROUPS, N_FRAMES, GAP, N_INTS = 8, 4, 1, 3
 FRAME_TIME_S = SUBARRAY.frame_time_s

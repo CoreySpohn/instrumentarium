@@ -8,7 +8,7 @@ from instrumentarium.nircam import (
     mask_plane_field,
 )
 from instrumentarium.nircam_observation import (
-    NRCALONG_F444W_HEADER,
+    NRCALONG_F444W_MASK335R_HEADER,
     NIRCamHeader,
     NIRCamInstrument,
     NIRCamOptics,
@@ -41,7 +41,7 @@ from instrumentarium.wavefront_prior import (
 
 __all__ = [
     "NIRCAM_READ_PATTERNS",
-    "NRCALONG_F444W_HEADER",
+    "NRCALONG_F444W_MASK335R_HEADER",
     "SUB320A335R",
     "AlignmentTerm",
     "LagModelRecord",

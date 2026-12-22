@@ -13,7 +13,7 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import host_build
 from hwoutils.provenance import build_stamps, stamp_tree
 
-from instrumentarium.nircam_observation import NRCALONG_F444W_HEADER
+from instrumentarium.nircam_observation import NRCALONG_F444W_MASK335R_HEADER
 
 __all__ = [
     "NIRCAM_READ_PATTERNS",
@@ -137,7 +137,7 @@ read pattern and product level.
 
 
 def nircam_offset_detector(
-    calibration: ReadNoiseCalibration, *, header=NRCALONG_F444W_HEADER
+    calibration: ReadNoiseCalibration, *, header=NRCALONG_F444W_MASK335R_HEADER
 ) -> OffsetNoiseDetector:
     """Build a unit-QE chargedup detector for a calibrated rate image.
 
