@@ -298,8 +298,6 @@ class SlopeNoise(eqx.Module):
         detector: IntegratingDetector,
         charge_e: Array,
         plan: FramePlan,
-        *,
-        one_set_of_offsets: bool = False,
     ) -> GridNoise:
         """Return the noise of the frame for a given light, as a set of one exposure.
 
@@ -316,8 +314,9 @@ class SlopeNoise(eqx.Module):
         up more of it: 2 times the standard deviation after a jump in the middle. The
         part that such pixels do not share with the faint ones is in their own noise.
         The variance of each pixel is exact, and so is its covariance with every faint
-        pixel that lost nothing. Two pixels of a line that both lost groups, or are both
-        bright, share more than is said here.
+        pixel that lost nothing. Two pixels of a line that lost different integrations
+        are given the covariance of two whole ones, where the truth is a part of it, or
+        none if they have no integration in common.
 
         Args:
             detector: The detector that the frame was read with. A fit may have moved
@@ -325,9 +324,6 @@ class SlopeNoise(eqx.Module):
             charge_e: Electrons that light leaves in each pixel in the time of the plan,
                 before coupling: the result of ``detector.gather``, all sources added.
             plan: The plan of the exposure.
-            one_set_of_offsets: Describe the offsets of all integrations by those of
-                their average. The score of a law costs as the square of the number of
-                sets. What is exact above stays exact.
 
         Returns:
             Variances of shape (1, y, x) in electrons squared, the first with the margin
@@ -362,19 +358,14 @@ class SlopeNoise(eqx.Module):
         after = self.read_variance_scale * (read * spread)[window] * groups**2
         offsets = None
         if self.offsets_e_per_s is not None:
-            widths, weights = self.offsets_e_per_s * time_s, planes[:, *window]
-            shared = jnp.sum(weights**2, axis=0)
-            if one_set_of_offsets:
-                shared, weights = 1 / plan.n_frames, None
+            # One set of offsets stands for the average of those of all integrations.
+            shared = 1 / len(self.pieces)
+            widths = self.offsets_e_per_s * time_s
             # Any weights that give a slope overlap with the even ones by the square of
             # the even ones. What a pixel takes up beyond that is its own.
             own = spread[window] / self.read_factors[-1, 0]
             after = after + (own - shared) * jnp.sum(widths**2)
-            if weights is None:
-                widths = widths * jnp.sqrt(shared)
-            offsets = ReadOffsets(
-                *widths[:, None], weights=None if weights is None else weights[None]
-            )
+            offsets = ReadOffsets(*(widths * jnp.sqrt(shared))[:, None])
         return GridNoise(
             (charge * photon * groups)[None],
             after[None],

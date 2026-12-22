@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from astropy.io import fits
-from chargedup import RampReadout, RowCoadd
+from chargedup import RampReadout
 from chargedup import ReadOffsets as RateOffsets
 from chargedup.coupling import apply_kernel
 from hwoutils.status import BLUR_LEFT_OUT, DISK_LEFT_OUT, REJECTED, is_unknown
@@ -323,12 +323,11 @@ def test_scatter_of_sampled_ramps_is_the_noise():
         check(cell, totals / np.sum(weights @ covariance * weights, axis=1))
 
 
-def weights_by_hand(flags, rate, noise, old_weights):
-    """Weights of an average slope on each electron, by read, and its read variance."""
-    step = N_FRAMES + GAP
+def slope_by_hand(flags, rate, noise, old_weights=False):
+    """Weights of an average slope on every group, (integration, group), per second."""
     parts, shares = [], []
     for i in range(N_INTS):
-        slope, total = np.zeros((N_INTS, N_GROUPS)), 0
+        slope, total = np.zeros(N_GROUPS), 0
         for a, b in pieces_of(flags[i]):
             m = b - a
             signal = rate * GROUP_TIME_S * (m - 1)
@@ -339,16 +338,22 @@ def weights_by_hand(flags, rate, noise, old_weights):
             share = m**3 - m
             if old_weights:
                 share = 1 / (12 * noise**2 / share + signal / (m - 1) ** 2)
-            slope[i, a:b] += share * w / (w @ x)
+            slope[a:b] = share * w / (w @ x)
             total += share
         parts.append(slope / max(total, 1e-300))
         shares.append(sum((b - a) ** 3 - (b - a) for a, b in pieces_of(flags[i])))
-    groups = np.tensordot(np.array(shares) / sum(shares), parts, 1) / GROUP_TIME_S
-    electrons = np.zeros((N_INTS, (N_GROUPS - 1) * step + N_FRAMES))
-    for g in range(N_GROUPS):
-        for read in range(N_FRAMES):
-            electrons[:, : g * step + read + 1] += groups[:, g, None] / N_FRAMES
-    return electrons.ravel(), np.sum(groups**2) * noise**2
+    return np.array(shares)[:, None] / sum(shares) * parts / GROUP_TIME_S
+
+
+def slopes_by_hand(shape, origin, light, old_weights=False):
+    """``slope_by_hand`` of the pixels of a window, (pixel, integration, group)."""
+    kernel = jnp.asarray(CALIBRATION.coupling_kernel())
+    seen = np.asarray(apply_kernel(jnp.asarray(light * flat_map()), kernel))
+    at = [(y + origin[0], x + origin[1]) for y, x in np.ndindex(shape)]
+    flags, noise = flag_map(), read_map()
+    return np.array(
+        [slope_by_hand(flags[:, :, *p], seen[p], noise[p], old_weights) for p in at]
+    )
 
 
 @pytest.mark.parametrize("version", ["2.0.1", "3.0.0"])
@@ -366,21 +371,19 @@ def test_covariance_of_coupled_slopes(version):
     exposure, _, noise = read(planes, detector, HEADER | {"CAL_VER": version})
     ours = dense(noise(detector, light_on(detector), exposure.plan))
 
-    kernel = detector.hardware.ipc.kernel
-    rate = light_map() * flat_map()
-    seen = np.asarray(apply_kernel(jnp.asarray(rate), kernel))
-    weights, read_noise = zip(
-        *(
-            weights_by_hand(flags[:, :, y, x], seen[y, x], read_map()[y, x], old)
-            for y, x in np.ndindex(SHAPE)
-        ),
-        strict=True,
-    )
-    weights = np.array(weights)
-    coupled = apply_kernel(jnp.eye(rate.size).reshape(-1, *SHAPE), kernel)
-    coupled = np.asarray(coupled).reshape(rate.size, -1).T
-    truth = (coupled * rate.ravel()) @ coupled.T * (weights @ weights.T) * FRAME_TIME_S
-    truth = (truth + np.diag(read_noise)) * TIME_S**2
+    slopes = slopes_by_hand(SHAPE, (0, 0), light_map(), old)
+    step = N_FRAMES + GAP
+    electrons = np.zeros((*slopes.shape[:2], (N_GROUPS - 1) * step + N_FRAMES))
+    for g, k in np.ndindex(N_GROUPS, N_FRAMES):
+        electrons[..., : g * step + k + 1] += slopes[:, :, g, None] / N_FRAMES
+    electrons = electrons.reshape(len(slopes), -1)
+    rate = (light_map() * flat_map()).ravel()
+    pixels = jnp.eye(rate.size).reshape(-1, *SHAPE)
+    coupled = np.asarray(apply_kernel(pixels, detector.hardware.ipc.kernel))
+    coupled = coupled.reshape(rate.size, -1).T
+    truth = (coupled * rate) @ coupled.T * (electrons @ electrons.T) * FRAME_TIME_S
+    truth += np.diag(np.sum(slopes**2, axis=(1, 2)) * read_map().ravel() ** 2)
+    truth *= TIME_S**2
 
     ratio = np.diag(ours) / np.diag(truth)
     assert abs(ratio - 1).max() < 5e-4
@@ -393,55 +396,31 @@ def test_covariance_of_coupled_slopes(version):
         assert abs(w @ ours @ w / (w @ truth @ w) - 1) < 0.013
 
 
-def test_offsets_are_those_of_a_coadd():
-    """Fails if the offsets of the integrations do not average as in chargedup.
+@pytest.mark.parametrize("light", [0, 1])
+def test_offsets_of_lines(light):
+    """Fails if a variance, or a covariance with a whole faint pixel, is not exact.
 
-    ``RowCoadd`` has the exact density of a coadd with row offsets and different weights
-    in every pixel, in e/s. Coupling and the other offsets are switched off.
+    By hand, each group of each integration has its own offsets, and a slope takes them
+    up with its weights on the groups. Two pixels that both lost groups are given the
+    covariance of whole ones, and share none if they have no integration in common.
     """
-    detector = eqx.tree_at(lambda d: d.hardware.ipc, detector_of(), None)
-    planes = one_file(flag_map())
-    row = 0.3
-    calibration = dataclasses.replace(
-        offsets_calibration(), offsets=RateOffsets(row, 0)
-    )
-    exposure, frame, noise = read(planes, detector, offsets=calibration)
-    charge = light_on(detector_of())[1:-1, 1:-1]
-    grid = noise(detector, charge, exposure.plan)
-    # The gain of the detector holds the mean of the flat.
-    row *= float(detector.hardware.gain_e_per_dn) / GAIN
-
-    y, x = (slice(o, o + n) for o, n in zip(ORIGIN, WINDOW, strict=True))
-    lost, read_noise = planes["dq"] & UNUSABLE != 0, planes["var_rnoise"]
-    weights = np.where(lost, 0, 1 / np.where(lost, 1, read_noise))[:, y, x]
-    independent = (grid.before + grid.after)[0] / TIME_S**2
-    coadd = RowCoadd(weights, independent, row**2)
-    np.testing.assert_allclose(grid.offsets.weights[0], coadd.weights, rtol=1e-6)
-    mean = detector.read_out(charge, exposure.plan)
-    law = law_of(mean, frame.status, grid)
-    score = law.given(frame.data[None], frame.status[None])
-    expected = coadd.log_prob((frame.data - mean) / TIME_S)
-    expected -= mean.size * np.log(TIME_S)
-    np.testing.assert_allclose(score.log_prob, expected, rtol=1e-7)
-
-    # Without light the weights are even. A jump in the middle of 8 groups makes the
-    # offsets of that integration (8^3 - 8) / 2 / (4^3 - 4) times as large in variance.
-    y, x = (a - o for a, o in zip((5, 5), ORIGIN, strict=True))
+    detector, planes = detector_of(), one_file(flag_map())
+    exposure, _, noise = read(planes, detector, offsets=offsets_calibration())
     quiet = dataclasses.replace(noise, offsets_e_per_s=None)
-    more = noise(detector, 0 * charge, exposure.plan).after
-    more = (more - quiet(detector, 0 * charge, exposure.plan).after)[0, y, x]
-    h = weights[:, y, x] / weights[:, y, x].sum()
-    expected = h[0] ** 2 * (504 / 120 - 1) * (row * TIME_S) ** 2
-    assert abs(more / expected - 1) < 1e-5
+    charge = light * light_on(detector)
+    ours, others = (dense(n(detector, charge, exposure.plan)) for n in (noise, quiet))
+    y, x = np.indices(WINDOW).reshape(2, -1)
+    signs = 1 - 2 * (x % 2)
+    row, column, alternating = (np.array(OFFSETS_E_PER_S) * TIME_S) ** 2
+    shared = row * (y == y[:, None]) + column * (x == x[:, None])
+    shared = shared + alternating * signs * signs[:, None]
 
-    # One set for all integrations keeps each variance and each covariance with a pixel
-    # that lost nothing.
-    pooled = noise(detector, charge, exposure.plan, one_set_of_offsets=True)
-    full, short = dense(grid), dense(pooled)
-    lossy = damaged().ravel()
-    apart = (lossy[:, None] & lossy) & ~np.eye(lossy.size, dtype=bool)
-    np.testing.assert_allclose(short[~apart], full[~apart], rtol=1e-6)
-    assert abs(short - full).max() < 0.5 * (row * TIME_S) ** 2
+    slopes = slopes_by_hand(WINDOW, ORIGIN, light * light_map()).reshape(y.size, -1)
+    overlap = slopes @ slopes.T * GROUP_TIME_S**2 * (N_GROUPS**3 - N_GROUPS) / 12
+    whole = ~damaged().ravel() & (light == 0)
+    exact = whole | whole[:, None] | np.eye(y.size, dtype=bool)
+    expected = shared * np.where(exact, overlap, 1 / N_INTS)
+    np.testing.assert_allclose(ours - others, expected, rtol=0, atol=1e-6 * row)
 
 
 def law_of(mean, status, noise):
