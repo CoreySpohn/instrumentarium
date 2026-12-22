@@ -519,6 +519,33 @@ def test_a_star_of_known_flux():
     np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
 
 
+def test_one_bad_value_spoils_no_other_pixel():
+    """Fails if a NaN, or a ramp in too many pieces, changes what is known elsewhere.
+
+    The pixel with four pieces in one integration keeps the read noise of its other two,
+    and its slopes are averaged by VAR_RNOISE.
+    """
+    flags, many = flag_map(), (4, 6)
+    flags[1, [2, 4, 6], *many] = JUMP
+    planes = one_file(flags)
+    planes["var_poisson"][0, 12, 3] = np.nan
+    exposure, frame = read(planes, detector_of())
+    pieces = np.asarray(exposure.noise.pieces)[:, :, 1:-1, 1:-1]
+    y, x = ORIGIN
+    for at in np.ndindex(WINDOW):
+        there = (at[0] + y, at[1] + x)
+        if there != many:
+            truth = [[b - a for a, b in pieces_of(f[:, *there])] for f in flags]
+            found = [[m for m in p[:, *at].tolist() if m] for p in pieces]
+            assert found == [sorted(p, reverse=True) for p in truth]
+    at = (many[0] - y, many[1] - x)
+    read_e2 = float(exposure.noise.read_variance_e2[at[0] + 1, at[1] + 1])
+    assert read_e2 == pytest.approx(read_map()[many] ** 2, rel=1e-6)
+    slope, weight = planes["sci"][:, *many], 1 / planes["var_rnoise"][:, *many]
+    electrons = slope @ weight / weight.sum() / PHOTMJSR * flat_map()[many] * GAIN
+    assert float(frame.data[at]) == pytest.approx(electrons * TIME_S, rel=1e-6)
+
+
 @pytest.mark.parametrize("header", [HEADER, HEADER | {"BUNIT": "DN/s", "S_FLAT": None}])
 def test_electrons_are_the_recorded_ones(header):
     """Fails if a file before or after the flat field does not match its detector.
@@ -598,6 +625,7 @@ def test_flags_are_unknown_or_reported(monkeypatch):
     names = ("DO_NOT_USE", "UNRELIABLE_SLOPE", "WARM", "JUMP_DET", "REFERENCE_PIXEL")
     for x, name in enumerate(names):
         planes["dq"][:, 0, x] = 1 << NIRCAM_FLAGS[name]
+    planes["dq"][1:, 0, 3] = 0
     status = np.asarray(read(planes, detector)[1].status)
     assert is_unknown(status[0, :5]).tolist() == [True, True, False, False, True]
     assert status[0, 0] & REJECTED and status[0, 2] == BLUR_LEFT_OUT
@@ -612,6 +640,53 @@ def test_flags_are_unknown_or_reported(monkeypatch):
         False,
         False,
     ]
+
+
+def test_a_pixel_without_a_whole_integration(monkeypatch):
+    """Fails if a guess at the lost groups goes unmarked, or the reference file is not
+    used in its own units: counts between two reads.
+
+    The hurt pixels have twice the read noise of the array.
+    """
+    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
+    flags, detector = flag_map(), detector_of(origin_yx=(0, 0), shape=None)
+    hurt = [(8, 8), (8, 7), (9, 9), (9, 6), (7, 8)]
+    planes, noise_dn = one_file(flags), read_map() * np.sqrt(2 * N_FRAMES) / GAIN
+    for at in hurt:
+        planes["var_rnoise"][:, *at] *= 4
+        noise_dn[at] *= 2
+    _, frame = read(planes, detector)
+    marked = np.argwhere(np.asarray(frame.status) == BLUR_LEFT_OUT)
+    assert {tuple(at) for at in marked.tolist()} == set(hurt)
+
+    exposure, frame = read(planes, detector, read_noise_dn=noise_dn)
+    assert not np.any(np.asarray(frame.status))
+    for at in hurt:
+        truth = [b - a for f in flags for a, b in pieces_of(f[:, *at])]
+        found = exposure.noise.pieces[:, :, *at]
+        assert sorted(found[found > 0].tolist()) == sorted(truth)
+        read_e2 = float(exposure.noise.read_variance_e2[at])
+        assert read_e2 == pytest.approx(4 * read_map()[at] ** 2, rel=1e-6)
+
+
+def test_two_ways_to_lose_the_same_groups(monkeypatch):
+    """Fails if a ramp cut in 5 and 5 groups of 11 is told from one in 6, 3 and 2.
+
+    Both have the sums 240 of m^3 - m and 8 of m - 1. In 9 and 2 groups there is no
+    other way.
+    """
+    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
+    cubes, steps = np.full((2, *SHAPE), 1320.0), np.full((2, *SHAPE), 10.0)
+    dq = np.zeros((2, *SHAPE), np.uint32)
+    dq[1, 5, 5:7] = JUMP
+    cubes[1, 5, 5:7], steps[1, 5, 5:7] = (240, 726), (8, 9)
+    planes = dict(
+        sci=0 * cubes + 50, dq=dq, var_rnoise=1 / cubes, var_poisson=1 / steps
+    )
+    header = HEADER | {"NGROUPS": 11, "NINTS": 2}
+    _, frame = read(planes, detector_of(origin_yx=(0, 0), shape=None), header)
+    marked = np.argwhere(np.asarray(frame.status) == BLUR_LEFT_OUT)
+    assert marked.tolist() == [[5, 5]]
 
 
 def test_noise_follows_the_light_it_is_given():
@@ -686,6 +761,7 @@ def test_refusals():
         ("east left", planes, detector, {"VPARITY": 1}, {}),
         ("measured with", planes, detector, {}, {"offsets": other}),
         ("expected planes", cut, detector, {}, {}),
+        ("must be positive", planes, detector, {}, {"read_variance_scale": -0.1}),
         ("kept all", planes | {"dq": planes["dq"] | JUMP}, detector, {}, {}),
     ]
     for message, arrays, camera, changes, options in cases:

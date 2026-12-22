@@ -42,7 +42,7 @@ _WORDS = {bit.name: bit.word for bit in REGISTER}
 GROUPS_LEFT_OUT = _WORDS.get("GROUPS_LEFT_OUT", 0)
 """The slope of a pixel leaves out a part of its ramps, and its noise says so."""
 SUSPECT = _WORDS.get("SUSPECT", 0)
-"""The archive flags a pixel without rejecting it."""
+"""The archive flags a pixel without rejecting it, or its lost groups are a guess."""
 
 _LOSES_GROUPS = ("SATURATED", "JUMP_DET", "AD_FLOOR", "CHARGELOSS")
 
@@ -54,6 +54,7 @@ _POWER_STARTS_AT = (5.0, 10.0, 20.0, 50.0, 100.0)
 # A ramp in more pieces than this is matched to the nearest one with fewer.
 _MAX_PIECES = 3
 _READ_NOISE_SPREAD = 0.2  # tol: statistical, relative spread of read variance by pixel
+_SAME = 1e-3  # tol: algorithm, relative, two variances of one pixel in 32 bits
 
 
 def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
@@ -278,6 +279,7 @@ def read_nircam_frame(
     instrument: str,
     offsets: ReadNoiseCalibration | None = None,
     read_variance_scale: float = 1.0,
+    read_noise_dn: ArrayLike | None = None,
     dark_e_per_s: float = 0.0,
     pointing_offset_mas: ArrayLike = (0.0, 0.0),
     settings: Iterable[str] = (),
@@ -306,6 +308,10 @@ def read_nircam_frame(
             differences of two frames, in which the offsets of the lines count too. So
             with ``offsets`` give the ``rnoise_scale`` of the same calibration, or the
             offsets are in the noise twice.
+        read_noise_dn: Image of the read noise reference file that the header names in
+            R_READNO, cut to the subarray: the noise between two reads, in counts. It
+            tells the pieces of a pixel that kept all groups in no integration, such as
+            one that saturates. Without it such a pixel is marked ``SUSPECT``.
         dark_e_per_s: Dark current that the pipeline subtracted. Its photon noise stays
             in the frame.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
@@ -321,6 +327,8 @@ def read_nircam_frame(
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
     n_frames = int(header["NFRAMES"])
     group_time_s, frame_time_s = float(header["TGROUP"]), float(header["TFRAME"])
+    if not 0 < read_variance_scale < np.inf:
+        raise ValueError("read_variance_scale must be positive")
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
     step = n_frames + int(header["GROUPGAP"])
@@ -340,7 +348,11 @@ def read_nircam_frame(
         )
     lost = _has_any(dq, unknown_flags) | ~np.isfinite(slope)
     good = ~lost & np.isfinite(var_read) & (var_read > 0)
-    pieces, read = _count_groups(
+    read_e2 = None
+    if read_noise_dn is not None:
+        read_e2 = np.square(np.asarray(read_noise_dn) * calibration.gain_e_per_dn)
+        read_e2 = np.broadcast_to(read_e2 / (2 * n_frames), slope.shape[1:])
+    pieces, read, unsure = _count_groups(
         slope,
         var_photon,
         var_read,
@@ -348,16 +360,17 @@ def read_nircam_frame(
         good & _has_any(dq, _LOSES_GROUPS),
         n_groups,
         group_time_s,
+        read_e2,
     )
 
-    cubes = np.sum(pieces**3 - pieces, axis=1)
     recorded = good.any(axis=0)
-    share = np.where(good, cubes, 0) / np.sum(cubes, axis=0)
+    share = 1 / np.where(good, var_read, np.inf)
+    share /= np.where(recorded, np.sum(share, axis=0), 1)
     data = np.sum(share * np.where(good, slope, 0.0), axis=0) * float(plan.live_time_s)
     steps = np.sum(np.maximum(pieces - 1, 0), axis=(0, 1))
     whole = steps == n_integrations * (n_groups - 1)
     reported = set(NIRCAM_FLAGS) - set(unknown_flags) - set(_LOSES_GROUPS)
-    doubtful = np.any(good & _has_any(dq, reported), axis=0)
+    doubtful = unsure | np.any(good & _has_any(dq, reported), axis=0)
     words = np.where(whole, 0, GROUPS_LEFT_OUT) | np.where(doubtful, SUSPECT, 0)
     words = np.where(recorded, words, REJECTED)
     window = _window(detector)
@@ -399,8 +412,9 @@ def read_nircam_frame(
 def _in_electrons(planes, header, detector, calibration):
     """Return slope, flags and variances of the subarray in electrons and seconds."""
     hardware = detector.hardware
-    slope, dq, var_photon, var_read = (
-        np.asarray(planes[name]) for name in ("sci", "dq", "var_poisson", "var_rnoise")
+    slope, var_photon, var_read = (
+        np.asarray(planes[name], dtype=np.float64)
+        for name in ("sci", "var_poisson", "var_rnoise")
     )
     if slope.shape[-2:] != hardware.shape or slope.ndim not in (2, 3):
         raise ValueError(f"expected planes of {hardware.shape}, got {slope.shape}")
@@ -413,7 +427,12 @@ def _in_electrons(planes, header, detector, calibration):
     else:
         flat = 1.0 if hardware.flat is None else np.asarray(hardware.flat)
         scale = np.asarray(hardware.gain_e_per_dn) * flat / _dn_scale(unit)
-    arrays = (slope * scale, dq, var_photon * scale**2, var_read * scale**2)
+    arrays = (
+        slope * scale,
+        np.asarray(planes["dq"]),
+        var_photon * scale**2,
+        var_read * scale**2,
+    )
     return tuple(array.reshape(-1, *hardware.shape) for array in arrays)
 
 
@@ -487,15 +506,18 @@ def _ways_to_lose_groups(n_groups):
     return table, np.sum(table**3 - table, 1), np.sum(np.maximum(table - 1, 0), 1)
 
 
-def _count_groups(slope, var_photon, var_read, good, lossy, n_groups, group_time_s):
+def _count_groups(
+    slope, var_photon, var_read, good, lossy, n_groups, group_time_s, read_e2
+):
     """Find the pieces of every ramp from the two variances of the file.
 
     VAR_RNOISE is 12 r^2 / T^2 over the sum of m^3 - m, with r the read noise of one
     group and T the group time. VAR_POISSON is the median rate over T times the sum of
     m - 1. What stands above the sums is the same in all integrations of a pixel, so one
     integration that kept its groups makes both sums of the others exact. A pixel
-    without one is compared with the rest of the array: its read noise with the median,
-    and its slope takes the place of the median rate.
+    without one is compared with ``read_e2`` or, less surely, with the median of the
+    array, and its slope takes the place of the median rate, over the gain of the
+    pipeline. That gain is the one that relates slope and VAR_POISSON of bright pixels.
 
     Args:
         slope: Electrons/s, shape (integrations, ny, nx).
@@ -505,52 +527,62 @@ def _count_groups(slope, var_photon, var_read, good, lossy, n_groups, group_time
         lossy: Where it has one and lost groups.
         n_groups: Groups of a whole ramp.
         group_time_s: Time from one group to the next.
+        read_e2: Read variance of one group by the reference file, (ny, nx), or None.
 
     Returns:
-        The pieces, (integrations, pieces, ny, nx), and the read variance of one group,
-        (ny, nx).
+        The pieces, (integrations, pieces, ny, nx), the read variance of one group,
+        (ny, nx), and where not exactly one way to lose groups explains the file.
     """
     whole = good & ~lossy
-    if not whole.any():
+    if read_e2 is None and not whole.any():
         raise ValueError("no pixel kept all its groups, so nothing says what one loses")
     table, cubes, steps = _ways_to_lose_groups(n_groups)
     all_cubes, all_steps = n_groups**3 - n_groups, n_groups - 1
+    count = whole.sum(axis=0)
+    known = count > 0
 
-    typical = np.median(var_read[whole]) * all_cubes
-    photons = var_photon[whole].sum() * all_steps * group_time_s
-    gain_ratio = slope[whole].sum() / photons if photons > 0 else np.nan
+    def of_whole(plane, otherwise):
+        mean = np.where(whole, plane, 0).sum(axis=0) / np.maximum(count, 1)
+        return np.where(known, mean, otherwise)
 
-    pieces = np.zeros((len(slope), table.shape[1], *slope.shape[1:]), dtype=np.int64)
+    if read_e2 is None:
+        above_cubes = np.median(var_read[whole]) * all_cubes
+    else:
+        above_cubes = 12 * read_e2 / group_time_s**2
+    above_cubes = of_whole(var_read * all_cubes, above_cubes)
+    pieces = np.zeros((len(slope), _MAX_PIECES, *slope.shape[1:]), dtype=np.int64)
     pieces[:, 0] = np.where(good | ~good.any(axis=0), n_groups, 0)
-    if lossy.any():
-        count = whole.sum(axis=0)
-        known = np.broadcast_to(count > 0, good.shape)[lossy]
-
-        def numerator(plane, otherwise):
-            own = np.where(whole, plane, 0).sum(axis=0) / np.maximum(count, 1)
-            return np.where(known, np.broadcast_to(own, good.shape)[lossy], otherwise)
-
+    with np.errstate(all="ignore"):
         # The median rate counts an integration without a slope as zero.
-        rate = (slope * good.mean(axis=0))[lossy]
-        photon, read = var_photon[lossy], var_read[lossy]
-        with np.errstate(all="ignore"):
-            seen_cubes = np.log(numerator(var_read * all_cubes, typical) / read)
-            top = numerator(var_photon * all_steps, rate / gain_ratio / group_time_s)
-            seen_steps = np.log(top / photon)
-            spread = np.maximum(2 * np.sqrt(photon + read) / rate, 0.02)
-        spread = np.where(known, 0.02, spread)
-        silent = ~np.isfinite(seen_steps)
-        seen_steps[silent], spread[silent] = 0.0, np.inf
-        best, least = np.zeros(len(rate), dtype=np.int64), np.full(len(rate), np.inf)
-        for row, (c, s) in enumerate(zip(cubes, steps, strict=True)):
-            miss = ((seen_cubes - np.log(c)) / _READ_NOISE_SPREAD) ** 2
-            miss += ((seen_steps - np.log(s)) / spread) ** 2
-            closer = miss < least
-            best, least = np.where(closer, row, best), np.where(closer, miss, least)
-        np.moveaxis(pieces, 1, -1)[lossy] = table[best]
+        rate = slope * good.mean(axis=0)
+        spread = 2 * np.sqrt(var_photon + var_read) / rate
+        lit = whole & (var_photon > 0) & np.isfinite(var_photon)
+        bright = lit & (spread > 0) & (spread < 0.7)
+        lit = bright if bright.any() else lit
+        above_steps = rate * var_photon[lit].sum() / rate[lit].sum()
+        above_steps = of_whole(var_photon, above_steps) * all_steps
+        seen = np.log([above_cubes / var_read, above_steps / var_photon])[:, lossy]
+    known = np.broadcast_to(known, good.shape)[lossy]
+    exact = known | (read_e2 is not None)
+    widths = [
+        np.where(exact, _SAME, _READ_NOISE_SPREAD),
+        np.where(known, _SAME, np.maximum(spread[lossy], 0.02)),
+    ]
+    silent = ~np.isfinite(seen)
+    seen, widths = np.where(silent, 0.0, seen), np.where(silent, np.inf, widths)
+    best = np.zeros(len(known), dtype=np.int64)
+    least, second = np.full((2, len(known)), np.inf)
+    for row, shown in enumerate(np.log(np.stack([cubes, steps], axis=1))):
+        miss = np.sum(((seen - shown[:, None]) / widths) ** 2, axis=0)
+        best = np.where(miss < least, row, best)
+        second = np.minimum(second, np.maximum(miss, least))
+        least = np.minimum(miss, least)
+    unsure = np.zeros(good.shape, dtype=bool)
+    unsure[lossy] = ~(exact & (least < 9) & (second - least > 9))
+    np.moveaxis(pieces, 1, -1)[lossy] = table[best]
 
-    kept = np.sum(pieces**3 - pieces, axis=1)
-    slopes = good.sum(axis=0)
-    per_group = np.where(good, var_read * kept, 0.0).sum(axis=0) / np.maximum(slopes, 1)
-    per_group = np.where(slopes > 0, per_group, typical) * group_time_s**2 / 12
-    return pieces, per_group
+    # A pixel without a whole integration has the read noise that its pieces give it.
+    kept = np.where(good, var_read * np.sum(pieces**3 - pieces, axis=1), 0).sum(axis=0)
+    guessed = good.any(axis=0) & (count == 0) & (read_e2 is None)
+    above_cubes = np.where(guessed, kept / np.maximum(good.sum(axis=0), 1), above_cubes)
+    return pieces, above_cubes * group_time_s**2 / 12, unsure.any(axis=0)
