@@ -698,6 +698,11 @@ def _wavefront(modes, weight, xy_m, drift):
     return basis, colouring
 
 
+# The largest diffusion width that a fit may try, over the width of the header. It
+# sizes the margin of real light around the pixels.
+_DIFFUSION_ROOM = 1.5
+
+
 def _detector(header, pixel_scale, detector_shape, readout, **changes):
     """Build the charge response and readout from the detector calibration."""
     ipc = InterpixelCapacitance.from_kernel(header.coupling_kernel())
@@ -705,7 +710,10 @@ def _detector(header, pixel_scale, detector_shape, readout, **changes):
         pixel_scale_arcsec=pixel_scale,
         shape=tuple(detector_shape),
         qe=1.0,
-        response=ChargeResponse(header.diffusion_sigma_um),
+        response=ChargeResponse(
+            header.diffusion_sigma_um,
+            max_sigma_um=_DIFFUSION_ROOM * header.diffusion_sigma_um,
+        ),
         pixel_pitch_um=(header.pixel_pitch_um, header.pixel_pitch_um),
         ipc=ipc,
         gain_e_per_dn=header.gain_e_per_dn,
