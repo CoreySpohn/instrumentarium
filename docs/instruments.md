@@ -102,8 +102,11 @@ grid_noise = noise(detector, charge_e, exposure.plan)
 - Prefer files with one plane per integration (`rateints`, `calints`). There the two
   variances of the file say exactly which groups each pixel lost to jumps and saturation.
 - The variances of the file are not the noise. The pipeline gives the photon noise of other
-  weights than those of its slopes, taken from the data. In unbroken ramps they are off by
-  up to 14 percent, and by up to a factor of two where an integration is lost.
+  weights than those of its slopes, taken from the data. In unbroken ramps their sum is up
+  to 15 percent too large or 6 percent too small. Where one integration of two is lost it
+  is half of the truth.
+- With `offsets`, give the `rnoise_scale` of the same calibration as `read_variance_scale`,
+  because VAR_RNOISE holds the noise of whole lines too.
 - The gain, the flat and the dark current are not in the file. The caller gives them.
 
 ## Frames and the y inversion

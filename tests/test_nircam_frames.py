@@ -16,8 +16,7 @@ from astropy.io import fits
 from chargedup import RampReadout, RowCoadd
 from chargedup import ReadOffsets as RateOffsets
 from chargedup.coupling import apply_kernel
-from coronagraphoto.exposure import REJECTED
-from hwoutils.status import is_left_out, is_unknown
+from hwoutils.status import BLUR_LEFT_OUT, DISK_LEFT_OUT, REJECTED, is_unknown
 from hwoutils.testing import ulps
 from optixstuff import Band, FramePlan
 from optixstuff.light import BandRule, Image
@@ -26,11 +25,14 @@ from priorities import Gaussian, SetLaw
 from scipy.stats import multivariate_normal
 from test_error_budget_registry import SLOPE_CELLS, register
 
-from instrumentarium import NRCALONG_F444W_HEADER, SUB320A335R, ReadNoiseCalibration
+from instrumentarium import (
+    NRCALONG_F444W_HEADER,
+    SUB320A335R,
+    ReadNoiseCalibration,
+    nircam_frames,
+)
 from instrumentarium.nircam_frames import (
-    GROUPS_LEFT_OUT,
     NIRCAM_FLAGS,
-    SUSPECT,
     _slope_factors,
     nircam_detector,
     nircam_zero_point,
@@ -100,6 +102,12 @@ def flag_map():
     flags[1, 3, 9, 6], flags[:, 6:, 9, 6] = JUMP, SATURATED
     flags[0, :, 7, 8], flags[1:, 4:, 7, 8] = SATURATED, SATURATED
     return flags
+
+
+def damaged():
+    """Recorded pixels that lost a part of their ramps."""
+    y, x = (slice(o, o + n) for o, n in zip(ORIGIN, WINDOW, strict=True))
+    return np.any(flag_map() != 0, axis=(0, 1))[y, x]
 
 
 def draw_ramps(rng, repeats, light, *, offsets=None):
@@ -297,7 +305,7 @@ def test_scatter_of_sampled_ramps_is_the_noise():
     pulls = (data.mean(0) - mean).ravel() / np.sqrt(np.diag(covariance) / len(data))
     check("mean", 1 + pulls * np.sqrt(2 / len(data)))
     variance = data.var(0, ddof=1).ravel() / np.diag(covariance)
-    lossy = np.ravel(frame.status) != 0
+    lossy = damaged().ravel()
     assert lossy.sum() == 13
     check("whole", variance[~lossy])
     check("lossy", variance[lossy])
@@ -406,7 +414,7 @@ def test_average_of_the_pipeline():
         for part in (whole, split)
     )
     ratio = np.asarray(ours.variance / theirs.variance)[0]
-    clean = np.asarray(whole.frame.status) == 0
+    clean = ~damaged()
     # A guess reaches the neighbors through the square of the coupling.
     np.testing.assert_allclose(ratio[clean], 1, rtol=1e-4)
     # Another jump in every integration, a jump and saturation, a loss and saturation.
@@ -461,7 +469,7 @@ def test_offsets_are_those_of_a_coadd():
     # that lost nothing.
     pooled = noise(detector, charge, exposure.plan, one_set_of_offsets=True)
     full, short = dense(grid), dense(pooled)
-    lossy = np.ravel(frame.status) != 0
+    lossy = damaged().ravel()
     apart = (lossy[:, None] & lossy) & ~np.eye(lossy.size, dtype=bool)
     np.testing.assert_allclose(short[~apart], full[~apart], rtol=1e-6)
     assert abs(short - full).max() < 0.5 * (row * TIME_S) ** 2
@@ -602,28 +610,26 @@ def test_a_file_becomes_an_exposure(tmp_path):
     assert noise.pieces.shape[0] == 2
 
 
-def test_flags_are_unknown_or_reported():
-    """Fails if a rejected value reaches a fit, or a good slope with a flag is lost."""
+def test_flags_are_unknown_or_reported(monkeypatch):
+    """Fails if a rejected value reaches a fit, or a good slope with a flag is lost.
+
+    Two marks of the register stand in for the two reasons that the reader reports.
+    """
+    monkeypatch.setattr(nircam_frames, "GROUPS_LEFT_OUT", DISK_LEFT_OUT)
+    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     detector = detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flag_map())
     names = ("DO_NOT_USE", "UNRELIABLE_SLOPE", "HOT", "JUMP_DET", "REFERENCE_PIXEL")
     for x, name in enumerate(names):
         planes["dq"][:, 0, x] = 1 << NIRCAM_FLAGS[name]
     status = np.asarray(read(planes, detector).frame.status)
-    unknown = np.asarray(is_unknown(status[0, :5])).tolist()
-    assert unknown == [True, True, False, False, True]
-    assert status[0, 0] & REJECTED and status[0, 2] == SUSPECT
-    # A jump that cost nothing is not reported, and one that did is.
-    assert status[0, 3] == 0 and status[5, 5] == GROUPS_LEFT_OUT
-    assert bool(is_left_out(status[6, 11]))
+    assert is_unknown(status[0, :5]).tolist() == [True, True, False, False, True]
+    assert status[0, 0] & REJECTED and status[0, 2] == BLUR_LEFT_OUT
+    # A jump that cost nothing is not reported. One that did is, and a lost integration.
+    assert status[0, 3] == 0
+    assert status[5, 5] == status[6, 11] == DISK_LEFT_OUT
     chosen = read(planes, detector, unknown_flags=("DO_NOT_USE", "HOT")).frame.status
-    assert np.asarray(is_unknown(chosen[0, :5])).tolist() == [
-        True,
-        False,
-        True,
-        False,
-        False,
-    ]
+    assert is_unknown(chosen[0, :5]).tolist() == [True, False, True, False, False]
 
 
 def test_noise_follows_the_light_it_is_given():
@@ -646,6 +652,12 @@ def test_noise_follows_the_light_it_is_given():
     # Between two powers of the weights the photon variance is linear in the light.
     _, slope = jax.jvp(lambda q: noise(detector, q, plan).before, (charge,), (charge,))
     np.testing.assert_allclose(slope, plain.before, rtol=1e-12)
+    scaled = read(planes, detector, read_variance_scale=0.7).noise(
+        detector, charge, plan
+    )
+    calm = dataclasses.replace(noise, offsets_e_per_s=None)(detector, charge, plan)
+    np.testing.assert_allclose(scaled.after, 0.7 * calm.after, rtol=1e-12)
+    np.testing.assert_allclose(scaled.before, calm.before, rtol=1e-12)
     dark = dataclasses.replace(noise, dark_e_per_s=noise.dark_e_per_s + 0.03)
     extra = dark(detector, 0 * charge, plan).before
     np.testing.assert_allclose(

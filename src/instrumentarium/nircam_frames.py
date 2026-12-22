@@ -49,11 +49,12 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from chargedup.integration import IntegratingDetector
-from coronagraphoto.exposure import REJECTED, Exposure, Frame, read_date
+from coronagraphoto.exposure import Exposure, Frame, read_date
 from coronagraphoto.observatory import ZeroPoint
 from hwoutils.constants import rad2arcsec
 from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
+from hwoutils.status import REGISTER, REJECTED
 from jaxtyping import Array, ArrayLike
 from optixstuff import FramePlan, Pointing
 from optixstuff.spectral import Transmission
@@ -79,11 +80,13 @@ __all__ = [
     "read_nircam_frame",
 ]
 
-GROUPS_LEFT_OUT = 1 << 24
-"""The slope of this pixel leaves out a part of the ramps. Its noise says so. Kind: left
-out."""
-SUSPECT = 1 << 25
-"""The archive flags this pixel without rejecting it. Kind: left out."""
+# A reason that the register does not name yet leaves no mark, rather than a bit that
+# means something else.
+_WORDS = {bit.name: bit.word for bit in REGISTER}
+GROUPS_LEFT_OUT = _WORDS.get("GROUPS_LEFT_OUT", 0)
+"""The slope of a pixel leaves out a part of its ramps, and its noise says so."""
+SUSPECT = _WORDS.get("SUSPECT", 0)
+"""The archive flags a pixel without rejecting it."""
 
 NIRCAM_FLAGS = {
     "DO_NOT_USE": 0,
@@ -186,8 +189,8 @@ def nircam_detector(
 
     It holds what one array has whatever is observed: pixels, diffusion, coupling, gain
     and flat. Read noise and lost groups differ between frames, so the noise comes from
-    the ``SlopeNoise`` of a frame, and not from this detector. The dark current is zero,
-    because the pipeline has subtracted it.
+    the ``SlopeNoise`` of a frame. ``variance`` of this detector is photon noise alone.
+    The dark current is zero, because the pipeline has subtracted it.
 
     Args:
         calibration: Pixel area, gain, coupling and diffusion.
