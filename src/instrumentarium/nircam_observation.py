@@ -929,16 +929,9 @@ def nircam_instrument(
     ote_weight = np.asarray(inputs.pupil_amplitude, dtype=np.float64)
     if min(n_ote_modes, n_si_modes) < 1:
         raise ValueError("n_ote_modes and n_si_modes must both be positive")
-    modes = np.array(
-        zernike_basis(
-            pupil_grid,
-            max(n_ote_modes, n_si_modes),
-            diameter=_stpsf_disk_diameter(npup),
-        ).B
-    )
-    # Piston, tip and tilt belong to the pointing gauge. Truncating their
-    # planes at the disk edge would create spurious modes on a wider pupil.
-    modes[:3] = 0
+    modes = zernike_basis(
+        pupil_grid, max(n_ote_modes, n_si_modes), diameter=_stpsf_disk_diameter(npup)
+    ).B
     ote_basis, ote_colouring = _wavefront(
         modes[:n_ote_modes], ote_weight, xy_m, ote_drift
     )

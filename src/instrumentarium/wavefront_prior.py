@@ -86,20 +86,18 @@ def map_agreement(candidate_nm, reference_nm, support):
     return rms_nm, rms_piston_removed_nm, corr
 
 
-def _zernike_modes(pupil_amplitude, noll, diameter_samples=None):
-    """Noll modes (unit rms, nanometers per unit coefficient) on the pupil array.
+def _zernike_modes(pupil_amplitude, noll, diameter=None):
+    """Noll modes in nm on the pupil array, 1 nm rms over the full disk.
 
-    The default STPSF disk spans the first and last pixel centers unless
-    ``diameter_samples`` (the disk diameter in pixels) is given.
+    A mode goes on beyond the disk. The default STPSF disk spans the first and last
+    pixel centers unless ``diameter`` (over the width of the array) is given.
     """
     if isinstance(pupil_amplitude, jax.core.Tracer):
         raise TypeError("Zernike modes require a concrete pupil_amplitude")
     npup = np.shape(pupil_amplitude)[0]
     grid = PixelGrid.pupil(npup)
-    if diameter_samples is None:
+    if diameter is None:
         diameter = _stpsf_disk_diameter(npup)
-    else:
-        diameter = diameter_samples / npup
     with jax.ensure_compile_time_eval():
         stack = zernike_basis(grid, max(noll), rms_nm=1.0, diameter=diameter).B
         return jnp.take(stack, np.asarray(noll) - 1, axis=0)
@@ -108,8 +106,9 @@ def _zernike_modes(pupil_amplitude, noll, diameter_samples=None):
 class AlignmentTerm(eqx.Module):
     """WSS-to-coronagraph alignment error: Gaussian leaves on low Zernike modes.
 
-    The leaves are the coefficients of unit-rms Noll modes, in nanometers rms, over
-    the STPSF disk, in the telescope plane before the mask.
+    The leaves are the coefficients of Noll modes in the telescope plane before the
+    mask, in nanometers rms over the full STPSF disk, without the obstructions of the
+    pupil.
     The prior mean is zero. Equal widths on the modes of one azimuthal order make the
     prior invariant to rotation and reflection of the pupil frame.
 
@@ -139,7 +138,8 @@ class AlignmentTerm(eqx.Module):
                 Inside JIT, close over this array.
 
         Returns:
-            Modes ``(n_modes, n, n)``, nanometers per unit coefficient.
+            Modes ``(n_modes, n, n)``, nanometers per unit coefficient. They go on
+            where the pupil is dark.
 
         Raises:
             TypeError: The pupil is a JAX tracer.
@@ -478,8 +478,14 @@ def build_si_mode_prior(
         A ``SiModePrior`` and a dictionary of its calibration settings.
     """
     noll = tuple(noll)
-    modes = np.asarray(_zernike_modes(pupil_amplitude, noll, diameter_samples), float)
-    index = np.flatnonzero(np.any(modes != 0, axis=0).ravel())
+    npup = np.shape(pupil_amplitude)[0]
+    if diameter_samples is None:
+        diameter = _stpsf_disk_diameter(npup)
+    else:
+        diameter = diameter_samples / npup
+    modes = np.asarray(_zernike_modes(pupil_amplitude, noll, diameter), float)
+    x, y = np.meshgrid(*PixelGrid.pupil(npup).regular_axes())
+    index = np.flatnonzero(np.hypot(x, y) <= diameter / 2)
     q, _ = np.linalg.qr(modes.reshape(len(noll), -1)[:, index].T)
     sigma_nm = si_sigmas_nm(si_table, noll, floor_nm)
     prior = SiModePrior(

@@ -8,6 +8,7 @@ import pytest
 from astropy.io import fits
 from hwoutils.constants import m2nm, nm2m
 from hwoutils.testing import ulps
+from physicaloptix.elements import noll_zernike
 from test_nircam import _write_bundle
 
 from instrumentarium import NIRCamInputs, SiModePrior, build_si_mode_prior
@@ -123,15 +124,21 @@ def test_f1_mutants_fail(name):
 
 
 def test_alignment_term_defaults_and_basis():
-    """Noll 4 to 11, 5 nm rms per mode, and unit-rms orthogonal modes."""
+    """Noll 4 to 11, 5 nm rms per mode, 1 nm rms over the full disk, and no edge.
+
+    Fails if a mode stops at the disk: the pupil has light in cells beyond it.
+    """
     term = AlignmentTerm()
     assert term.noll == ALIGNMENT_NOLL == tuple(range(4, 12))
     assert term.sigma_nm == ALIGNMENT_SIGMA_NM == 5.0
     pupil = _R < N / 2
     basis = np.asarray(jax.jit(lambda: term.basis_nm(pupil))())
     assert basis.shape == (8, N, N)
-    disk = np.any(basis != 0, axis=0)
-    np.testing.assert_array_equal(disk, _R <= (N - 1) / 2)
+    x, y = _xx - (N - 1) / 2, _yy - (N - 1) / 2
+    closed = [noll_zernike(j, _R / ((N - 1) / 2), np.arctan2(y, x)) for j in term.noll]
+    atol = float(ulps(64, np.abs(closed).max()))
+    np.testing.assert_allclose(basis, closed, rtol=0, atol=atol)
+    disk = _R <= (N - 1) / 2
     gram = basis[:, disk] @ basis[:, disk].T / disk.sum()
     assert np.allclose(gram, np.eye(8), atol=0.05)
     coeffs = np.arange(8.0)

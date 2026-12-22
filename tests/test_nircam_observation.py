@@ -42,6 +42,7 @@ from optixstuff import (
 from optixstuff.data import ExposureData
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid
+from physicaloptix.elements import noll_zernike
 from physicaloptix.elements.stop_renderer import outline_coverage
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -207,16 +208,18 @@ def test_lyot_outline_reproduces_the_public_raster():
 def test_optics_satisfy_the_observation_contract():
     built = _built(5, 0.0)
     assert built.optics.relay.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
-    # This 2x2 patch is outside the STPSF radius of 15.5 pixels. One corner
-    # falls inside the 16-pixel raster radius. Outside the disk the tilt-free
-    # maps are affine, so their mixed second difference vanishes.
+    # The maps are mixtures of Noll modes in every cell. A mode that stopped at the
+    # STPSF radius of 15.5 pixels would leave a step in lit cells of the raster, whose
+    # radius is 16.
+    y, x = (np.indices((NPUP, NPUP)) - 15.5) / 15.5
+    polar = np.hypot(x, y).ravel(), np.arctan2(y, x).ravel()
+    noll = np.stack([noll_zernike(j, *polar) for j in range(1, 12)], axis=1)
     for modes in (built.ote_basis.B, built.optics.si_basis):
         assert len(modes) == 11 - 3
-        patch = np.asarray(modes)[:, :2, 8:10]
-        difference = np.diff(np.diff(patch, axis=1), axis=2)
-        # Four rounded sample values and three additions in the difference.
-        atol = float(ulps(8, np.max(np.abs(patch))))
-        np.testing.assert_allclose(difference, 0, atol=atol, rtol=0)
+        maps = np.asarray(modes).reshape(8, -1).T
+        mixture = np.linalg.lstsq(noll, maps, rcond=None)[0]
+        atol = float(ulps(1024, np.abs(maps).max()))
+        np.testing.assert_allclose(noll @ mixture, maps, atol=atol, rtol=0)
     images = _fractions(built)
     ox.check_node_images(
         images,
