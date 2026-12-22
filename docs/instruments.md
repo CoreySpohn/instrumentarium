@@ -325,9 +325,9 @@ extended beyond them.
 
 The substrate of the coronagraph is a wedge, which tilts the path of the instrument by an
 amount that depends on wavelength. The maps are referred to the mean of the band with the
-curve of STPSF for the long channel (reference 3350 nm, 2500 to 4500 nm) or the short one
-(reference 2100 nm, 1700 to 2300 nm). A mean outside these is refused, and an optic
-without a mask gets no such tilt.
+curve of STPSF for the long channel (reference 3350 nm, 2500 to 5000 nm, fitted up to
+4500 nm) or the short one (reference 2100 nm, 1700 to 2300 nm). A mean outside these is
+refused, and an optic without a mask gets no such tilt.
 
 The pixel basis needs a positive determinant. On which side of north the detector shows
 east is the parity of the pointing.

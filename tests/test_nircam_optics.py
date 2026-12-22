@@ -619,7 +619,7 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
     for band, options in (
         (short[0], {}),
         (long[0], short[1]),
-        (Band(4600.0, 5000.0), {}),
+        (Band(5000.0, 5200.0), {}),
     ):
         with pytest.raises(ValueError, match="no curve of the wedge"):
             path(whole, band, **options)

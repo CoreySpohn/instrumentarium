@@ -134,7 +134,8 @@ _TELESCOPE_DIAMETER_M = 6.603464
 # https://github.com/spacetelescope/stpsf/blob/develop/stpsf/optics.py
 _WEDGE_CURVES_NM = (
     ((1700.0, 2300.0), (-1620.3792, 3240.7584)),
-    ((2500.0, 4500.0), (-134.9596, 1939.0256, -8683.2786, 12515.1242)),
+    # Fitted up to 4500 nm. STPSF uses it for F460M and F480M too, and so does this.
+    ((2500.0, 5000.0), (-134.9596, 1939.0256, -8683.2786, 12515.1242)),
 )
 
 _NODE_MATCH_RTOL = 1e-6  # tol: algorithm, node match, float32 epsilon is 1.2e-7
@@ -335,7 +336,7 @@ def _si_wedge_correction_nm(pupil, diameter_m, reference_nm, band, response):
         raise ValueError(
             f"no curve of the wedge leads from {reference_nm} nm to the mean of the "
             f"band, {mean_nm:.0f} nm. They hold for 1700 to 2300 nm (reference 2100) "
-            "and 2500 to 4500 nm (reference 3350). Give si_tilt_reference_nm=None for "
+            "and 2500 to 5000 nm (reference 3350). Give si_tilt_reference_nm=None for "
             "maps that are referred to the band"
         )
     ref, mean = np.polyval(curve[0], np.array([reference_nm, mean_nm]) * nm2um)
