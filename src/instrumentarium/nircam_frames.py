@@ -1,45 +1,9 @@
 """NIRCam frames of the JWST pipeline: electrons, the detector and the noise.
 
 A slope image of the pipeline (``rateints`` or ``calints``) becomes what a fit compares:
-an ``Exposure``, a ``Frame`` in electrons and its ``GridNoise``.
-
-**Units, one chain.** Each factor enters once, and in one place.
-
-================================= ============================== ==================
-From                              To                             Multiply by
-================================= ============================== ==================
-MJy/sr in the file                counts/s, flat-fielded         1 / PHOTMJSR
-counts/s, flat-fielded            counts/s as recorded           flat
-counts/s as recorded              electrons/s                    gain
-electrons/s                       electrons in the frame         time
-Jy of a star                      electrons/s, all pixels        zero point
-Jy of a star                      photons/s/m^2/nm               1 / (h wavelength)
-================================= ============================== ==================
-
-``read_nircam_frame`` does the first four. ``nircam_zero_point`` is the fifth,
-``gain / (PHOTMJSR 1e6 PIXAR_SR)``, and the only place of the pixel's solid angle.
-``hwoutils`` does the last. The time is that from the reset to the last read, summed
-over the integrations, so the frame holds what ``IntegratingDetector.read_out`` gives
-for the light of the whole exposure. The flat of the file is undone, because photon
-noise counts recorded electrons, and because the detector that the camera reads applies
-the same map to the light.
-
-**Noise.** The pipeline fits a line to the groups of a ramp, piece by piece where a jump
-or saturation breaks it, with weights that grow toward the ends of the piece as the
-signal to noise does. The variance of a slope is linear in the light,
-
-    ``var = rate * photon + read``
-
-and both terms follow from how many groups each piece has. The file does not hold that
-number, but its two variances name it: VAR_RNOISE goes as one over the sum of
-``m^3 - m`` over the pieces of ``m`` groups, and VAR_POISSON as one over the sum of
-``m - 1``. VAR_POISSON is used for nothing else. It was formed from the data, and it is
-the photon noise of other weights than those of the slope.
-
-Sources: the pipeline's description of ramp fitting
-(https://stcal.readthedocs.io/en/latest/stcal/ramp_fitting/description.html), its flags
-(https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html)
-and the source of its ramp fit, ``slope_fitter.c`` in stcal 1.22.
+an ``Exposure`` that says how it was read, and a ``Frame`` in electrons. The page
+*Instrument builders* of the documentation has the chain of units, the law of the noise
+and the sources of both.
 """
 
 from collections.abc import Iterable, Mapping
@@ -50,16 +14,14 @@ import jax.numpy as jnp
 import numpy as np
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame
-from coronagraphoto.observatory import ZeroPoint
 from hwoutils.constants import rad2arcsec
-from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.status import REGISTER, REJECTED
 from jaxtyping import Array, ArrayLike
 from optixstuff import FramePlan, Pointing
-from optixstuff.spectral import Transmission
 from priorities import GridNoise, ReadOffsets
 
+from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
 from instrumentarium.nircam_observation import NIRCamHeader, _detector
 from instrumentarium.nircam_readout import (
     NIRCamSubarray,
@@ -68,13 +30,8 @@ from instrumentarium.nircam_readout import (
 )
 
 __all__ = [
-    "GROUPS_LEFT_OUT",
-    "NIRCAM_FLAGS",
-    "NIRCAM_UNKNOWN_FLAGS",
-    "SUSPECT",
     "SlopeNoise",
     "nircam_detector",
-    "nircam_zero_point",
     "open_nircam_file",
     "read_nircam_frame",
 ]
@@ -86,61 +43,6 @@ GROUPS_LEFT_OUT = _WORDS.get("GROUPS_LEFT_OUT", 0)
 """The slope of a pixel leaves out a part of its ramps, and its noise says so."""
 SUSPECT = _WORDS.get("SUSPECT", 0)
 """The archive flags a pixel without rejecting it."""
-
-NIRCAM_FLAGS = {
-    "DO_NOT_USE": 0,
-    "SATURATED": 1,
-    "JUMP_DET": 2,
-    "DROPOUT": 3,
-    "OUTLIER": 4,
-    "PERSISTENCE": 5,
-    "AD_FLOOR": 6,
-    "CHARGELOSS": 7,
-    "NON_SCIENCE": 9,
-    "DEAD": 10,
-    "HOT": 11,
-    "WARM": 12,
-    "LOW_QE": 13,
-    "RC": 14,
-    "TELEGRAPH": 15,
-    "NONLINEAR": 16,
-    "BAD_REF_PIXEL": 17,
-    "NO_FLAT_FIELD": 18,
-    "NO_GAIN_VALUE": 19,
-    "NO_LIN_CORR": 20,
-    "NO_SAT_CHECK": 21,
-    "UNRELIABLE_BIAS": 22,
-    "UNRELIABLE_DARK": 23,
-    "UNRELIABLE_SLOPE": 24,
-    "UNRELIABLE_FLAT": 25,
-    "OPEN": 26,
-    "ADJ_OPEN": 27,
-    "FLUX_ESTIMATED": 28,
-    "MSA_FAILED_OPEN": 29,
-    "OTHER_BAD_PIXEL": 30,
-    "REFERENCE_PIXEL": 31,
-}
-"""Bit number of each quality flag of the pipeline. Bit 8 is reserved."""
-
-NIRCAM_UNKNOWN_FLAGS = (
-    "DO_NOT_USE",
-    "DROPOUT",
-    "OUTLIER",
-    "NON_SCIENCE",
-    "DEAD",
-    "RC",
-    "TELEGRAPH",
-    "BAD_REF_PIXEL",
-    "NO_FLAT_FIELD",
-    "NO_GAIN_VALUE",
-    "UNRELIABLE_SLOPE",
-    "FLUX_ESTIMATED",
-    "REFERENCE_PIXEL",
-)
-"""Flags that make a value unknown: it is rejected, is no measurement of the light, or
-scatters in a way that no variance in the file describes. All others are reported and
-do not stop a read. A jump or saturation is reported: the slope of the groups that are
-left is good, and the noise knows how few they are."""
 
 _LOSES_GROUPS = ("SATURATED", "JUMP_DET", "AD_FLOOR", "CHARGELOSS")
 
@@ -226,31 +128,6 @@ def nircam_detector(
         flat_support=support,
     )
     return IntegratingDetector(hardware, oversample, origin_yx=origin_yx, shape=shape)
-
-
-def nircam_zero_point(
-    calibration: NIRCamHeader,
-    detector: IntegratingDetector,
-    relative_response: Transmission,
-    *,
-    fraction_passed: ArrayLike | None,
-) -> ZeroPoint:
-    """Return the electrons per second of a source of 1 Jy, all pixels together.
-
-    Args:
-        calibration: PHOTMJSR and PIXAR_SR. PHOTMJSR may be newer than the one in a
-            frame, which only undoes what was done to that file.
-        detector: From ``nircam_detector``. It holds the gain.
-        relative_response: Relative electrons per photon against wavelength.
-        fraction_passed: Share of the light that the pupil stop passed when PHOTMJSR was
-            measured, or None if PHOTMJSR is corrected for the stop.
-
-    Returns:
-        The gain of a ``coronagraphoto.observatory.Instrument``.
-    """
-    jy_per_dn = mjy_per_sr_to_jy(calibration.photmjsr, calibration.pixar_sr)
-    rate = detector.hardware.gain_e_per_dn / jy_per_dn
-    return ZeroPoint(rate, relative_response, fraction_passed)
 
 
 class SlopeNoise(eqx.Module):

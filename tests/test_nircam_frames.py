@@ -16,7 +16,7 @@ from astropy.io import fits
 from chargedup import RampReadout
 from chargedup import ReadOffsets as RateOffsets
 from chargedup.coupling import apply_kernel
-from hwoutils.status import BLUR_LEFT_OUT, DISK_LEFT_OUT, REJECTED, is_unknown
+from hwoutils.status import BLUR_LEFT_OUT, MISFIT_LEFT_OUT, REJECTED, is_unknown
 from hwoutils.testing import ulps
 from optixstuff import Band, FramePlan
 from optixstuff.light import BandRule, Image
@@ -31,14 +31,14 @@ from instrumentarium import (
     ReadNoiseCalibration,
     nircam_frames,
 )
+from instrumentarium.nircam_flags import NIRCAM_FLAGS
 from instrumentarium.nircam_frames import (
-    NIRCAM_FLAGS,
     _slope_factors,
     nircam_detector,
-    nircam_zero_point,
     open_nircam_file,
     read_nircam_frame,
 )
+from instrumentarium.nircam_observation import nircam_zero_point
 
 DECISIONS = {
     cell: register(f"slope scatter {cell}", tails=2, level=1e-4 / len(SLOPE_CELLS))
@@ -564,11 +564,11 @@ def test_flags_are_unknown_or_reported(monkeypatch):
 
     Two marks of the register stand in for the two reasons that the reader reports.
     """
-    monkeypatch.setattr(nircam_frames, "GROUPS_LEFT_OUT", DISK_LEFT_OUT)
+    monkeypatch.setattr(nircam_frames, "GROUPS_LEFT_OUT", MISFIT_LEFT_OUT)
     monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     detector = detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flag_map())
-    names = ("DO_NOT_USE", "UNRELIABLE_SLOPE", "HOT", "JUMP_DET", "REFERENCE_PIXEL")
+    names = ("DO_NOT_USE", "UNRELIABLE_SLOPE", "WARM", "JUMP_DET", "REFERENCE_PIXEL")
     for x, name in enumerate(names):
         planes["dq"][:, 0, x] = 1 << NIRCAM_FLAGS[name]
     status = np.asarray(read(planes, detector)[1].status)
@@ -576,8 +576,8 @@ def test_flags_are_unknown_or_reported(monkeypatch):
     assert status[0, 0] & REJECTED and status[0, 2] == BLUR_LEFT_OUT
     # A jump that cost nothing is not reported. One that did is, and a lost integration.
     assert status[0, 3] == 0
-    assert status[5, 5] == status[6, 11] == DISK_LEFT_OUT
-    _, chosen = read(planes, detector, unknown_flags=("DO_NOT_USE", "HOT"))
+    assert status[5, 5] == status[6, 11] == MISFIT_LEFT_OUT
+    _, chosen = read(planes, detector, unknown_flags=("DO_NOT_USE", "WARM"))
     assert is_unknown(chosen.status[0, :5]).tolist() == [
         True,
         False,
