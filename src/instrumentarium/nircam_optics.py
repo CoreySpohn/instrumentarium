@@ -25,18 +25,16 @@ toward -y.
 """
 
 from collections.abc import Sequence
-from typing import ClassVar
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import HostGrid, as_float_leaf
-from jaxtyping import Array, ArrayLike
+from hwoutils.leaves import as_float_leaf
+from jaxtyping import ArrayLike
 from optixstuff import Placement
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Transmission
-from physicaloptix.core import AbstractChromaticOp, Field, PlaneKind
+from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
     CoordinateInversion,
@@ -46,6 +44,7 @@ from physicaloptix.elements import (
     PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
+    TabulatedPhaseScreen,
     tilt_free_basis,
     zernike_basis,
 )
@@ -56,49 +55,9 @@ from physicaloptix.transforms import AffineFraunhofer, FullBandFraunhofer
 from instrumentarium.nircam import NIRCamInputs, _stpsf_disk_diameter
 from instrumentarium.nircam_observation import _si_wedge_correction_nm, lyot_outline
 
-__all__ = ["TabulatedPhaseScreen", "nircam_optics"]
+__all__ = ["nircam_optics"]
 
 _TILTS = 3  # Noll modes 1 to 3 are piston, tip and tilt.
-
-
-class TabulatedPhaseScreen(AbstractChromaticOp):
-    """A path measured at some wavelengths, linear in wavelength between them.
-
-    The path is interpolated, and only then divided by the wavelength. A wavelength
-    outside the table is refused.
-
-    Attributes:
-        opd_nm: Path at each wavelength of the table, shape (K, n, n).
-        wavelengths_nm: Increasing wavelengths of the table in nm, K of them.
-        grid: Pupil grid of the maps.
-    """
-
-    opd_nm: Array = eqx.field(converter=as_float_leaf)
-    wavelengths_nm: HostGrid = eqx.field(static=True, converter=HostGrid)
-    grid: PixelGrid
-    plane: ClassVar[PlaneKind] = PlaneKind.PUPIL
-
-    def __check_init__(self):
-        """Refuse maps that do not belong to the table or to the grid."""
-        table = self.wavelengths_nm.values
-        if self.opd_nm.shape != (table.size, *self.grid.shape):
-            raise ValueError(
-                f"expected maps of shape {(table.size, *self.grid.shape)}, one per "
-                f"wavelength, got {self.opd_nm.shape}"
-            )
-        if not np.all(np.diff(table) > 0):
-            raise ValueError("the wavelengths of the table must increase")
-
-    def spectral_breaks_nm(self) -> np.ndarray:
-        """Return the wavelengths of the table, where the path changes its slope."""
-        return self.wavelengths_nm.values
-
-    def at_wavelength(self, wavelength_nm: ArrayLike):
-        """Return the screen at one wavelength in nm, which may be traced."""
-        opd = interp_linear(
-            wavelength_nm, self.wavelengths_nm, self.opd_nm, axis=0, tail="raise"
-        )
-        return SampledPhaseScreen(opd, self.grid).at_wavelength(wavelength_nm)
 
 
 def nircam_optics(

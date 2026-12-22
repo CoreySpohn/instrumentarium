@@ -35,7 +35,7 @@ from instrumentarium import (
 )
 from instrumentarium.nircam_frames import nircam_detector
 from instrumentarium.nircam_observation import nircam_zero_point
-from instrumentarium.nircam_optics import TabulatedPhaseScreen, nircam_optics
+from instrumentarium.nircam_optics import nircam_optics
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
 
@@ -288,11 +288,6 @@ def test_a_tilt_counts_by_the_side_of_the_mask():
     assert np.abs(pointed - shifted).max() > 0.1 * pointed.max()
 
 
-@pytest.mark.xfail(
-    raises=ValueError,
-    strict=True,
-    reason="a live optic of physicaloptix reaches named modes at the entrance only",
-)
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
 def test_a_wavefront_reaches_the_instrument_modes():
     """Fails if a wavefront misses a named mode behind the mask, or replaces it."""
@@ -583,31 +578,6 @@ def test_the_common_camera_reads_it():
         shifted[:, 1:], star[:, :-1], rtol=0, atol=1e-8 * star.max()
     )
     assert np.abs(pointed - shifted).max() > star.max()
-
-
-def test_path_between_measured_wavelengths():
-    """Fails if phase and not path is interpolated, or a table is extended.
-
-    Two maps of 90 and 30 nm at 3000 and 3600 nm give 70 nm at 3200 nm.
-    """
-    pupil = PixelGrid.pupil(4)
-    maps = np.stack([np.full((4, 4), 90.0), np.full((4, 4), 30.0)])
-    screen = TabulatedPhaseScreen(maps, (3000.0, 3600.0), pupil)
-    expected = np.exp(2j * np.pi * 70.0 / 3200.0)
-
-    @eqx.filter_jit
-    def bound(screen, nm):
-        return screen.at_wavelength(nm).transmission
-
-    got = bound(screen, jnp.asarray(3200.0))
-    np.testing.assert_allclose(got, expected, rtol=0, atol=float(ulps(16, 1.0)))
-    np.testing.assert_array_equal(screen.spectral_breaks_nm(), [3000.0, 3600.0])
-    with pytest.raises(eqx.EquinoxRuntimeError, match="knot range"):
-        bound(screen, jnp.asarray(3601.0)).block_until_ready()
-    with pytest.raises(ValueError, match="increase"):
-        TabulatedPhaseScreen(maps, (3600.0, 3000.0), pupil)
-    with pytest.raises(ValueError, match="one per"):
-        TabulatedPhaseScreen(maps, (3000.0,), pupil)
 
 
 def test_what_a_channel_has():
