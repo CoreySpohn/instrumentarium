@@ -294,8 +294,6 @@ def test_scatter_of_sampled_ramps_is_the_noise():
             truth = pieces_of(flags[i, :, y + at[0], x + at[1]])
             found = noise.pieces[i, :, at[0] + 1, at[1] + 1]
             assert sorted(b - a for a, b in truth) == sorted(found[found > 0].tolist())
-    # The mean of the flat is in the gain of the detector and not in the file's.
-    assert abs(float(noise.pipeline_gain_ratio) - 1) < 0.01
 
     def check(cell, ratios):
         z = NormalDist().inv_cdf(1 - DECISIONS[cell].tail_level)
@@ -609,12 +607,13 @@ def test_noise_follows_the_light_it_is_given():
     # Between two powers of the weights the photon variance is linear in the light.
     _, slope = jax.jvp(lambda q: noise(detector, q, plan).before, (charge,), (charge,))
     np.testing.assert_allclose(slope, plain.before, rtol=1e-12)
-    scaled, _ = read(planes, detector, read_variance_scale=0.7)
-    scaled = scaled.noise(detector, charge, plan)
-    calm = dataclasses.replace(noise, offsets_e_per_s=None)(detector, charge, plan)
-    np.testing.assert_allclose(scaled.after, 0.7 * calm.after, rtol=1e-12)
-    np.testing.assert_allclose(scaled.before, calm.before, rtol=1e-12)
-    dark = dataclasses.replace(noise, dark_e_per_s=noise.dark_e_per_s + 0.03)
+    options = dict(offsets=offsets_calibration(), read_variance_scale=0.7)
+    scaled = read(planes, detector, **options)[0].noise(detector, charge, plan)
+    calm = dataclasses.replace(noise, read_variance_e2=0.7 * noise.read_variance_e2)
+    calm = calm(detector, charge, plan)
+    for a, b in zip(jax.tree.leaves(scaled), jax.tree.leaves(calm), strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-12)
+    dark = read(planes, detector, dark_e_per_s=0.03)[0].noise
     extra = dark(detector, 0 * charge, plan).before
     np.testing.assert_allclose(
         extra, noise(detector, 0 * charge + 0.03 * TIME_S, plan).before, rtol=1e-12

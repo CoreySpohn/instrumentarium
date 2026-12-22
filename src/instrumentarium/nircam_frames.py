@@ -263,10 +263,8 @@ class SlopeNoise(eqx.Module):
         pieces: Groups in each unbroken piece of the ramps, 0 for none, integers of
             shape (integrations, pieces, y, x). A pixel without a slope counts as
             unbroken, because its charge still reaches its neighbors.
-        read_variance_e2: Variance of the read noise of one group in the file, (y, x).
-        read_variance_scale: Factor on that variance, which the choice of weights by the
-            pipeline does not know.
-        dark_e_per_s: Dark current that the pipeline subtracted, (y, x).
+        read_variance_e2: Variance of the read noise of one group, (y, x).
+        dark_e_per_s: Dark current that the pipeline subtracted.
         offsets_e_per_s: Standard deviations, in the slope of one unbroken ramp of a
             faint pixel, of the offsets of a row, of a column and of the alternating
             pattern. Or None.
@@ -275,21 +273,17 @@ class SlopeNoise(eqx.Module):
             by groups in the piece and by power of the weights, (n_groups + 1, 6).
         read_factors: Read variance of a slope times the group time squared, over that
             of one group, same shape.
-        pipeline_gain_ratio: The gain that VAR_POISSON was formed with, over that of
-            the detector. If it is not near one, one of the two misstates photon noise.
         photons_share_pieces: Whether the pipeline weighted the pieces of a ramp by
             their photon noise too, as it did before version 3.0.
     """
 
     pieces: Array
     read_variance_e2: Array
-    read_variance_scale: Array
     dark_e_per_s: Array
     offsets_e_per_s: Array | None
     group_time_s: Array
     photon_factors: Array
     read_factors: Array
-    pipeline_gain_ratio: Array
     photons_share_pieces: bool = eqx.field(static=True)
 
     def __call__(
@@ -354,7 +348,7 @@ class SlopeNoise(eqx.Module):
         spread = jnp.sum(share**2 * self.read_factors[m, power], axis=(0, 1))
 
         window = _window(detector)
-        after = self.read_variance_scale * (read * spread)[window] * groups**2
+        after = (read * spread)[window] * groups**2
         offsets = None
         if self.offsets_e_per_s is not None:
             # One set of offsets stands for the average of those of all integrations.
@@ -404,8 +398,8 @@ def read_nircam_frame(
     target: str,
     instrument: str,
     offsets: ReadNoiseCalibration | None = None,
-    read_variance_scale: ArrayLike = 1.0,
-    dark_e_per_s: ArrayLike = 0.0,
+    read_variance_scale: float = 1.0,
+    dark_e_per_s: float = 0.0,
     pointing_offset_mas: ArrayLike = (0.0, 0.0),
     settings: Iterable[str] = (),
     unknown_flags: Iterable[str] = NIRCAM_UNKNOWN_FLAGS,
@@ -430,8 +424,8 @@ def read_nircam_frame(
             differences of two frames, in which the offsets of the lines count too. So
             with ``offsets`` give the ``rnoise_scale`` of the same calibration, or the
             offsets are in the noise twice.
-        dark_e_per_s: Dark current that the pipeline subtracted, a scalar or a map of
-            the subarray. Its photon noise stays in the frame.
+        dark_e_per_s: Dark current that the pipeline subtracted. Its photon noise stays
+            in the frame.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
         settings: Settings of the observatory that hold during the exposure.
         unknown_flags: Names in ``NIRCAM_FLAGS`` that make a value unknown.
@@ -462,7 +456,7 @@ def read_nircam_frame(
         )
     lost = _has_any(dq, unknown_flags) | ~np.isfinite(slope)
     good = ~lost & np.isfinite(var_read) & (var_read > 0)
-    pieces, read, gain_ratio = _count_groups(
+    pieces, read = _count_groups(
         slope,
         var_photon,
         var_read,
@@ -485,19 +479,16 @@ def read_nircam_frame(
     window = _window(detector)
 
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
-    dark = np.broadcast_to(np.asarray(dark_e_per_s, dtype=np.float64), read.shape)
     if int(header["VPARITY"]) != -1:
         raise ValueError("the camera needs an image with north up and east left")
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
-        read_variance_e2=as_float_leaf(_cut(read, detector)),
-        read_variance_scale=as_float_leaf(read_variance_scale),
-        dark_e_per_s=as_float_leaf(_cut(dark, detector)),
+        read_variance_e2=as_float_leaf(read_variance_scale * _cut(read, detector)),
+        dark_e_per_s=as_float_leaf(dark_e_per_s),
         offsets_e_per_s=None if offsets is None else _widths(offsets, header, detector),
         group_time_s=as_float_leaf(group_time_s),
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
-        pipeline_gain_ratio=as_float_leaf(gain_ratio),
         photons_share_pieces=int(str(header["CAL_VER"]).split(".")[0]) < 3,
     )
     exposure = _ReadExposure(
@@ -632,8 +623,8 @@ def _count_groups(slope, var_photon, var_read, good, lossy, n_groups, group_time
         group_time_s: Time from one group to the next.
 
     Returns:
-        The pieces, (integrations, pieces, ny, nx), the read variance of one group,
-        (ny, nx), and the gain behind VAR_POISSON over the gain of the slope.
+        The pieces, (integrations, pieces, ny, nx), and the read variance of one group,
+        (ny, nx).
     """
     whole = good & ~lossy
     if not whole.any():
@@ -678,4 +669,4 @@ def _count_groups(slope, var_photon, var_read, good, lossy, n_groups, group_time
     slopes = good.sum(axis=0)
     per_group = np.where(good, var_read * kept, 0.0).sum(axis=0) / np.maximum(slopes, 1)
     per_group = np.where(slopes > 0, per_group, typical) * group_time_s**2 / 12
-    return pieces, per_group, gain_ratio
+    return pieces, per_group
