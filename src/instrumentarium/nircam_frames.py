@@ -17,7 +17,7 @@ from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame
 from hwoutils.constants import rad2arcsec
 from hwoutils.leaves import as_float_leaf
-from hwoutils.status import REGISTER, REJECTED
+from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
 from jaxtyping import Array, ArrayLike
 from optixstuff import FramePlan, Pointing
 from packaging.version import Version
@@ -38,14 +38,6 @@ __all__ = [
     "open_nircam_file",
     "read_nircam_frame",
 ]
-
-# A reason that the register does not name yet leaves no mark, rather than a bit that
-# means something else.
-_WORDS = {bit.name: bit.word for bit in REGISTER}
-GROUPS_LEFT_OUT = _WORDS.get("GROUPS_LEFT_OUT", 0)
-"""The slope of a pixel leaves out a part of its ramps, and its noise says so."""
-SUSPECT = _WORDS.get("SUSPECT", 0)
-"""The archive flags a pixel without rejecting it, or its lost groups are a guess."""
 
 _LOSES_GROUPS = ("SATURATED", "JUMP_DET", "AD_FLOOR", "CHARGELOSS")
 
@@ -232,16 +224,6 @@ class SlopeNoise(eqx.Module):
         )
 
 
-class _ReadExposure(Exposure):
-    """An exposure that says how it was read, until ``Exposure`` has the field."""
-
-    noise: SlopeNoise
-
-    def __init__(self, identity, *, noise, **fields):
-        super().__init__(identity, **fields)
-        self.noise = noise
-
-
 def _normalized(weights, axis):
     total = jnp.sum(weights, axis=axis, keepdims=True)
     return weights / jnp.where(total > 0, total, 1)
@@ -378,7 +360,7 @@ def read_nircam_frame(
         read_factors=as_float_leaf(read_factors),
         photons_share_pieces=Version(str(header["CAL_VER"])).release < (3,),
     )
-    exposure = _ReadExposure(
+    exposure = Exposure(
         identity,
         target=target,
         instrument=instrument,

@@ -16,7 +16,7 @@ from astropy.io import fits
 from chargedup import RampReadout
 from chargedup import ReadOffsets as RateOffsets
 from chargedup.coupling import apply_kernel
-from hwoutils.status import BLUR_LEFT_OUT, MISFIT_LEFT_OUT, REJECTED, is_unknown
+from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT, is_unknown
 from hwoutils.testing import ulps
 from optixstuff import Band, FramePlan
 from optixstuff.light import BandRule, Image
@@ -29,7 +29,6 @@ from instrumentarium import (
     NRCALONG_F444W_HEADER,
     SUB320A335R,
     ReadNoiseCalibration,
-    nircam_frames,
 )
 from instrumentarium.nircam_flags import NIRCAM_FLAGS
 from instrumentarium.nircam_frames import (
@@ -495,13 +494,13 @@ def test_a_star_of_known_flux():
     zero_point = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=None)
     photons_per_s_m2_nm = flux_jy * 1e-26 / (6.62607015e-34 * rule.nodes_nm)
     rate = rule.weights_nm * photons_per_s_m2_nm
-    rate = rate @ zero_point.electrons_per_photon_m2(rule.nodes_nm)
+    rate = rate @ zero_point.electrons_per_photon_m2(rule)
     assert abs(float(rate) * TIME_S / electrons - 1) < 1e-6
     # A rate measured behind a stop that passes a quarter is four times that of no stop.
     behind = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=0.25)
     np.testing.assert_allclose(
-        behind.electrons_per_photon_m2(rule.nodes_nm),
-        4 * zero_point.electrons_per_photon_m2(rule.nodes_nm),
+        behind.electrons_per_photon_m2(rule),
+        4 * zero_point.electrons_per_photon_m2(rule),
         rtol=1e-12,
     )
 
@@ -529,20 +528,12 @@ def test_a_star_of_known_flux():
     np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
 
 
-@pytest.fixture
-def marks(monkeypatch):
-    """Two bits of the register stand in for the two reasons that the reader reports."""
-    monkeypatch.setattr(nircam_frames, "GROUPS_LEFT_OUT", MISFIT_LEFT_OUT)
-    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
-
-
 def suspects(frame):
     """The pixels that a frame marks as suspect."""
-    marked = np.argwhere(np.asarray(frame.status) & BLUR_LEFT_OUT)
+    marked = np.argwhere(np.asarray(frame.status) & SUSPECT)
     return {tuple(at) for at in marked.tolist()}
 
 
-@pytest.mark.usefixtures("marks")
 def test_one_bad_value_spoils_no_other_pixel():
     """Fails if a NaN, or a ramp in too many pieces, changes what is known elsewhere.
 
@@ -644,7 +635,6 @@ def test_a_file_becomes_an_exposure(tmp_path):
     assert exposure.noise.pieces.shape[0] == 2
 
 
-@pytest.mark.usefixtures("marks")
 def test_flags_are_unknown_or_reported():
     """Fails if a rejected value reaches a fit, or a good slope with a flag is lost."""
     detector = detector_of(origin_yx=(0, 0), shape=None)
@@ -655,10 +645,10 @@ def test_flags_are_unknown_or_reported():
     planes["dq"][1:, 0, 3] = 0
     status = np.asarray(read(planes, detector)[1].status)
     assert is_unknown(status[0, :5]).tolist() == [True, True, False, False, True]
-    assert status[0, 0] & REJECTED and status[0, 2] == BLUR_LEFT_OUT
+    assert status[0, 0] & REJECTED and status[0, 2] == SUSPECT
     # A jump that cost nothing is not reported. One that did is, and a lost integration.
     assert status[0, 3] == 0
-    assert status[5, 5] == status[6, 11] == MISFIT_LEFT_OUT
+    assert status[5, 5] == status[6, 11] == GROUPS_LEFT_OUT
     _, chosen = read(planes, detector, unknown_flags=("DO_NOT_USE", "WARM"))
     assert is_unknown(chosen.status[0, :5]).tolist() == [
         True,
@@ -669,7 +659,6 @@ def test_flags_are_unknown_or_reported():
     ]
 
 
-@pytest.mark.usefixtures("marks")
 def test_a_pixel_without_a_whole_integration():
     """Fails if a guess at the lost groups goes unmarked, or the reference file is not
     used in its own units: counts between two reads.
@@ -707,7 +696,6 @@ def test_a_pixel_without_a_whole_integration():
     )
 
 
-@pytest.mark.usefixtures("marks")
 def test_two_ways_to_lose_the_same_groups():
     """Fails if a ramp cut in 5 and 5 groups of 11 is told from one in 6, 3 and 2.
 
