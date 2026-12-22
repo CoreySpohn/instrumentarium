@@ -486,6 +486,9 @@ def test_a_star_of_known_flux():
     planes = {name: np.stack([plane] * N_INTS) for name, plane in planes.items()}
     _, frame = read(planes, detector)
     assert abs(float(frame.data.sum()) / electrons - 1) < 1e-6
+    # A file made with an older PHOTMJSR differs by that factor, which is undone.
+    older = read(planes, detector, HEADER | {"PHOTMJSR": 1.1 * PHOTMJSR})[1].data
+    np.testing.assert_allclose(1.1 * older, frame.data, rtol=1e-12)
 
     curve = Transmission([3880.0, 4300.0, 5000.0], [0.4, 1.0, 0.7])
     rule = BandRule.from_band(Band(3880.0, 5000.0), curve)
@@ -494,6 +497,13 @@ def test_a_star_of_known_flux():
     rate = rule.weights_nm * photons_per_s_m2_nm
     rate = rate @ zero_point.electrons_per_photon_m2(rule.nodes_nm)
     assert abs(float(rate) * TIME_S / electrons - 1) < 1e-6
+    # A rate measured behind a stop that passes a quarter is four times that of no stop.
+    behind = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=0.25)
+    np.testing.assert_allclose(
+        behind.electrons_per_photon_m2(rule.nodes_nm),
+        4 * zero_point.electrons_per_photon_m2(rule.nodes_nm),
+        rtol=1e-12,
+    )
 
     # That light through the detector is the image, and the file of it gives it back.
     detector = detector_of(oversample=2, origin_yx=(0, 0), shape=None)
@@ -519,12 +529,13 @@ def test_a_star_of_known_flux():
     np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
 
 
-def test_one_bad_value_spoils_no_other_pixel():
+def test_one_bad_value_spoils_no_other_pixel(monkeypatch):
     """Fails if a NaN, or a ramp in too many pieces, changes what is known elsewhere.
 
     The pixel with four pieces in one integration keeps the read noise of its other two,
-    and its slopes are averaged by VAR_RNOISE.
+    and its slopes are averaged by VAR_RNOISE. No way to lose groups fits it exactly.
     """
+    monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     flags, many = flag_map(), (4, 6)
     flags[1, [2, 4, 6], *many] = JUMP
     planes = one_file(flags)
@@ -539,6 +550,7 @@ def test_one_bad_value_spoils_no_other_pixel():
             found = [[m for m in p[:, *at].tolist() if m] for p in pieces]
             assert found == [sorted(p, reverse=True) for p in truth]
     at = (many[0] - y, many[1] - x)
+    assert int(frame.status[at]) & BLUR_LEFT_OUT
     read_e2 = float(exposure.noise.read_variance_e2[at[0] + 1, at[1] + 1])
     assert read_e2 == pytest.approx(read_map()[many] ** 2, rel=1e-6)
     slope, weight = planes["sci"][:, *many], 1 / planes["var_rnoise"][:, *many]
@@ -652,12 +664,14 @@ def test_a_pixel_without_a_whole_integration(monkeypatch):
     """Fails if a guess at the lost groups goes unmarked, or the reference file is not
     used in its own units: counts between two reads.
 
-    The hurt pixels have twice the read noise of the array.
+    The hurt pixels have twice the read noise of the array, and the gain of the pipeline
+    is a fifth higher than that of the detector.
     """
     monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     flags, detector = flag_map(), detector_of(origin_yx=(0, 0), shape=None)
     hurt = [(8, 8), (8, 7), (9, 9), (9, 6), (7, 8)]
     planes, noise_dn = one_file(flags), read_map() * np.sqrt(2 * N_FRAMES) / GAIN
+    planes["var_poisson"] /= 1.2
     for at in hurt:
         planes["var_rnoise"][:, *at] *= 4
         noise_dn[at] *= 2
@@ -674,23 +688,35 @@ def test_a_pixel_without_a_whole_integration(monkeypatch):
         read_e2 = float(exposure.noise.read_variance_e2[at])
         assert read_e2 == pytest.approx(4 * read_map()[at] ** 2, rel=1e-6)
 
+    # One integration may come without its axis.
+    single = {name: plane[1] for name, plane in planes.items()}
+    once = HEADER | {"NINTS": 1}
+    exposure, frame = read(single, detector, once, read_noise_dn=noise_dn)
+    found = exposure.noise.pieces[0, :, 9, 6]
+    assert sorted(found[found > 0].tolist()) == [3, 3]
+    assert frame.data[9, 6] / exposure.plan.live_time_s == pytest.approx(
+        float(planes["sci"][1, 9, 6] / PHOTMJSR * flat_map()[9, 6] * GAIN), rel=1e-6
+    )
+
 
 def test_two_ways_to_lose_the_same_groups(monkeypatch):
     """Fails if a ramp cut in 5 and 5 groups of 11 is told from one in 6, 3 and 2.
 
-    Both have the sums 240 of m^3 - m and 8 of m - 1. In 9 and 2 groups there is no
-    other way.
+    Both have the sums 240 of m^3 - m and 8 of m - 1. For 9 and 2 groups there is no
+    other way. Each flag that takes groups out is one to look behind.
     """
     monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     cubes, steps = np.full((2, *SHAPE), 1320.0), np.full((2, *SHAPE), 10.0)
     dq = np.zeros((2, *SHAPE), np.uint32)
-    dq[1, 5, 5:7] = JUMP
+    dq[1, 5, 5:7] = [1 << NIRCAM_FLAGS[name] for name in ("AD_FLOOR", "CHARGELOSS")]
     cubes[1, 5, 5:7], steps[1, 5, 5:7] = (240, 726), (8, 9)
     planes = dict(
         sci=0 * cubes + 50, dq=dq, var_rnoise=1 / cubes, var_poisson=1 / steps
     )
     header = HEADER | {"NGROUPS": 11, "NINTS": 2}
-    _, frame = read(planes, detector_of(origin_yx=(0, 0), shape=None), header)
+    detector = detector_of(origin_yx=(0, 0), shape=None)
+    exposure, frame = read(planes, detector, header)
+    assert sorted(exposure.noise.pieces[1, :, 5, 6].tolist()) == [0, 2, 9]
     marked = np.argwhere(np.asarray(frame.status) == BLUR_LEFT_OUT)
     assert marked.tolist() == [[5, 5]]
 
@@ -712,6 +738,7 @@ def test_noise_follows_the_light_it_is_given():
         for a, b in zip(jax.tree.leaves(other), jax.tree.leaves(plain), strict=True):
             np.testing.assert_allclose(a, b, rtol=0, atol=float(ulps(16, jnp.max(b))))
 
+    assert not np.any(noise(detector, -charge, plan).before)
     # Between two powers of the weights the photon variance is linear in the light.
     _, slope = jax.jvp(lambda q: noise(detector, q, plan).before, (charge,), (charge,))
     np.testing.assert_allclose(slope, plain.before, rtol=1e-12)
@@ -764,7 +791,7 @@ def test_refusals():
     cut = {name: plane[:, 1:] for name, plane in planes.items()}
     averaged = {name: plane[0] for name, plane in planes.items()}
     cases = [
-        ("not 5 frames", planes, detector, {"TGROUP": 9.0}, {}),
+        ("TGROUP is", planes, detector, {"TGROUP": 9.0}, {}),
         ("one group", planes, detector, {"NGROUPS": 1}, {}),
         ("rateints or calints", averaged, detector, {}, {}),
         ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
