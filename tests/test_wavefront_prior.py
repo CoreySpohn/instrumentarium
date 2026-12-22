@@ -20,6 +20,7 @@ from instrumentarium.wavefront_prior import (
     AlignmentTerm,
     LagModelRecord,
     WssWavefrontPrior,
+    _zernike_modes,
     field_term_opd_nm,
     map_agreement,
     si_sigmas_nm,
@@ -126,7 +127,8 @@ def test_f1_mutants_fail(name):
 def test_alignment_term_defaults_and_basis():
     """Noll 4 to 11, 5 nm rms per mode, 1 nm rms over the full disk, and no edge.
 
-    Fails if a mode stops at the disk: the pupil has light in cells beyond it.
+    Fails if a mode stops at the disk, because the pupil has light in cells beyond it,
+    or if it grows in the corners.
     """
     term = AlignmentTerm()
     assert term.noll == ALIGNMENT_NOLL == tuple(range(4, 12))
@@ -135,7 +137,8 @@ def test_alignment_term_defaults_and_basis():
     basis = np.asarray(jax.jit(lambda: term.basis_nm(pupil))())
     assert basis.shape == (8, N, N)
     x, y = _xx - (N - 1) / 2, _yy - (N - 1) / 2
-    closed = [noll_zernike(j, _R / ((N - 1) / 2), np.arctan2(y, x)) for j in term.noll]
+    rho = np.minimum(_R, (N - 1) / 2 + np.sqrt(0.5)) / ((N - 1) / 2)
+    closed = [noll_zernike(j, rho, np.arctan2(y, x)) for j in term.noll]
     atol = float(ulps(64, np.abs(closed).max()))
     np.testing.assert_allclose(basis, closed, rtol=0, atol=atol)
     disk = _R <= (N - 1) / 2
@@ -201,7 +204,11 @@ def test_si_sigmas_floor_and_group(tmp_path):
 
 
 def test_si_mode_prior_terms(tmp_path):
-    """One sigma of defocus and one sigma outside the disk each cost half a nat."""
+    """One sigma of defocus and one of a pixel on the disk each cost half a nat.
+
+    Fails if a map is charged for what it holds beyond the disk. Of the pixel the modes
+    take a share, the square of its row of the basis.
+    """
     table = _si_table(tmp_path / "si.fits", np.full(len(SI_NOLL), 9.0))
     dtype = jnp.asarray(1.0).dtype
     prior, summary = build_si_mode_prior(AMP, table, diameter_samples=N, dtype=dtype)
@@ -227,13 +234,24 @@ def test_si_mode_prior_terms(tmp_path):
         0.0, rel=0, abs=float(ulps(16, ulps(16, residual_scale)))
     )
     assert prior.log_prob(defocus_m) == on_mode["si_modes"] + on_mode["si_rest"]
-    rest = np.zeros((N, N))
-    rest[0, 0] = 2.0 * nm2m
-    rest_m = jnp.asarray(rest, dtype)
-    assert float(prior.parts(rest_m)["si_modes"]) == 0.0
-    assert float(prior.log_prob(rest_m)) == pytest.approx(
-        -0.5, rel=0, abs=float(ulps(4, half_nat))
+    # 5 nm of spherical aberration on the whole array, held beyond the disk.
+    held_nm = 5.0 * np.asarray(_zernike_modes(AMP, (11,), N)[0])
+    held = prior.parts(jnp.asarray(held_nm * nm2m, dtype))
+    residual_scale = jnp.asarray(0.5 * disk.sum() * (5.0 / 2.0) ** 2, dtype)
+    assert float(held["si_rest"]) == pytest.approx(
+        0.0, rel=0, abs=float(ulps(16, ulps(16, residual_scale)))
     )
+    at = (N // 2, N // 2)
+    row = np.asarray(prior.si_basis)[
+        np.flatnonzero(disk).searchsorted(at[0] * N + at[1])
+    ]
+    for where, cost in ((at, -0.5 * (1 - row @ row)), ((0, 0), 0.0)):
+        rest = np.zeros((N, N))
+        rest[where] = 2.0 * nm2m
+        parts = prior.parts(jnp.asarray(rest, dtype))
+        assert float(parts["si_rest"]) == pytest.approx(
+            cost, rel=0, abs=float(ulps(64, half_nat))
+        )
 
 
 @pytest.mark.medium(reason="QR of 18 modes on the native 1023-sample STPSF disk")

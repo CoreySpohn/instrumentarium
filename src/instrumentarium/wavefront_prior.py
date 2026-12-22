@@ -86,18 +86,23 @@ def map_agreement(candidate_nm, reference_nm, support):
     return rms_nm, rms_piston_removed_nm, corr
 
 
-def _zernike_modes(pupil_amplitude, noll, diameter=None):
-    """Noll modes in nm on the pupil array, 1 nm rms over the full disk.
+def _disk(pupil_amplitude, diameter_samples=None):
+    """The grid of a pupil array and the width of the Zernike disk on it.
 
-    A mode goes on beyond the disk. The default STPSF disk spans the first and last
-    pixel centers unless ``diameter`` (over the width of the array) is given.
+    The default STPSF disk spans the first and last pixel centers unless
+    ``diameter_samples`` (the disk diameter in pixels) is given.
     """
+    npup = np.shape(pupil_amplitude)[0]
+    if diameter_samples is None:
+        return PixelGrid.pupil(npup), _stpsf_disk_diameter(npup)
+    return PixelGrid.pupil(npup), diameter_samples / npup
+
+
+def _zernike_modes(pupil_amplitude, noll, diameter_samples=None):
+    """Noll modes in nm on the pupil array, 1 nm rms over the full disk of ``_disk``."""
     if isinstance(pupil_amplitude, jax.core.Tracer):
         raise TypeError("Zernike modes require a concrete pupil_amplitude")
-    npup = np.shape(pupil_amplitude)[0]
-    grid = PixelGrid.pupil(npup)
-    if diameter is None:
-        diameter = _stpsf_disk_diameter(npup)
+    grid, diameter = _disk(pupil_amplitude, diameter_samples)
     with jax.ensure_compile_time_eval():
         stack = zernike_basis(grid, max(noll), rms_nm=1.0, diameter=diameter).B
         return jnp.take(stack, np.asarray(noll) - 1, axis=0)
@@ -138,8 +143,8 @@ class AlignmentTerm(eqx.Module):
                 Inside JIT, close over this array.
 
         Returns:
-            Modes ``(n_modes, n, n)``, nanometers per unit coefficient. They go on
-            where the pupil is dark.
+            Modes ``(n_modes, n, n)``, nanometers per unit coefficient, held at the
+            value of the rim beyond the disk.
 
         Raises:
             TypeError: The pupil is a JAX tracer.
@@ -406,12 +411,16 @@ def si_sigmas_nm(table_path, noll=SI_NOLL, floor_nm=5.0, group=SI_GROUP):
 class SiModePrior(eqx.Module):
     """Log prior of a science-instrument OPD offset map.
 
+    It speaks about the exit-pupil disk only. What a map holds beyond it, such as the
+    held values of ``AlignmentTerm.opd_nm``, costs nothing, and a fit of single pixels
+    there has no prior.
+
     Attributes:
         si_index: Flat indices of the exit-pupil disk.
         si_basis: Orthonormal (over the disk) Zernike basis, ``(n_disk, n_modes)``.
         si_sigma: Prior sd of each orthonormal coefficient (meters times
             ``sqrt(n_disk)``: a mode of RMS ``s`` has coefficient ``s sqrt(n_disk)``).
-        si_eps: Per-pixel sd of the SI remainder outside the modes (meters).
+        si_eps: Per-pixel sd on the disk of what the modes leave over (meters).
     """
 
     si_index: Array
@@ -428,12 +437,11 @@ class SiModePrior(eqx.Module):
         Returns:
             ``{"si_modes": ..., "si_rest": ...}``.
         """
-        si = jnp.ravel(d_si_m)
-        disk = si[self.si_index]
+        disk = jnp.ravel(d_si_m)[self.si_index]
         # Sum products pairwise across the disk. A single long float32 dot
         # loses accuracy even for a field lying wholly in the mode span.
         coeff = jnp.sum(self.si_basis * disk[:, None], axis=0)
-        rest = si.at[self.si_index].add(-(self.si_basis @ coeff))
+        rest = disk - self.si_basis @ coeff
         return {
             "si_modes": -0.5 * jnp.sum((coeff / self.si_sigma) ** 2),
             "si_rest": -0.5 * jnp.sum((rest / self.si_eps) ** 2),
@@ -478,13 +486,9 @@ def build_si_mode_prior(
         A ``SiModePrior`` and a dictionary of its calibration settings.
     """
     noll = tuple(noll)
-    npup = np.shape(pupil_amplitude)[0]
-    if diameter_samples is None:
-        diameter = _stpsf_disk_diameter(npup)
-    else:
-        diameter = diameter_samples / npup
-    modes = np.asarray(_zernike_modes(pupil_amplitude, noll, diameter), float)
-    x, y = np.meshgrid(*PixelGrid.pupil(npup).regular_axes())
+    modes = np.asarray(_zernike_modes(pupil_amplitude, noll, diameter_samples), float)
+    grid, diameter = _disk(pupil_amplitude, diameter_samples)
+    x, y = np.meshgrid(*grid.regular_axes())
     index = np.flatnonzero(np.hypot(x, y) <= diameter / 2)
     q, _ = np.linalg.qr(modes.reshape(len(noll), -1)[:, index].T)
     sigma_nm = si_sigmas_nm(si_table, noll, floor_nm)

@@ -208,12 +208,14 @@ def test_lyot_outline_reproduces_the_public_raster():
 def test_optics_satisfy_the_observation_contract():
     built = _built(5, 0.0)
     assert built.optics.relay.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
-    # The maps are mixtures of Noll modes in every cell. A mode that stopped at the
-    # STPSF radius of 15.5 pixels would leave a step in lit cells of the raster, whose
-    # radius is 16.
+    # The maps are mixtures of three planes and the Noll modes, which are held from half
+    # a diagonal of a cell beyond the STPSF radius of 15.5 pixels. A mode that stopped
+    # at that radius would leave a step in lit cells of the raster, whose radius is 16.
     y, x = (np.indices((NPUP, NPUP)) - 15.5) / 15.5
-    polar = np.hypot(x, y).ravel(), np.arctan2(y, x).ravel()
-    noll = np.stack([noll_zernike(j, *polar) for j in range(1, 12)], axis=1)
+    rho, theta = np.hypot(x, y).ravel(), np.arctan2(y, x).ravel()
+    held = np.minimum(rho, 1 + np.sqrt(0.5) / 15.5)
+    noll = [noll_zernike(j, rho if j < 4 else held, theta) for j in range(1, 12)]
+    noll = np.stack(noll, axis=1)
     for modes in (built.ote_basis.B, built.optics.si_basis):
         assert len(modes) == 11 - 3
         maps = np.asarray(modes).reshape(8, -1).T
@@ -230,6 +232,12 @@ def test_optics_satisfy_the_observation_contract():
     )
     assert float(images.data.sum()) > 0.0
     assert float(built.optics.response_at(built.quadrature.nodes_nm[0]).min()) > 0.0
+
+
+def test_a_pupil_wider_than_the_disk_gets_no_tilt_among_its_modes():
+    """Fails if tip and tilt, which are no planes beyond the disk, stay as modes."""
+    inputs = dataclasses.replace(_inputs(), pupil_amplitude=jnp.ones((NPUP, NPUP)))
+    assert len(build(order=5, inputs=inputs).ote_basis.B) == 11 - 3
 
 
 @pytest.mark.parametrize("achromatic", [False, True], ids=["cube", "map"])

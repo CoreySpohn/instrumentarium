@@ -932,6 +932,9 @@ def nircam_instrument(
     modes = zernike_basis(
         pupil_grid, max(n_ote_modes, n_si_modes), diameter=_stpsf_disk_diameter(npup)
     ).B
+    # Piston, tip and tilt belong to the pointing. Beyond the disk they are held and no
+    # planes, so on a pupil that is lit there they would stay as modes.
+    modes = modes.at[:3].set(0)
     ote_basis, ote_colouring = _wavefront(
         modes[:n_ote_modes], ote_weight, xy_m, ote_drift
     )
