@@ -548,7 +548,7 @@ def _count_groups(
         # The median rate counts an integration without a slope as zero.
         rate = slope * good.mean(axis=0)
         spread = 2 * np.sqrt(var_photon + var_read) / rate
-        lit = whole & (var_photon > 0) & np.isfinite(var_photon)
+        lit = whole & (var_photon > 0)
         bright = lit & (spread > 0) & (spread < 0.7)
         lit = bright if bright.any() else lit
         above_steps = rate * var_photon[lit].sum() / rate[lit].sum()

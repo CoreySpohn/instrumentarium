@@ -640,7 +640,7 @@ def test_flags_are_unknown_or_reported(monkeypatch):
     monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     detector = detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flag_map())
-    names = ("DO_NOT_USE", "UNRELIABLE_SLOPE", "WARM", "JUMP_DET", "REFERENCE_PIXEL")
+    names = ("DO_NOT_USE", "HOT", "WARM", "JUMP_DET", "REFERENCE_PIXEL")
     for x, name in enumerate(names):
         planes["dq"][:, 0, x] = 1 << NIRCAM_FLAGS[name]
     planes["dq"][1:, 0, 3] = 0
@@ -703,20 +703,26 @@ def test_two_ways_to_lose_the_same_groups(monkeypatch):
     """Fails if a ramp cut in 5 and 5 groups of 11 is told from one in 6, 3 and 2.
 
     Both have the sums 240 of m^3 - m and 8 of m - 1. For 9 and 2 groups there is no
-    other way. Each flag that takes groups out is one to look behind.
+    other way. Each flag that takes groups out is one to look behind. The bright pixel
+    without a whole integration tells 4 and 4 groups from 5 by its light, also in a
+    faint field with a NaN.
     """
     monkeypatch.setattr(nircam_frames, "SUSPECT", BLUR_LEFT_OUT)
     cubes, steps = np.full((2, *SHAPE), 1320.0), np.full((2, *SHAPE), 10.0)
     dq = np.zeros((2, *SHAPE), np.uint32)
     dq[1, 5, 5:7] = [1 << NIRCAM_FLAGS[name] for name in ("AD_FLOOR", "CHARGELOSS")]
     cubes[1, 5, 5:7], steps[1, 5, 5:7] = (240, 726), (8, 9)
-    planes = dict(
-        sci=0 * cubes + 50, dq=dq, var_rnoise=1 / cubes, var_poisson=1 / steps
-    )
+    dq[:, 5, 8], cubes[:, 5, 8], steps[:, 5, 8] = JUMP, 120, 6
+    light = np.full(cubes.shape, 0.5)
+    light[:, 5, 8] = 500
+    planes = dict(sci=light, dq=dq, var_rnoise=1 / cubes, var_poisson=2 * light / steps)
+    planes["var_poisson"][0, 0, 0] = np.nan
+    noise_dn = np.sqrt(N_FRAMES / 6) * GROUP_TIME_S * flat_map() / PHOTMJSR
     header = HEADER | {"NGROUPS": 11, "NINTS": 2}
     detector = detector_of(origin_yx=(0, 0), shape=None)
-    exposure, frame = read(planes, detector, header)
+    exposure, frame = read(planes, detector, header, read_noise_dn=noise_dn)
     assert sorted(exposure.noise.pieces[1, :, 5, 6].tolist()) == [0, 2, 9]
+    assert sorted(exposure.noise.pieces[1, :, 5, 8].tolist()) == [0, 4, 4]
     marked = np.argwhere(np.asarray(frame.status) == BLUR_LEFT_OUT)
     assert marked.tolist() == [[5, 5]]
 
