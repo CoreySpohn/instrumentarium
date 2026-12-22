@@ -1,7 +1,7 @@
 """NIRCam frames of the JWST pipeline: electrons, the detector and the noise.
 
-A slope image of the pipeline (``rate``, ``rateints``, ``cal`` or ``calints``) becomes
-what a fit compares: an ``Exposure``, a ``Frame`` in electrons and its ``GridNoise``.
+A slope image of the pipeline (``rateints`` or ``calints``) becomes what a fit compares:
+an ``Exposure``, a ``Frame`` in electrons and its ``GridNoise``.
 
 **Units, one chain.** Each factor enters once, and in one place.
 
@@ -159,7 +159,7 @@ def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Read the arrays and the header values of a slope image.
 
     Args:
-        path: A ``rate``, ``rateints``, ``cal`` or ``calints`` file.
+        path: A ``rateints`` or ``calints`` file.
 
     Returns:
         The planes and the header that ``read_nircam_frame`` takes. The keywords of the
@@ -262,9 +262,8 @@ class SlopeNoise(eqx.Module):
 
     Attributes:
         pieces: Groups in each unbroken piece of the ramps, 0 for none, integers of
-            shape (planes, pieces, y, x). A plane is an integration, or the whole
-            exposure if the file holds the average of its integrations. A pixel without
-            a slope counts as unbroken, because its charge still reaches its neighbors.
+            shape (integrations, pieces, y, x). A pixel without a slope counts as
+            unbroken, because its charge still reaches its neighbors.
         read_variance_e2: Variance of the read noise of one group in the file, (y, x).
         read_variance_scale: Factor on that variance, which the choice of weights by the
             pipeline does not know.
@@ -365,7 +364,7 @@ class SlopeNoise(eqx.Module):
         if self.offsets_e_per_s is not None:
             widths, weights = self.offsets_e_per_s * time_s, planes[:, *window]
             shared = jnp.sum(weights**2, axis=0)
-            if one_set_of_offsets or len(planes) == 1:
+            if one_set_of_offsets:
                 shared, weights = 1 / plan.n_frames, None
             # Any weights that give a slope overlap with the even ones by the square of
             # the even ones. What a pixel takes up beyond that is its own.
@@ -421,16 +420,13 @@ def read_nircam_frame(
 ) -> NIRCamFrame:
     """Turn a slope image of the pipeline into electrons with their noise.
 
-    A file with one plane per integration is averaged here, with the weights that the
-    pipeline gives them in its own average, one over VAR_RNOISE. Prefer such a file: in
-    the average of the pipeline a pixel that lost groups can only be matched to the
-    likeliest way of losing them. In simulated ramps that puts the variance of such a
-    pixel off by up to 18 percent, and by a third if its integrations lost different
-    parts.
+    The integrations are averaged here, with the weights that the pipeline gives them in
+    its own average, one over VAR_RNOISE. A file that holds the average of several is
+    refused: it does not say which of them lost groups.
 
     Args:
         planes: ``sci``, ``dq``, ``var_poisson`` and ``var_rnoise`` of the whole
-            subarray, of shape (ny, nx) or (integration, ny, nx).
+            subarray, of shape (integration, ny, nx), or (ny, nx) if there is only one.
         header: Values by FITS keyword, of both the primary and the SCI header.
         detector: From ``nircam_detector``. Its window says which pixels to keep.
         identity: Name of the exposure.
@@ -465,9 +461,11 @@ def read_nircam_frame(
     )
 
     slope, dq, var_photon, var_read = _in_electrons(planes, header, detector)
-    if len(slope) not in (1, n_integrations):
-        raise ValueError(f"{len(slope)} planes for {n_integrations} integrations")
-    averaged = n_integrations // len(slope)
+    if len(slope) != n_integrations:
+        raise ValueError(
+            f"{len(slope)} planes for {n_integrations} integrations; read the rateints "
+            "or calints file, which holds one for each"
+        )
     lost = _has_any(dq, unknown_flags) | ~np.isfinite(slope)
     good = ~lost & np.isfinite(var_read) & (var_read > 0)
     pieces, read, gain_ratio = _count_groups(
@@ -477,7 +475,6 @@ def read_nircam_frame(
         good,
         good & _has_any(dq, _LOSES_GROUPS),
         n_groups,
-        averaged,
         group_time_s,
     )
 
@@ -608,34 +605,19 @@ def _pieces_within(groups, count, longest):
                 yield (m, *rest)
 
 
-def _ways_to_lose_groups(n_groups, averaged):
-    """Return ways to lose groups: the lengths of the pieces, and what the file shows.
-
-    In the average of several integrations either one of them lost groups, as after a
-    jump, or all lost the same ones, as in a pixel that saturates.
+def _ways_to_lose_groups(n_groups):
+    """Return the ways to cut a ramp, and what the file shows of each.
 
     Returns:
         Lengths of the pieces, one row per way, those with fewest pieces first, and the
-        sums of m^3 - m and of m - 1 that the two variances of such a pixel show.
+        sums of m^3 - m and of m - 1 behind the two variances.
     """
-    ways = sorted(_pieces_within(n_groups, _MAX_PIECES, n_groups), key=len)
-    rows = [way * averaged for way in ways if way]
-    if averaged > 1:
-        rows = [(n_groups,) * (averaged - 1) + way for way in ways] + rows
-    table = np.zeros((len(rows), max(map(len, rows))), dtype=np.int64)
-    for row, way in zip(table, rows, strict=True):
-        row[: len(way)] = way
-    cubes = np.sum(table**3 - table, axis=1)
-    steps = np.sum(np.maximum(table - 1.0, 0), axis=1)
-    if averaged > 1:
-        # The median rate counts an integration without a slope as zero.
-        steps[0] *= averaged / (averaged - 1)
-    return table, cubes, steps
+    ways = sorted(_pieces_within(n_groups, _MAX_PIECES, n_groups), key=len)[1:]
+    table = np.array([way + (0,) * (_MAX_PIECES - len(way)) for way in ways])
+    return table, np.sum(table**3 - table, 1), np.sum(np.maximum(table - 1, 0), 1)
 
 
-def _count_groups(
-    slope, var_photon, var_read, good, lossy, n_groups, averaged, group_time_s
-):
+def _count_groups(slope, var_photon, var_read, good, lossy, n_groups, group_time_s):
     """Find the pieces of every ramp from the two variances of the file.
 
     VAR_RNOISE is 12 r^2 / T^2 over the sum of m^3 - m, with r the read noise of one
@@ -646,32 +628,30 @@ def _count_groups(
     and its slope takes the place of the median rate.
 
     Args:
-        slope: Electrons/s, shape (planes, ny, nx).
+        slope: Electrons/s, shape (integrations, ny, nx).
         var_photon: VAR_POISSON of the slope.
         var_read: VAR_RNOISE of the slope.
-        good: Where a plane has a slope.
+        good: Where an integration has a slope.
         lossy: Where it has one and lost groups.
         n_groups: Groups of a whole ramp.
-        averaged: Integrations in one plane.
         group_time_s: Time from one group to the next.
 
     Returns:
-        The pieces, (planes, pieces, ny, nx), the read variance of one group, (ny, nx),
-        and the gain behind VAR_POISSON over the gain of the slope.
+        The pieces, (integrations, pieces, ny, nx), the read variance of one group,
+        (ny, nx), and the gain behind VAR_POISSON over the gain of the slope.
     """
     whole = good & ~lossy
     if not whole.any():
         raise ValueError("no pixel kept all its groups, so nothing says what one loses")
-    table, cubes, steps = _ways_to_lose_groups(n_groups, averaged)
-    all_cubes = averaged * (n_groups**3 - n_groups)
-    all_steps = averaged * (n_groups - 1)
+    table, cubes, steps = _ways_to_lose_groups(n_groups)
+    all_cubes, all_steps = n_groups**3 - n_groups, n_groups - 1
 
     typical = np.median(var_read[whole]) * all_cubes
     photons = var_photon[whole].sum() * all_steps * group_time_s
     gain_ratio = slope[whole].sum() / photons if photons > 0 else np.nan
 
     pieces = np.zeros((len(slope), table.shape[1], *slope.shape[1:]), dtype=np.int64)
-    pieces[:, :averaged] = np.where(good | ~good.any(axis=0), n_groups, 0)[:, None]
+    pieces[:, 0] = np.where(good | ~good.any(axis=0), n_groups, 0)
     if lossy.any():
         count = whole.sum(axis=0)
         known = np.broadcast_to(count > 0, good.shape)[lossy]
@@ -680,7 +660,7 @@ def _count_groups(
             own = np.where(whole, plane, 0).sum(axis=0) / np.maximum(count, 1)
             return np.where(known, np.broadcast_to(own, good.shape)[lossy], otherwise)
 
-        # As in the table, the median rate counts a lost integration as zero.
+        # The median rate counts an integration without a slope as zero.
         rate = (slope * good.mean(axis=0))[lossy]
         photon, read = var_photon[lossy], var_read[lossy]
         with np.errstate(all="ignore"):

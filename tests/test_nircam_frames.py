@@ -196,18 +196,12 @@ def fit_ramps(groups, flags, *, old_weights=False):
     return top, by_both, by_read, by_photons
 
 
-def files(groups, flags, *, average=False, old_weights=False):
+def files(groups, flags, *, old_weights=False):
     """Yield the planes of one calibrated file for each repeat."""
     top, both, read, photons = fit_ramps(groups, flags, old_weights=old_weights)
     dq = np.bitwise_or.reduce(flags, axis=1)
     lost = np.all(flags & SATURATED, axis=1)
     dq = dq | np.where(lost, UNUSABLE, 0)
-    if average:
-        top, both, read, photons = (
-            x.sum(1, keepdims=True) for x in (top, both, read, photons)
-        )
-        merged = np.bitwise_or.reduce(dq, axis=0) & ~UNUSABLE
-        dq = (merged | np.where(lost.all(axis=0), UNUSABLE, 0))[None]
     flat = flat_map()
     with np.errstate(all="ignore"):
         slope = top / both / flat * PHOTMJSR
@@ -218,7 +212,7 @@ def files(groups, flags, *, average=False, old_weights=False):
         planes = dict(sci=slope[k], var_rnoise=read[k], var_poisson=photons[k])
         planes = {name: np.float32(plane) for name, plane in planes.items()}
         planes["dq"] = np.uint32(dq)
-        yield {n: p[0] for n, p in planes.items()} if average else planes
+        yield planes
 
 
 def one_file(flags, **options):
@@ -399,35 +393,6 @@ def test_covariance_of_coupled_slopes(version):
         assert abs(w @ ours @ w / (w @ truth @ w) - 1) < 0.013
 
 
-def test_average_of_the_pipeline():
-    """Fails if a file with one plane is read as if it held one integration.
-
-    Its slopes are those of the average made here. A pixel that lost nothing has the
-    same noise. In the others the likeliest loss is guessed, against the read noise of
-    the array. Here that puts the variance off by 18 percent at most, and by a third
-    where one integration is lost and the others saturate.
-    """
-    detector, flags = detector_of(), flag_map()
-    options = dict(offsets=offsets_calibration())
-    split = read(one_file(flags), detector, **options)
-    whole = read(one_file(flags, average=True), detector, **options)
-    np.testing.assert_allclose(whole.frame.data, split.frame.data, rtol=1e-6)
-    np.testing.assert_array_equal(whole.frame.status, split.frame.status)
-
-    charge, plan = light_on(detector), split.exposure.plan
-    ours, theirs = (
-        part.noise(detector, charge, plan, one_set_of_offsets=True)
-        for part in (whole, split)
-    )
-    ratio = np.asarray(ours.variance / theirs.variance)[0]
-    clean = ~damaged()
-    # A guess reaches the neighbors through the square of the coupling.
-    np.testing.assert_allclose(ratio[clean], 1, rtol=1e-4)
-    for y, x in np.argwhere(~clean):
-        limit = 0.35 if (y + ORIGIN[0], x + ORIGIN[1]) == (7, 8) else 0.2
-        assert abs(ratio[y, x] - 1) < limit
-
-
 def test_offsets_are_those_of_a_coadd():
     """Fails if the offsets of the integrations do not average as in chargedup.
 
@@ -538,6 +503,7 @@ def test_a_star_of_known_flux():
     image = spot * flux_jy / 1e6 / CALIBRATION.pixar_sr
     planes = dict(sci=image, dq=np.zeros(SHAPE, np.uint32))
     planes |= dict(var_rnoise=np.ones(SHAPE), var_poisson=image)
+    planes = {name: np.stack([plane] * N_INTS) for name, plane in planes.items()}
     frame = read(planes, detector).frame
     assert abs(float(frame.data.sum()) / electrons - 1) < 1e-6
 
@@ -569,7 +535,7 @@ def test_a_star_of_known_flux():
     # The coupling does not commute with the flat.
     assert abs((recorded / flat).sum() / electrons - 1) < 1e-4
     gain = float(detector.hardware.gain_e_per_dn)
-    planes["sci"] = recorded / flat / gain / TIME_S * PHOTMJSR
+    planes["sci"] = np.stack([recorded / flat / gain / TIME_S * PHOTMJSR] * N_INTS)
     np.testing.assert_allclose(read(planes, detector).frame.data, recorded, rtol=1e-12)
 
 
@@ -698,10 +664,11 @@ def test_refusals():
     planes = one_file(flag_map())
     other = dataclasses.replace(offsets_calibration(), n_groups=5)
     cut = {name: plane[:, 1:] for name, plane in planes.items()}
+    averaged = {name: plane[0] for name, plane in planes.items()}
     cases = [
         ("not 5 frames", planes, detector, {"TGROUP": 9.0}, {}),
         ("one group", planes, detector, {"NGROUPS": 1}, {}),
-        ("3 planes for 4", planes, detector, {"NINTS": 4}, {}),
+        ("rateints or calints", averaged, detector, {}, {}),
         ("not divided", planes, detector, {"S_FLAT": "SKIPPED"}, {}),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),
         ("east left", planes, detector, {"VPARITY": 1}, {}),
