@@ -125,6 +125,18 @@ PIXEL_PITCH_UM = 18.0
 STPSF_DIFFUSION_ARCSEC_LW = 0.018
 PLATE_SCALE_ARCSEC_LW = 0.063
 
+# Diameter of the circle around the telescope's pupil, the unit disk of STPSF's modes.
+_TELESCOPE_DIAMETER_M = 6.603464
+# Tilt by the wedge of the round and bar masks, for the short and the long channel: the
+# range in nm that the source gives for the curve, and the coefficients of Noll mode 3
+# in nm against micrometers, highest power first. From ctilt_short and ctilt_long of
+# NIRCamFieldAndWavelengthDependentAberration in
+# https://github.com/spacetelescope/stpsf/blob/develop/stpsf/optics.py
+_WEDGE_CURVES_NM = (
+    ((1700.0, 2300.0), (-1620.3792, 3240.7584)),
+    ((2500.0, 4500.0), (-134.9596, 1939.0256, -8683.2786, 12515.1242)),
+)
+
 _NODE_MATCH_RTOL = 1e-6  # tol: algorithm, node match, float32 epsilon is 1.2e-7
 _CLOCK_MATCH_ATOL = 1e-9  # tol: algorithm, radians, two factorizations of one basis
 
@@ -291,26 +303,47 @@ def _interp_cube(wavelengths_nm, cube, nodes_nm):
     return out
 
 
-def _si_wedge_correction_nm(npup, reference_nm, band, throughput_nm, response):
-    """Common exit-pupil OPD added when changing the STPSF LW wedge reference."""
+def _si_wedge_correction_nm(pupil, diameter_m, reference_nm, band, response):
+    """Path in nm that moves the tilt of a coronagraph's wedge to the mean of a band.
+
+    Args:
+        pupil: Grid of the pupil.
+        diameter_m: Width of that grid in meters.
+        reference_nm: Wavelength at which the maps have no tilt from the wedge.
+        band: The band, which the response has to cover.
+        response: Relative electrons per photon.
+    """
+    if not response.low_nm <= band.low_nm <= band.high_nm <= response.high_nm:
+        raise ValueError(
+            f"the response covers {response.low_nm} to {response.high_nm} nm and not "
+            f"all of {band}; give the response of this filter"
+        )
     mean_nm = band.center_nm
     if band.width_nm > 0:
-        interior = throughput_nm[
-            (throughput_nm > band.low_nm) & (throughput_nm < band.high_nm)
-        ]
-        knots = np.r_[band.low_nm, interior, band.high_nm]
-        values = np.interp(knots, throughput_nm, response)
-        if np.any(values):
-            mean_nm = float(Transmission(knots, values).mean_nm)
-    # STPSF NIRCamFieldAndWavelengthDependentAberration.ctilt_long:
-    # Noll 3 coefficient in nm, with wavelength in micrometers.
-    coeffs = (-134.9596, 1939.0256, -8683.2786, 12515.1242)
-    ref, mean = np.polyval(coeffs, np.array([reference_nm, mean_nm]) * nm2um)
-    # Imported OPD has the opposite sign to STPSF. Z3 = 2*y on its unit
-    # disk, already in the detector frame downstream of the relay reflection.
-    coord = np.linspace(-1.0, 1.0, npup)
-    y = coord[:, None]
-    return np.where(coord**2 + y**2 <= 1, (mean - ref) * 2 * y, 0)
+        knots_nm = response.wavelength_nm.nm
+        inside = (knots_nm > band.low_nm) & (knots_nm < band.high_nm)
+        knots_nm = np.r_[band.low_nm, knots_nm[inside], band.high_nm]
+        values = np.asarray(response(knots_nm))
+        if not np.any(values):
+            raise ValueError(
+                f"the response is zero over {band}; give the response of this filter"
+            )
+        mean_nm = float(Transmission(knots_nm, values).mean_nm)
+    first, last = sorted((reference_nm, mean_nm))
+    curve = [c for (low, high), c in _WEDGE_CURVES_NM if low <= first <= last <= high]
+    if not curve:
+        raise ValueError(
+            f"no curve of the wedge leads from {reference_nm} nm to the mean of the "
+            f"band, {mean_nm:.0f} nm. They hold for 1700 to 2300 nm (reference 2100) "
+            "and 2500 to 4500 nm (reference 3350). Give si_tilt_reference_nm=None for "
+            "maps that are referred to the band"
+        )
+    ref, mean = np.polyval(curve[0], np.array([reference_nm, mean_nm]) * nm2um)
+    # The imported path has the opposite sign to STPSF. Noll mode 3 is 2 y on the unit
+    # disk, and a wedge has no edge there. The frame is the detector's, behind the
+    # reflection.
+    y = np.asarray(pupil.coordinates()[1]) * diameter_m / (_TELESCOPE_DIAMETER_M / 2)
+    return (mean - ref) * 2 * y
 
 
 def _drift_size(colouring):
@@ -785,11 +818,12 @@ def nircam_instrument(
         si_map: Optional measured SI OPD as ``(wavelengths_nm, cube_nm)``, linearly
             interpolated to the nodes inside its range. Otherwise ``inputs.si_opd_nm``
             is taken as achromatic OPD.
-        si_tilt_reference_nm: Reference wavelength of the long-wave STPSF
-            coronagraphic wedge tilt in either SI input (normally 3350 nm).
-            The same tilt correction at the photon-response-weighted band mean
-            is added to every node. Use None for a map already referenced to
-            the band or measured without the wedge.
+        si_tilt_reference_nm: Reference wavelength of the STPSF coronagraphic
+            wedge tilt in either SI input, 3350 nm in the long channel and 2100 nm
+            in the short one. The same tilt correction at the
+            photon-response-weighted band mean is added to every node. Use None for
+            a map already referenced to the band or measured without the wedge. It
+            is not used without a focal mask.
         n_ote_modes: Noll modes of the OTE basis before piston, tip and tilt go.
         n_si_modes: Noll modes of the SI basis before piston, tip and tilt go.
         ote_drift: Optional linear colouring of the OTE drift map: a function from a
@@ -835,9 +869,12 @@ def nircam_instrument(
         cube = np.broadcast_to(np.asarray(inputs.si_opd_nm), (len(nodes), npup, npup))
     else:
         cube = None
-    if cube is not None and si_tilt_reference_nm is not None:
+    # The wedge belongs to the coronagraph.
+    wedge = inputs.focal_mask is not None and si_tilt_reference_nm is not None
+    if cube is not None and wedge:
+        table = Transmission(throughput_nm, response)
         cube = cube + _si_wedge_correction_nm(
-            npup, si_tilt_reference_nm, band, throughput_nm, response
+            pupil_grid, diameter_m, si_tilt_reference_nm, band, table
         )
     band_nodes = NIRCamBand(
         wavelengths_nm=nodes,

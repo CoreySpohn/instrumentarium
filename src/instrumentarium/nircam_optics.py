@@ -106,11 +106,14 @@ def nircam_optics(
         si_map: Path of the instrument as ``(wavelengths_nm, maps_nm)``, linear in
             wavelength between the measured ones. They have to span the band.
         si_tilt_reference_nm: Wavelength at which the wedge of the coronagraph leaves no
-            tilt in the instrument's path as it is given. Its tilt at the mean
-            wavelength of ``response`` is what the observatory takes out by pointing, so
-            the maps are referred to that one. None for maps that already are, or for a
-            path without the wedge.
-        response: Relative number of electrons per photon, for that mean.
+            tilt in the instrument's path as it is given: in the maps of STPSF 3350 nm
+            in the long channel, and 2100 nm in the short one, where the default is
+            refused. The tilt at the mean wavelength of ``response`` is what the
+            observatory takes out by pointing, so the maps are referred to that one.
+            None for maps that already are, or for a path without the wedge. Without a
+            focal mask there is no wedge, and this is not used.
+        response: Relative number of electrons per photon over the whole band, for that
+            mean.
         n_ote_modes: Highest Noll mode of the telescope. Three or less gives none.
         n_si_modes: The same for the instrument.
         mask_oversample: Samples of the mask per lambda/D. With 2 or 4 the error is the
@@ -122,8 +125,9 @@ def nircam_optics(
         modes, as the detector sees them.
 
     Raises:
-        ValueError: If the instrument's path is not measured over the whole band, or
-            needs a response that is not given.
+        ValueError: If the basis mirrors the detector, if the instrument's path is not
+            measured over the whole band, if the response is missing or does not cover
+            it, or if the curve of the wedge does not reach its mean.
     """
     diameter_m, count = inputs.pupil_diameter_m, inputs.pupil_amplitude.shape[0]
     pupil = PixelGrid.pupil(count)
@@ -180,14 +184,15 @@ def _si_surface(inputs, band, pupil, si_map, reference_nm, response):
     if si_map is None and inputs.si_opd_nm is None:
         return None
     tilt = 0.0
-    if reference_nm is not None:
+    if reference_nm is not None and inputs.focal_mask is not None:
         if response is None:
             raise ValueError(
                 "the tilt of the wedge needs the response, for the mean wavelength of "
                 "the band; give si_tilt_reference_nm=None for a path without it"
             )
-        table = response.wavelength_nm.nm, np.asarray(response.transmission)
-        tilt = _si_wedge_correction_nm(pupil.shape[0], reference_nm, band, *table)
+        tilt = _si_wedge_correction_nm(
+            pupil, inputs.pupil_diameter_m, reference_nm, band, response
+        )
     if si_map is None:
         return SampledPhaseScreen(inputs.si_opd_nm + tilt, pupil)
     wavelengths, maps = np.asarray(si_map[0]), jnp.asarray(si_map[1])

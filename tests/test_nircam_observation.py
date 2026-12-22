@@ -254,10 +254,11 @@ def test_si_mean_detector_tilt(achromatic):
     table = relay.path.stage("si_wfe")
     pixel_m = DIAMETER_M / NPUP
     slope_to_arcsec = nm2m * rad2arcsec / pixel_m
-    # Noll 3 is 2*y/radius. The reference minus band-mean displacement
-    # therefore supplies a positive correction along increasing detector rows.
+    # Noll 3 is 2*y/radius on the circle around the telescope, 6.603464 m wide. The
+    # reference minus band-mean displacement therefore supplies a positive correction
+    # along increasing detector rows.
     ref_y, mean_y = -np.array([112.99891415, 381.80382639284]) * (
-        4 * slope_to_arcsec / (NPUP - 1)
+        4 * nm2m * rad2arcsec / 6.603464
     )
     i = NPUP // 2
     for wave in relay.wavelengths_nm:

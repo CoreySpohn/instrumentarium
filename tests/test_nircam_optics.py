@@ -580,6 +580,51 @@ def test_the_common_camera_reads_it():
     assert np.abs(pointed - shifted).max() > star.max()
 
 
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+def test_the_wedge_belongs_to_the_mask_and_the_channel():
+    """Fails if a channel gets the wedge of the other one, or an imager any.
+
+    The published curves are 3240.7584 - 1620.3792 um in the short channel and a cubic
+    in the long one, in nm of Noll mode 3. That mode rises by four times its size over
+    the telescope's circle of 6.603464 m. The mean of a flat response is the middle of
+    the band, at 2050 and 4400 nm: -1620.3792 (2.05 - 2.1) nm, and 351.8354 - 112.9989
+    nm. The default reference is that of the long channel.
+    """
+    short = Band(1900.0, 2200.0), dict(si_tilt_reference_nm=2100.0), 81.01896
+    long = Band(3900.0, 4900.0), {}, 238.83650
+    whole = _channel()
+    camera = dataclasses.replace(whole, focal_mask=None, lyot_amplitude=None)
+    maps = np.stack([_si_maps()[0]] * 2)
+
+    def path(inputs, band, **options):
+        edges = [band.low_nm, band.high_nm]
+        optic = nircam_optics(
+            inputs,
+            band,
+            SQUARE,
+            si_map=(edges, maps),
+            response=Transmission(edges, [1.0, 1.0]),
+            mask_oversample=2,
+            **options,
+        )
+        return np.asarray(optic.path.stage("si_opd").opd_nm) - maps
+
+    y_m = DIAMETER_M * np.asarray(PixelGrid.pupil(NPUP).coordinates()[1])
+    for band, options, size_nm in (short, long):
+        expected = np.broadcast_to(size_nm * 4 * y_m / 6.603464, maps.shape)
+        np.testing.assert_allclose(
+            path(whole, band, **options), expected, rtol=0, atol=1e-3
+        )
+        np.testing.assert_array_equal(path(camera, band, **options), 0)
+    for band, options in (
+        (short[0], {}),
+        (long[0], short[1]),
+        (Band(4600.0, 5000.0), {}),
+    ):
+        with pytest.raises(ValueError, match="no curve of the wedge"):
+            path(whole, band, **options)
+
+
 def test_what_a_channel_has():
     """Fails if a part that the inputs lack leaves a stage, or a gap is silent.
 

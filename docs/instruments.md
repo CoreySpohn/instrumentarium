@@ -323,6 +323,15 @@ the telescope are in the frame of V2 and V3, which the relay turns over in y. Th
 the instrument is measured at some wavelengths and linear between them. It is not
 extended beyond them.
 
+The substrate of the coronagraph is a wedge, which tilts the path of the instrument by an
+amount that depends on wavelength. The maps are referred to the mean of the band with the
+curve of STPSF for the long channel (reference 3350 nm, 2500 to 4500 nm) or the short one
+(reference 2100 nm, 1700 to 2300 nm). A mean outside these is refused, and an optic
+without a mask gets no such tilt.
+
+The pixel basis needs a positive determinant. On which side of north the detector shows
+east is the parity of the pointing.
+
 Two exposures at different rolls that share an unknown image of the star tell the change
 of the pointing from the change of the detector's place. They do not tell a pointing that
 both share from a shift that both share: on a planet away from the mask the two look the
