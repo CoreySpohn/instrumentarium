@@ -89,7 +89,7 @@ convention = "google"
 [tool.pytest.ini_options]
 strict = true
 addopts = "-p hwoutils.testing.precision"
-default_precision = "float32"
+default_precision = "float64"
 precision_guard_enforce = true
 
 # record_property warns under the default xunit2 family.
