@@ -43,13 +43,13 @@ and the source of its ramp fit, ``slope_fitter.c`` in stcal 1.22.
 """
 
 from collections.abc import Iterable, Mapping
-from typing import Any, NamedTuple
+from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from chargedup.integration import IntegratingDetector
-from coronagraphoto.exposure import Exposure, Frame, read_date
+from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.observatory import ZeroPoint
 from hwoutils.constants import rad2arcsec
 from hwoutils.conversions import mjy_per_sr_to_jy
@@ -72,7 +72,6 @@ __all__ = [
     "NIRCAM_FLAGS",
     "NIRCAM_UNKNOWN_FLAGS",
     "SUSPECT",
-    "NIRCamFrame",
     "SlopeNoise",
     "nircam_detector",
     "nircam_zero_point",
@@ -185,11 +184,11 @@ def nircam_detector(
     shape: tuple[int, int] | None = None,
     oversample: int = 1,
 ) -> IntegratingDetector:
-    """Build the detector whose reading is the mean of ``NIRCamFrame.frame``.
+    """Build the detector whose reading is the mean of a frame.
 
     It holds what one array has whatever is observed: pixels, diffusion, coupling, gain
     and flat. Read noise and lost groups differ between frames, so the noise comes from
-    the ``SlopeNoise`` of a frame. ``variance`` of this detector is photon noise alone.
+    the exposure. ``variance`` of this detector is photon noise alone.
     The dark current is zero, because the pipeline has subtracted it.
 
     Args:
@@ -374,12 +373,14 @@ class SlopeNoise(eqx.Module):
         )
 
 
-class NIRCamFrame(NamedTuple):
-    """One slope image: what was commanded, what was recorded, and how it scatters."""
+class _ReadExposure(Exposure):
+    """An exposure that says how it was read, until ``Exposure`` has the field."""
 
-    exposure: Exposure
-    frame: Frame
     noise: SlopeNoise
+
+    def __init__(self, identity, *, noise, **fields):
+        super().__init__(identity, **fields)
+        self.noise = noise
 
 
 def _normalized(weights, axis):
@@ -408,7 +409,7 @@ def read_nircam_frame(
     pointing_offset_mas: ArrayLike = (0.0, 0.0),
     settings: Iterable[str] = (),
     unknown_flags: Iterable[str] = NIRCAM_UNKNOWN_FLAGS,
-) -> NIRCamFrame:
+) -> tuple[Exposure, Frame]:
     """Turn a slope image of the pipeline into electrons with their noise.
 
     The integrations are averaged here, with the weights that the pipeline gives them in
@@ -436,9 +437,11 @@ def read_nircam_frame(
         unknown_flags: Names in ``NIRCAM_FLAGS`` that make a value unknown.
 
     Returns:
-        The exposure, the frame and the noise. ``noise(detector, charge_e,
-        exposure.plan)`` gives the ``GridNoise`` of the frame for a given light.
+        The exposure and the frame. ``exposure.noise(detector, charge_e, plan)`` gives
+        the ``GridNoise`` of the frame for a given light and the plan of the exposure.
     """
+    from astropy.time import Time
+
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
     n_frames = int(header["NFRAMES"])
     group_time_s, frame_time_s = float(header["TGROUP"]), float(header["TFRAME"])
@@ -485,23 +488,6 @@ def read_nircam_frame(
     dark = np.broadcast_to(np.asarray(dark_e_per_s, dtype=np.float64), read.shape)
     if int(header["VPARITY"]) != -1:
         raise ValueError("the camera needs an image with north up and east left")
-    exposure = Exposure(
-        identity,
-        target=target,
-        instrument=instrument,
-        start=read_date(mjd=float(header["EXPSTART"]), scale="utc"),
-        start_rounded_to_s=1e-3,
-        pointing=Pointing(
-            float(header["ROLL_REF"]) + float(header["V3I_YANG"]), pointing_offset_mas
-        ),
-        plan=plan,
-        settings=settings,
-    )
-    frame = Frame(
-        identity,
-        _cut(np.where(recorded, data, np.nan), detector)[window],
-        _cut(words, detector)[window],
-    )
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
         read_variance_e2=as_float_leaf(_cut(read, detector)),
@@ -514,7 +500,25 @@ def read_nircam_frame(
         pipeline_gain_ratio=as_float_leaf(gain_ratio),
         photons_share_pieces=int(str(header["CAL_VER"]).split(".")[0]) < 3,
     )
-    return NIRCamFrame(exposure, frame, noise)
+    exposure = _ReadExposure(
+        identity,
+        target=target,
+        instrument=instrument,
+        start=Time(float(header["EXPSTART"]), format="mjd", scale="utc"),
+        start_rounded_to_s=1e-3,
+        pointing=Pointing(
+            float(header["ROLL_REF"]) + float(header["V3I_YANG"]), pointing_offset_mas
+        ),
+        plan=plan,
+        settings=settings,
+        noise=noise,
+    )
+    frame = Frame(
+        identity,
+        _cut(np.where(recorded, data, np.nan), detector)[window],
+        _cut(words, detector)[window],
+    )
+    return exposure, frame
 
 
 def _in_electrons(planes, header, detector):

@@ -280,10 +280,11 @@ def test_scatter_of_sampled_ramps_is_the_noise():
     for _ in range(3):
         groups = draw_ramps(rng, 200, light_map(), offsets=OFFSETS_E_PER_S)
         for planes in files(groups, flags):
-            exposure, frame, noise = read(planes, detector, **options)
+            exposure, frame = read(planes, detector, **options)
             data.append(np.asarray(frame.data))
     data = np.array(data)
     charge = light_on(detector)
+    noise = exposure.noise
     covariance = dense(noise(detector, charge, exposure.plan))
 
     # The two variances of the file give back every piece of every ramp.
@@ -368,8 +369,8 @@ def test_covariance_of_coupled_slopes(version):
     old = version < "3"
     flags, detector = flag_map(), detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flags, old_weights=old)
-    exposure, _, noise = read(planes, detector, HEADER | {"CAL_VER": version})
-    ours = dense(noise(detector, light_on(detector), exposure.plan))
+    exposure, _ = read(planes, detector, HEADER | {"CAL_VER": version})
+    ours = dense(exposure.noise(detector, light_on(detector), exposure.plan))
 
     slopes = slopes_by_hand(SHAPE, (0, 0), light_map(), old)
     step = N_FRAMES + GAP
@@ -405,7 +406,8 @@ def test_offsets_of_lines(light):
     covariance of whole ones, and share none if they have no integration in common.
     """
     detector, planes = detector_of(), one_file(flag_map())
-    exposure, _, noise = read(planes, detector, offsets=offsets_calibration())
+    exposure, _ = read(planes, detector, offsets=offsets_calibration())
+    noise = exposure.noise
     quiet = dataclasses.replace(noise, offsets_e_per_s=None)
     charge = light * light_on(detector)
     ours, others = (dense(n(detector, charge, exposure.plan)) for n in (noise, quiet))
@@ -437,13 +439,13 @@ def test_a_flagged_pixel_still_feeds_its_neighbors():
     """
     detector, bright = detector_of(), (8 - ORIGIN[0], 9 - ORIGIN[1])
     planes = one_file(0 * flag_map())
-    exposure, _, noise = read(planes, detector)
+    exposure, _ = read(planes, detector)
     planes["dq"][:, 8, 9] = UNUSABLE
     planes["sci"][:, 8, 9] = np.nan
     planes["var_rnoise"][:, 8, 9] = planes["var_poisson"][:, 8, 9] = 0
-    _, hurt, after = read(planes, detector)
+    other, hurt = read(planes, detector)
     charge = light_on(detector)
-    before, after = (n(detector, charge, exposure.plan) for n in (noise, after))
+    before, after = (e.noise(detector, charge, e.plan) for e in (exposure, other))
     np.testing.assert_allclose(after.before, before.before, rtol=1e-12)
     others = np.ones(WINDOW, dtype=bool)
     others[bright] = False
@@ -483,7 +485,7 @@ def test_a_star_of_known_flux():
     planes = dict(sci=image, dq=np.zeros(SHAPE, np.uint32))
     planes |= dict(var_rnoise=np.ones(SHAPE), var_poisson=image)
     planes = {name: np.stack([plane] * N_INTS) for name, plane in planes.items()}
-    frame = read(planes, detector).frame
+    _, frame = read(planes, detector)
     assert abs(float(frame.data.sum()) / electrons - 1) < 1e-6
 
     curve = Transmission([3880.0, 4300.0, 5000.0], [0.4, 1.0, 0.7])
@@ -515,7 +517,7 @@ def test_a_star_of_known_flux():
     assert abs((recorded / flat).sum() / electrons - 1) < 1e-4
     gain = float(detector.hardware.gain_e_per_dn)
     planes["sci"] = np.stack([recorded / flat / gain / TIME_S * PHOTMJSR] * N_INTS)
-    np.testing.assert_allclose(read(planes, detector).frame.data, recorded, rtol=1e-12)
+    np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
 
 
 def test_a_file_becomes_an_exposure(tmp_path):
@@ -543,11 +545,11 @@ def test_a_file_becomes_an_exposure(tmp_path):
         file["SCI" if key in in_sci else 0].header[key] = value
     file.writeto(tmp_path / "calints.fits")
 
-    exposure, frame, noise = read_nircam_frame(
+    exposure, frame = read_nircam_frame(
         *open_nircam_file(tmp_path / "calints.fits"), detector_of(), **NAMES
     )
-    direct = read(planes, detector_of(), header)
-    np.testing.assert_array_equal(frame.data, direct.frame.data)
+    _, direct = read(planes, detector_of(), header)
+    np.testing.assert_array_equal(frame.data, direct.data)
     assert abs(float(exposure.plan.frame_time_s) - 515.4) < 0.05
     assert int(exposure.plan.n_frames) == 2
     assert float(exposure.pointing.roll_deg) == pytest.approx(70.9)
@@ -556,7 +558,7 @@ def test_a_file_becomes_an_exposure(tmp_path):
     assert (exposure.identity, exposure.target) == ("roll 1", "star")
     assert bool(is_unknown(frame.status[5 - ORIGIN[0], 5 - ORIGIN[1]]))
     assert int(is_unknown(frame.status).sum()) == 1
-    assert noise.pieces.shape[0] == 2
+    assert exposure.noise.pieces.shape[0] == 2
 
 
 def test_flags_are_unknown_or_reported(monkeypatch):
@@ -571,28 +573,34 @@ def test_flags_are_unknown_or_reported(monkeypatch):
     names = ("DO_NOT_USE", "UNRELIABLE_SLOPE", "HOT", "JUMP_DET", "REFERENCE_PIXEL")
     for x, name in enumerate(names):
         planes["dq"][:, 0, x] = 1 << NIRCAM_FLAGS[name]
-    status = np.asarray(read(planes, detector).frame.status)
+    status = np.asarray(read(planes, detector)[1].status)
     assert is_unknown(status[0, :5]).tolist() == [True, True, False, False, True]
     assert status[0, 0] & REJECTED and status[0, 2] == BLUR_LEFT_OUT
     # A jump that cost nothing is not reported. One that did is, and a lost integration.
     assert status[0, 3] == 0
     assert status[5, 5] == status[6, 11] == DISK_LEFT_OUT
-    chosen = read(planes, detector, unknown_flags=("DO_NOT_USE", "HOT")).frame.status
-    assert is_unknown(chosen[0, :5]).tolist() == [True, False, True, False, False]
+    _, chosen = read(planes, detector, unknown_flags=("DO_NOT_USE", "HOT"))
+    assert is_unknown(chosen.status[0, :5]).tolist() == [
+        True,
+        False,
+        True,
+        False,
+        False,
+    ]
 
 
 def test_noise_follows_the_light_it_is_given():
     """Fails if a compiled, mapped or differentiated noise is another one."""
     detector = detector_of()
     planes = one_file(flag_map())
-    exposure, _, noise = read(planes, detector, offsets=offsets_calibration())
-    plan, charge = exposure.plan, light_on(detector)
+    exposure, _ = read(planes, detector, offsets=offsets_calibration())
+    noise, plan, charge = exposure.noise, exposure.plan, light_on(detector)
     plain = noise(detector, charge, plan)
-    compiled = eqx.filter_jit(lambda n, d, q, p: n(d, q, p))
+    compiled = eqx.filter_jit(lambda e, d, q: e.noise(d, q, e.plan))
     batch = jnp.stack([charge, 1.01 * charge])
     mapped = eqx.filter_vmap(lambda q: noise(detector, q, plan))(batch)
     for other in (
-        compiled(noise, detector, charge, plan),
+        compiled(exposure, detector, charge),
         jax.tree.map(lambda leaf: leaf[0], mapped),
     ):
         for a, b in zip(jax.tree.leaves(other), jax.tree.leaves(plain), strict=True):
@@ -601,9 +609,8 @@ def test_noise_follows_the_light_it_is_given():
     # Between two powers of the weights the photon variance is linear in the light.
     _, slope = jax.jvp(lambda q: noise(detector, q, plan).before, (charge,), (charge,))
     np.testing.assert_allclose(slope, plain.before, rtol=1e-12)
-    scaled = read(planes, detector, read_variance_scale=0.7).noise(
-        detector, charge, plan
-    )
+    scaled, _ = read(planes, detector, read_variance_scale=0.7)
+    scaled = scaled.noise(detector, charge, plan)
     calm = dataclasses.replace(noise, offsets_e_per_s=None)(detector, charge, plan)
     np.testing.assert_allclose(scaled.after, 0.7 * calm.after, rtol=1e-12)
     np.testing.assert_allclose(scaled.before, calm.before, rtol=1e-12)
