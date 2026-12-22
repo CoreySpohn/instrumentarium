@@ -16,6 +16,7 @@ from astropy.io import fits
 from chargedup import RampReadout
 from chargedup import ReadOffsets as RateOffsets
 from chargedup.coupling import apply_kernel
+from hwoutils.constants import arcsec2rad
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT, is_unknown
 from hwoutils.testing import ulps
 from optixstuff import Band, FramePlan
@@ -45,7 +46,10 @@ DECISIONS = {
 }
 SHAPE = (16, 18)
 ORIGIN, WINDOW = (3, 2), (11, 13)
-SUBARRAY = dataclasses.replace(SUB320A335R, name="synthetic", shape=SHAPE)
+CRPIX = (9.2, 7.6)
+SUBARRAY = dataclasses.replace(
+    SUB320A335R, name="synthetic", shape=SHAPE, mask_crpix=CRPIX
+)
 CALIBRATION = dataclasses.replace(
     NRCALONG_F444W_MASK335R_HEADER, diffusion_sigma_um=2.0
 )
@@ -56,6 +60,8 @@ GROUP_TIME_S = (N_FRAMES + GAP) * FRAME_TIME_S
 TIME_S = N_INTS * ((N_GROUPS - 1) * GROUP_TIME_S + N_FRAMES * FRAME_TIME_S)
 UNUSABLE, SATURATED, JUMP = 1, 2, 4
 HEADER = {
+    "CRPIX1": CRPIX[0],
+    "CRPIX2": CRPIX[1],
     "NGROUPS": N_GROUPS,
     "NINTS": N_INTS,
     "NFRAMES": N_FRAMES,
@@ -469,9 +475,10 @@ def test_a_flagged_pixel_still_feeds_its_neighbors():
 def test_a_star_of_known_flux():
     """Fails if gain, flat, pixel area or PHOTMJSR enters twice or not at all.
 
-    By hand: 3 mJy over the solid angle of a pixel is a brightness in MJy/sr, divided by
-    PHOTMJSR counts/s, times the gain electrons/s. The same star as a photon flux, with
-    h written out, goes through the zero point.
+    By hand: 3 mJy over the PIXAR_SR of the calibration is a brightness in MJy/sr,
+    divided by PHOTMJSR counts/s, times the gain electrons/s. In a file the light of a
+    pixel is over the area of that pixel, because the flat has it. The same star as a
+    photon flux, with h written out, goes through the zero point.
     """
     flux_jy = 3e-3
     counts_per_s = flux_jy / CALIBRATION.pixar_sr / 1e6 / PHOTMJSR
@@ -481,7 +488,8 @@ def test_a_star_of_known_flux():
     y, x = np.indices(SHAPE)
     spot = np.exp(-((y - 8) ** 2 + (x - 8) ** 2) / 3)
     spot /= spot.sum()
-    image = spot * flux_jy / 1e6 / CALIBRATION.pixar_sr
+    pixel_sr = abs(np.linalg.det(detector.grid.basis)) * arcsec2rad**2
+    image = spot * flux_jy / 1e6 / pixel_sr
     planes = dict(sci=image, dq=np.zeros(SHAPE, np.uint32))
     planes |= dict(var_rnoise=np.ones(SHAPE), var_poisson=image)
     planes = {name: np.stack([plane] * N_INTS) for name, plane in planes.items()}
@@ -510,7 +518,9 @@ def test_a_star_of_known_flux():
     detector = detector_of(oversample=2, origin_yx=(0, 0), shape=None)
     cells = detector.cells()
     u, v = cells.coordinates()
-    width = 1.2 * detector.grid.basis[0][0]
+    # The longer side of a pixel, which is not square.
+    side = np.linalg.norm(detector.grid.basis, axis=0).max()
+    width = 1.2 * side
     density = np.exp(-(u**2 + v**2) / 2 / width**2) / (2 * np.pi * width**2)
     light = Image(
         jnp.asarray(density) * electrons,
@@ -518,16 +528,37 @@ def test_a_star_of_known_flux():
         cells,
         (),
         "density",
-        0.99 / detector.grid.basis[0][0],
+        0.99 / side,
     )
     plan = FramePlan(TIME_S / N_INTS, N_INTS)
     recorded = np.asarray(detector.read_out(detector.gather(light).data, plan))
-    flat = np.asarray(detector.hardware.flat)
     # The coupling does not commute with the flat.
+    flat = np.asarray(detector.hardware.flat)
     assert abs((recorded / flat).sum() / electrons - 1) < 1e-4
-    gain = float(detector.hardware.gain_e_per_dn)
-    planes["sci"] = np.stack([recorded / flat / gain / TIME_S * PHOTMJSR] * N_INTS)
+    image = recorded / flat_map() / GAIN / TIME_S * PHOTMJSR
+    planes["sci"] = np.stack([image] * N_INTS)
     np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
+
+
+def test_an_even_sky_is_the_reading_of_the_detector():
+    """Fails if the area of a pixel is in the light and in the flat, or in neither.
+
+    The pipeline divides by a flat that makes an even sky even, so a file of 1 MJy/sr is
+    what the detector reads under that sky, with a flat and without one. A pixel behind
+    335R has 0.55 percent less area than PIXAR_SR.
+    """
+    planes = one_file(0 * flag_map()) | {"sci": np.ones((N_INTS, *SHAPE))}
+    for flat in (None, np.full(SHAPE, 0.9)):
+        detector = detector_of(flat=flat)
+        cells = detector.cells()
+        curve = Transmission([3880.0, 5000.0], [1.0, 1.0])
+        gain = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=None)
+        sky = jnp.full(cells.shape, gain.electrons_per_s_per_jy * 1e6 * arcsec2rad**2)
+        light = Image(sky, 0, cells, (), "density", 1.0)
+        exposure, frame = read(planes, detector)
+        charge = detector.gather(light).data * exposure.plan.live_time_s
+        recorded = detector.read_out(charge, exposure.plan)
+        np.testing.assert_allclose(frame.data, recorded, rtol=1e-10)
 
 
 def suspects(frame):
@@ -568,8 +599,9 @@ def test_one_bad_value_spoils_no_other_pixel():
 def test_electrons_are_the_recorded_ones(header):
     """Fails if a file before or after the flat field does not match its detector.
 
-    Without a flat in the detector the frame of a divided file is the light itself. The
-    pipeline divides by one where its flat has no value.
+    Without a flat in the detector the frame of a divided file is the light itself, but
+    for the area of a pixel, which the flat had. The pipeline divides by one where its
+    flat has no value.
     """
     flat = flat_map()
     flat[5, 5], flat[6, 9] = 1, 1
@@ -581,7 +613,9 @@ def test_electrons_are_the_recorded_ones(header):
     y, x = (slice(o, o + n) for o, n in zip(ORIGIN, WINDOW, strict=True))
     if header["S_FLAT"]:
         _, even = read(planes, detector_of(flat=None), header)
-        np.testing.assert_allclose(even.data, (light / flat)[y, x], rtol=1e-12)
+        area = abs(np.linalg.det(SUBARRAY.pixel_basis_arcsec)) * arcsec2rad**2
+        wanted = light / flat * area / CALIBRATION.pixar_sr
+        np.testing.assert_allclose(even.data, wanted[y, x], rtol=1e-12)
     flat[5, 5], flat[6, 9] = 0, np.nan
     _, frame = read(planes, detector_of(flat=flat), header)
     np.testing.assert_allclose(frame.data, light[y, x], rtol=1e-12)
@@ -605,7 +639,15 @@ def test_a_file_becomes_an_exposure(tmp_path):
     }
     planes["dq"] = np.zeros((2, *SHAPE), np.uint32)
     planes["dq"][:, 5, 5] = 1 << NIRCAM_FLAGS["REFERENCE_PIXEL"]
-    in_sci = ("BUNIT", "PHOTMJSR", "ROLL_REF", "V3I_YANG", "VPARITY")
+    in_sci = (
+        "BUNIT",
+        "CRPIX1",
+        "CRPIX2",
+        "PHOTMJSR",
+        "ROLL_REF",
+        "V3I_YANG",
+        "VPARITY",
+    )
     hdus = [fits.PrimaryHDU()]
     hdus += [fits.ImageHDU(plane, name=name) for name, plane in planes.items()]
     file = fits.HDUList(hdus)
@@ -806,6 +848,7 @@ def test_refusals():
         ("TFRAME is", planes, detector, full, {}),
         ("SUBARRAY is", planes, detector, {"SUBARRAY": "SUB320A430R"}, {}),
         ("DETECTOR is", planes, detector, {"DETECTOR": "NRCA2"}, {}),
+        ("build it with crpix", planes, detector, {"CRPIX1": CRPIX[0] + 0.1}, {}),
         ("frames and gap", planes, detector, {"NFRAMES": 7, "GROUPGAP": -2}, {}),
         ("frames and gap", planes, detector, {"READPATT": "DEEP8"}, {}),
         ("dithered", planes, detector, {"YOFFSET": -0.015}, {}),

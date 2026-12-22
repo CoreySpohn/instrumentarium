@@ -20,12 +20,14 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
 from jaxtyping import Array, ArrayLike
 from optixstuff import FramePlan, Pointing
+from optixstuff.light import Pose
 from packaging.version import Version
 from priorities import GridNoise, ReadOffsets
 
 from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
 from instrumentarium.nircam_observation import NIRCamHeader, _detector
 from instrumentarium.nircam_readout import (
+    NIRCAM_FILTER_SHIFTS_PX,
     NIRCAM_READ_PATTERNS,
     NIRCamSubarray,
     ReadNoiseCalibration,
@@ -35,6 +37,8 @@ from instrumentarium.nircam_readout import (
 __all__ = [
     "SlopeNoise",
     "nircam_detector",
+    "nircam_filter_pose",
+    "nircam_pixel_basis",
     "open_nircam_file",
     "read_nircam_frame",
 ]
@@ -50,6 +54,15 @@ _POWER_STARTS_AT = (5.0, 10.0, 20.0, 50.0, 100.0)
 _MAX_PIECES = 3
 _READ_NOISE_SPREAD = 0.2  # tol: statistical, relative spread of read variance by pixel
 _SAME = 1e-3  # tol: algorithm, relative, two variances of one pixel in 32 bits
+# A file and the published geometry may differ by an update of the geometry, which has
+# been up to 0.3 pixels, and a count from zero is off by a whole one.
+_MASK_AGREES_PX = 0.35  # tol: geometry, pixels, under the half pixel to be caught
+_ONE_ARRAY_PX = 0.01  # tol: algorithm, pixels, files of one array and one aperture
+# A square pixel of the mean area is off by 4e-3 to 9e-3 in a side.
+_SIDE_AGREES = 1e-3  # tol: geometry, relative, a side of a pixel
+_SHEAR_AGREES = 5e-4  # tol: geometry, cosine of the angle between the pixel axes
+_NO_SHEAR = 1e-6  # tol: algorithm, a matrix made of two scales and a rotation
+_ROLL_AGREES_DEG = 0.5  # tol: geometry, degrees, 0.7 pixel at 5 arcsec from the mask
 
 
 def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
@@ -78,6 +91,8 @@ def nircam_detector(
     subarray: NIRCamSubarray,
     *,
     flat: ArrayLike | None = None,
+    crpix: tuple[float, float] | None = None,
+    basis_arcsec: tuple[tuple[float, float], tuple[float, float]] | None = None,
     origin_yx: tuple[int, int] = (0, 0),
     shape: tuple[int, int] | None = None,
     oversample: int = 1,
@@ -88,25 +103,49 @@ def nircam_detector(
     between frames, so the exposure has the noise, and ``variance`` of this detector is
     photon noise alone. The dark current is zero, because the pipeline subtracted it.
 
+    The optical axis, with the mask and a star on it, is where ``crpix`` says, not in
+    the middle of the array. The pixels have the two sides and the angle of
+    ``basis_arcsec``. The optic of this detector is built with ``detector.grid.basis``.
+    One detector serves every filter: how a filter moves the image is the pose of its
+    instrument, ``nircam_filter_pose``.
+
     Args:
-        calibration: Pixel area, gain, coupling and diffusion.
-        subarray: Size of the array and the time of one frame.
+        calibration: Mean pixel area of the calibration (PIXAR_SR), gain, coupling and
+            diffusion. The area turns MJy/sr into flux; the area of a pixel on the
+            sky is that of ``basis_arcsec``.
+        subarray: Size of the array, the time of one frame and the published place
+            and pixel of the mask.
         flat: The flat of the pipeline, on the subarray. Pixels where it is zero or not
-            finite count as one, as they do there. Without it, a file that was divided
-            by a flat gives the right light, but its photon noise is that of a flat one.
+            finite count as one, as they do there. It evens out the brightness of the
+            sky, so it holds the area of a pixel over that of PIXAR_SR, which is taken
+            out of it here because the light on a pixel has it. Without a flat, a file
+            that was divided by one gives the right light, but its photon noise is that
+            of pixels that are all alike.
+        crpix: ``(CRPIX1, CRPIX2)`` of the files, one-based (column, row) in the
+            subarray. None takes ``subarray.mask_crpix``, for synthetic data.
+        basis_arcsec: Steps on the sky of one pixel, as ``nircam_pixel_basis`` reads
+            them from a file. None takes ``subarray.pixel_basis_arcsec``.
         origin_yx: First row and column of a window in the subarray, from zero.
         shape: Shape of the window, or None for the whole subarray.
         oversample: Light samples per pixel side.
 
     Returns:
-        The detector. A second filter on this array names the same one.
+        The detector. The instruments of all filters on this array name it.
+
+    Raises:
+        ValueError: If neither ``crpix`` nor the subarray places the mask, or if the
+            two are more than 0.35 pixels apart. The same for the pixel, whose two
+            values may differ by a thousandth.
     """
+    crpix = _mask_place(crpix, subarray)
+    basis = _pixel_basis(basis_arcsec, subarray)
     support, gain = None, calibration.gain_e_per_dn
     if flat is not None:
         flat = np.asarray(flat, dtype=np.float64)
         support = np.isfinite(flat) & (flat > 0)
         mean = flat[support].mean()
-        flat, gain = np.where(support, flat, 1.0) / mean, gain * mean
+        flat = np.where(support, flat, 1.0) / mean
+        gain = gain * mean / _relative_area(basis, calibration)
     hardware = _detector(
         calibration,
         rad2arcsec * np.sqrt(calibration.pixar_sr),
@@ -119,7 +158,212 @@ def nircam_detector(
         flat=flat,
         flat_support=support,
     )
-    return IntegratingDetector(hardware, oversample, origin_yx=origin_yx, shape=shape)
+    return IntegratingDetector(
+        hardware,
+        oversample,
+        origin_yx=origin_yx,
+        shape=shape,
+        axis_xy=(crpix[0] - 1, crpix[1] - 1),
+        basis_arcsec=basis,
+    )
+
+
+def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
+    """Return how far a filter moves the image on the detector.
+
+    CRPIX does not hold this shift. It is taken here to move everything behind the
+    filter together, the mask with the star on it and the sky, so the star keeps its
+    place on the mask. Give it as the ``pose`` of the ``Instrument`` of this filter.
+
+    The shifts are those of one source, spaceKLIP, for the mask alone. Nothing confirms
+    their sign or their size, so a fit should leave the pose free.
+
+    Args:
+        filter_name: Name in ``NIRCAM_FILTER_SHIFTS_PX``.
+        subarray: The array, which names the channel, and its published pixel.
+
+    Returns:
+        The pose, in arcsec along the axes of the detector.
+
+    Raises:
+        ValueError: If the table has no such filter in the channel of the array, or if
+            the array has no published pixel.
+    """
+    channel = "long" if subarray.detector.endswith("LONG") else "short"
+    shifts = NIRCAM_FILTER_SHIFTS_PX[channel]
+    if filter_name not in shifts:
+        raise ValueError(
+            f"no shift is known for {filter_name} on {subarray.detector}, only for "
+            f"{', '.join(shifts)}"
+        )
+    return Pose(np.asarray(_pixel_basis(None, subarray)) @ shifts[filter_name])
+
+
+def _relative_area(basis, calibration):
+    """Return the area of a pixel over the one that PIXAR_SR turns into flux."""
+    return abs(np.linalg.det(basis)) / (rad2arcsec**2 * calibration.pixar_sr)
+
+
+def nircam_pixel_basis(header: Mapping[str, Any]):
+    """Read the sides and the angle of a pixel from the world coordinates of a file.
+
+    The matrix of the file (``CDi_j``, or ``PCi_j`` with ``CDELTi``, in degrees) turns
+    pixels into east and north. Its rotation belongs to the pointing. What remains are
+    the lengths of the two pixel axes and the angle between them.
+
+    Args:
+        header: Values by FITS keyword, with those of the SCI header.
+
+    Returns:
+        ``((a, b), (c, d))`` in arcsec, with the second pixel axis on +y. None if the
+        header has no matrix, or if its axes are at a right angle: the pipeline writes
+        such a one from the two scales of the aperture, without the angle between
+        them, until it fits the distortion. ``nircam_detector`` then takes the
+        published pixel.
+
+    Raises:
+        ValueError: If the matrix is singular or not finite.
+    """
+    matrix = _sky_matrix(header)
+    if matrix is None:
+        return None
+    width, height, cosine = _sides(matrix)
+    if abs(cosine) < _NO_SHEAR:
+        return None
+    return (
+        (float(width * np.sqrt(1 - cosine**2)), 0.0),
+        (float(width * cosine), float(height)),
+    )
+
+
+def _sky_matrix(header):
+    """Return the arcsec to east and north per column and row of a file, or None."""
+    places = [f"{i}_{j}" for i in (1, 2) for j in (1, 2)]
+    if any(f"CD{at}" in header for at in places):
+        matrix = np.reshape([header.get(f"CD{at}", 0.0) for at in places], (2, 2))
+    elif "CDELT1" in header:
+        steps = np.array([header["CDELT1"], header["CDELT2"]], dtype=np.float64)
+        one = dict(zip(places, (1.0, 0.0, 0.0, 1.0), strict=True))
+        matrix = np.reshape([header.get(f"PC{at}", one[at]) for at in places], (2, 2))
+        if np.allclose(matrix @ matrix.T, np.eye(2), rtol=0, atol=_NO_SHEAR):
+            # Before the distortion is fitted, the pipeline writes the rotation and
+            # the scales of the two pixel axes. The standard would scale the axes of
+            # the sky by them, which at most rolls gives a pixel of another shape.
+            matrix = np.sign(steps)[:, None] * matrix * abs(steps)
+        else:
+            matrix = matrix * steps[:, None]
+    else:
+        return None
+    if not 0 < abs(np.linalg.det(matrix)) < np.inf:
+        raise ValueError(f"the matrix of the file, {matrix.tolist()}, is singular")
+    return 3600 * matrix
+
+
+def _sides(matrix):
+    """Return the two sides of a pixel and the cosine of the angle between them."""
+    columns = np.asarray(matrix, dtype=np.float64).T
+    width, height = np.linalg.norm(columns, axis=1)
+    return width, height, columns[0] @ columns[1] / (width * height)
+
+
+def _pixel_basis(basis, subarray):
+    """Return the pixel of the detector, checked against the published one."""
+    published = subarray.pixel_basis_arcsec
+    if basis is None:
+        basis = published
+    if basis is None:
+        raise ValueError(
+            f"nothing says what a pixel of {subarray.name} covers: give basis_arcsec "
+            "or subarray.pixel_basis_arcsec"
+        )
+    if published is not None:
+        ours, theirs = _sides(basis), _sides(published)
+        if not _same_pixel(ours, theirs):
+            raise ValueError(
+                f"basis_arcsec {basis} is not the published {published} of "
+                f"{subarray.name}"
+            )
+    return basis
+
+
+def _same_pixel(one, other):
+    """Whether two pixels, each as two sides and a cosine, are the same."""
+    sides = np.abs(np.divide(one[:2], other[:2]) - 1)
+    return bool(
+        np.all(sides <= _SIDE_AGREES) and abs(one[2] - other[2]) <= _SHEAR_AGREES
+    )
+
+
+def _mask_place(crpix, subarray):
+    """Return CRPIX of the mask, checked against the published one."""
+    published = subarray.mask_crpix
+    if crpix is None:
+        crpix = published
+    if crpix is None:
+        raise ValueError(
+            f"nothing says where the mask is in {subarray.name}: give crpix"
+        )
+    x, y = map(float, crpix)
+    if published is not None:
+        apart = np.hypot(x - published[0], y - published[1])
+        if not apart <= _MASK_AGREES_PX:
+            raise ValueError(
+                f"crpix {(x, y)} is {apart:.2f} pixels from the published "
+                f"{published} of {subarray.name}. It is (column, row) counted from "
+                "one. A bar mask has another place for each filter, and an older "
+                "version of the published geometry can have another one too: give "
+                "that place in subarray.mask_crpix, and the pixel there in "
+                "subarray.pixel_basis_arcsec"
+            )
+    return x, y
+
+
+def _check_place(header, detector):
+    """Refuse a file that is not on the axis, the pixels or the sky of the detector."""
+    if "CRPIX1" not in header or "CRPIX2" not in header:
+        raise ValueError(
+            "the header has no CRPIX1 and CRPIX2, so nothing says where the mask is"
+        )
+    if detector.axis_xy is None or detector.basis_arcsec is None:
+        raise ValueError(
+            "the detector has no optical axis or no pixel of its own: build it by "
+            "nircam_detector"
+        )
+    theirs = float(header["CRPIX1"]), float(header["CRPIX2"])
+    ours = tuple(v + 1 for v in detector.axis_xy)
+    if not np.hypot(theirs[0] - ours[0], theirs[1] - ours[1]) <= _ONE_ARRAY_PX:
+        raise ValueError(
+            f"CRPIX1 and CRPIX2 are {theirs} and the detector has its mask at {ours}: "
+            f"build it with crpix={theirs}"
+        )
+    matrix = _sky_matrix(header)
+    if matrix is None:
+        return
+    if not np.linalg.det(matrix) < 0:
+        raise ValueError(
+            "the file shows east to the right of north, and the camera to the left"
+        )
+    roll, found = _roll_deg(header), np.degrees(np.arctan2(matrix[0, 1], matrix[1, 1]))
+    if not abs((found - roll + 180) % 360 - 180) <= _ROLL_AGREES_DEG:
+        raise ValueError(
+            f"the rows of the file point {found % 360:.2f} degrees east of north, and "
+            f"ROLL_REF and V3I_YANG say {roll % 360:.2f}: it was rotated after it was "
+            "taken"
+        )
+    sides, held = _sides(matrix), _sides(detector.basis_arcsec)
+    if abs(sides[2]) < _NO_SHEAR:
+        sides = (*sides[:2], held[2])
+    if not _same_pixel(sides, held):
+        raise ValueError(
+            f"a pixel of the file is {sides[0]:.6f} by {sides[1]:.6f} arcsec with "
+            f"{sides[2]:.5f} between the axes, and of the detector {held[0]:.6f} by "
+            f"{held[1]:.6f} with {held[2]:.5f}"
+        )
+
+
+def _roll_deg(header):
+    """Return the angle of the rows of a file, east of north."""
+    return float(header["ROLL_REF"]) + float(header["V3I_YANG"])
 
 
 class SlopeNoise(eqx.Module):
@@ -263,7 +507,10 @@ def read_nircam_frame(
     Args:
         planes: ``sci``, ``dq``, ``var_poisson`` and ``var_rnoise`` of the whole
             subarray, of shape (integration, ny, nx), or (ny, nx) if there is only one.
-        header: Values by FITS keyword, of both the primary and the SCI header.
+        header: Values by FITS keyword, of both the primary and the SCI header. Its
+            CRPIX1 and CRPIX2 have to be those the detector was built with. Its world
+            coordinates, if it has them, have to show the pixel of the detector, east
+            left of north, at the roll that ROLL_REF and V3I_YANG give.
         detector: From ``nircam_detector``. A file that was not divided by a flat needs
             a detector that has one.
         calibration: What the detector was built from: the gain without its flat.
@@ -280,7 +527,9 @@ def read_nircam_frame(
             pixel that lost groups in every integration is marked ``SUSPECT``.
         dark_e_per_s: Dark current that was subtracted. Its photon noise remains.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
-            None is the center, and is refused if the header has a dither.
+            None is the center, and is refused if the header has a dither. A dither
+            and the error of the target acquisition move the star and not CRPIX, so
+            a fit should leave this free.
         settings: Settings of the observatory that hold during the exposure.
         unknown_flags: Names in ``NIRCAM_FLAGS`` that make a value unknown.
 
@@ -292,6 +541,7 @@ def read_nircam_frame(
 
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
     n_frames, step, group_time_s, frame_time_s = _timing(header, detector, subarray)
+    _check_place(header, detector)
     if not 0 < read_variance_scale < np.inf:
         raise ValueError("read_variance_scale must be positive")
     if n_groups < 2:
@@ -354,7 +604,7 @@ def read_nircam_frame(
         dark_e_per_s=as_float_leaf(dark_e_per_s),
         offsets_e_per_s=None
         if offsets is None
-        else _widths(offsets, header, detector, subarray),
+        else _widths(offsets, header, subarray, _flat_gain(detector, calibration)),
         group_time_s=as_float_leaf(group_time_s),
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
@@ -366,9 +616,7 @@ def read_nircam_frame(
         instrument=instrument,
         start=Time(float(header["EXPSTART"]), format="mjd", scale="utc"),
         start_rounded_to_s=1e-3,
-        pointing=Pointing(
-            float(header["ROLL_REF"]) + float(header["V3I_YANG"]), pointing_offset_mas
-        ),
+        pointing=Pointing(_roll_deg(header), pointing_offset_mas),
         plan=plan,
         settings=settings,
         noise=noise,
@@ -416,9 +664,15 @@ def _in_electrons(planes, header, detector, calibration):
         scale = calibration.gain_e_per_dn / _dn_scale(unit)
     else:
         flat = 1.0 if hardware.flat is None else np.asarray(hardware.flat)
-        scale = np.asarray(hardware.gain_e_per_dn) * flat / _dn_scale(unit)
+        scale = _flat_gain(detector, calibration) * flat / _dn_scale(unit)
     arrays = (slope * scale, dq, var_photon * scale**2, var_read * scale**2)
     return tuple(array.reshape(-1, *hardware.shape) for array in arrays)
+
+
+def _flat_gain(detector, calibration):
+    """Electrons per count that was divided by the flat of the pipeline, at its mean."""
+    area = _relative_area(detector.basis_arcsec, calibration)
+    return float(detector.hardware.gain_e_per_dn) * area
 
 
 def _has_any(dq, names):
@@ -435,7 +689,7 @@ def _cut(array, detector):
     return np.pad(array, margin)[..., y : y + ny, x : x + nx]
 
 
-def _widths(calibration, header, detector, subarray):
+def _widths(calibration, header, subarray, flat_gain):
     """Offsets of one integration in electrons/s, for a frame like the calibration's."""
     theirs = calibration.subarray
     made_for = (calibration.read_pattern, calibration.n_groups)
@@ -446,9 +700,9 @@ def _widths(calibration, header, detector, subarray):
     offsets = calibration.offsets
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:
         raise ValueError("offsets need rows along the last axis")
-    # Measured in counts that were divided by the flat, whose mean is in the new gain.
+    # Measured in counts that were divided by the flat.
     widths = jnp.stack([offsets.row_rms, offsets.column_rms, offsets.alternating_rms])
-    return widths * detector.hardware.gain_e_per_dn / calibration.gain_e_per_dn
+    return widths * flat_gain / calibration.gain_e_per_dn
 
 
 def _slope_factors(n_groups, n_frames, step):

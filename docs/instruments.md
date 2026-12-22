@@ -78,19 +78,25 @@ electrons, with the detector that a camera reads and the noise that a fit needs.
 from instrumentarium import NRCALONG_F444W_MASK335R_HEADER, SUB320A335R
 from instrumentarium.nircam_frames import (
     nircam_detector,
+    nircam_pixel_basis,
     open_nircam_file,
     read_nircam_frame,
 )
 
+planes, header = open_nircam_file("roll1_calints.fits")
 detector = nircam_detector(
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
     flat=flat,
-    origin_yx=(95, 118),
+    crpix=(header["CRPIX1"], header["CRPIX2"]),
+    basis_arcsec=nircam_pixel_basis(header),
+    # 110 pixels with the mask in the middle. CRPIX counts from one.
+    origin_yx=tuple(round(header[key] - 1 - 109 / 2) for key in ("CRPIX2", "CRPIX1")),
     shape=(110, 110),
 )
 exposure, frame = read_nircam_frame(
-    *open_nircam_file("roll1_calints.fits"),
+    planes,
+    header,
     detector,
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
@@ -107,6 +113,109 @@ grid_noise = exposure.noise(detector, charge_e, exposure.plan)
 fit: electrons per pixel before the coupling, as `detector.gather` returns them. The gain,
 the flat and the dark current are not in the file. The caller gives them.
 
+### Where the mask is
+
+The mask is not in the middle of the subarray. Behind the mask 335R it is 17 pixels, or
+1.1 arcsec, from there. The optical axis of the detector is at CRPIX1 and CRPIX2 of the
+file, which count from one and are (column, row). A file without them is refused, and so
+is one that differs by more than 0.35 pixels from the published place
+(`nircam_readout.NIRCAM_MASK_CRPIX`). Without `crpix`, as for synthetic data, the
+detector takes the published one. A file that was made with an older version of the
+published geometry can have another place. Read it with a subarray that has the place and
+the pixel of that version, `dataclasses.replace(subarray, mask_crpix=...,
+pixel_basis_arcsec=...)`.
+
+The published geometry has two places for the reference point that do not agree: the
+`XSciRef` and `YSciRef` of an aperture, and its `V2Ref` and `V3Ref` carried back through
+the distortion. They differ by 0.45 pixels in y for the masks 335R and 430R and the wide
+bar, and by 0.7 for 210R. CRPIX is the first. Neither is a measurement of the mask to
+better than that, so a fit leaves the place of the star free.
+
+The pipeline writes CRPIX from the
+[science instrument aperture file](https://pysiaf.readthedocs.io/) (the
+[keyword dictionary](https://archive.stsci.edu/jwst/keyword/build9.2/meta_wcsinfo_crpix1.html)
+and `set_telescope_pointing` of the
+[pipeline](https://jwst-pipeline.readthedocs.io/en/latest/_modules/jwst/lib/set_telescope_pointing.html)).
+It is the reference point of the aperture and not a measurement of the exposure.
+
+| What happens | CRPIX | What moves | In a fit |
+|--------------|-------|------------|----------|
+| dither on a [small grid](https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-operations/nircam-dithers-and-mosaics/nircam-subpixel-dithers/nircam-small-grid-dithers) | stays | the star, over the mask | `Pointing.offset_mas`, started at the commanded step |
+| [target acquisition](https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-operations/nircam-target-acquisition/nircam-coronagraphic-target-acquisition), its [commanded offset](https://jwst-docs.stsci.edu/jppom/nircam-templates/nircam-coronagraphic-imaging-template-parameters) and its error of some mas | stays | the star, over the mask | `Pointing.offset_mas` |
+| update of the geometry, or a [measurement of the mask](https://spaceklip.readthedocs.io/en/latest/tutorials/tutorial_NIRCam_reductions.html) that differs from it by some tenths of a pixel | changes in files that are processed again | the mask and all that comes through it | `Pose`, small |
+
+The width of the charge diffusion can be raised by a fit to 1.5 times that of the header.
+That takes a margin of 4 pixels of light around a window where 3 did.
+
+The long-wavelength bar puts a target at
+[another place along the bar for each filter](https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-filters-for-coronagraphy),
+and the angle between the pixel axes changes along the bar: some 40 pixels from the
+published place it differs by more than is accepted. So give both that place and the pixel
+there, as for an older geometry.
+
+### The filter
+
+A filter moves where the mask appears on the detector, and CRPIX does not hold that.
+`nircam_filter_pose` gives the shift as the `pose` of the instrument of that filter:
+
+```python notest
+from instrumentarium.nircam_frames import nircam_filter_pose
+
+pose = nircam_filter_pose("F444W", SUB320A335R)
+instrument = Instrument(optic, "long", rule, gain, pose=pose)
+```
+
+A pose moves the finished image, the star, the mask and the sky together. The star keeps
+its place on the mask, so the light that leaks past the mask is the same. The detector is
+that of CRPIX for every filter. For F444W the shift is (0.177, -0.205) pixels in (column,
+row), 17 mas, and for F480M (0.226, -0.899).
+
+The numbers have one source, a table of
+[spaceKLIP](https://github.com/spacetelescope/spaceKLIP), which adds them to the reference
+position of the SIAF. Nothing confirms their sign or their size, and that the sky moves with
+the mask is how this library reads them. Leave the pose free in a fit, or leave it out.
+
+### The pixel
+
+A NIRCam pixel is not square. Its sides differ by 1 percent and its axes are up to 0.4
+degrees from a right angle. The detector holds the two by two matrix of the reference
+point, `nircam_readout.NIRCAM_MASK_BASIS_ARCSEC`, in the frame with the second pixel
+axis on +y.
+Behind the mask 335R it is 0.062016 by 0.062832 arcsec. A square pixel of the mean area
+puts a source at 5 arcsec up to 53 mas from where it is. Build the optic
+with `detector.grid.basis`.
+
+`nircam_pixel_basis` reads the two sides and the angle from the `CD` matrix, or from
+`PC` and `CDELT`, of a file whose distortion was fitted. Before that, in `rateints`, the
+pipeline writes a rotation as `PC` and the scales of the two pixel axes as `CDELT`. Such a
+header gives None, and the detector takes the published matrix. A file or a `basis_arcsec`
+that differs from the published pixel by more than a thousandth in a side is refused.
+
+The rotation of the file has to be the roll that ROLL_REF and V3I_YANG give, to half a
+degree, with east left of north. An image that another tool has turned or mirrored often
+keeps these keywords, and is refused.
+
+The pupil and the mask are clocked to the first pixel axis, which is 0.06 to 0.43 degrees
+from x of the ideal frame. Sources do not move by it. Diffraction spikes and the holder of
+the mask turn: by 0.28 degrees behind 335R, 0.4 pixel at 5 arcsec.
+
+The matrix is that of one point. The distortion that is left out moves a source by less
+than 0.01 pixel at 1 arcsec from the mask. At 5 arcsec it is 0.06 pixel behind 335R and
+430R, 0.07 behind the wide bar and 0.16 in the short channel.
+
+`PIXAR_SR` is not the area of this pixel. It is the mean area that the calibration uses,
+and `PHOTMJSR` with `PIXAR_SR` turn counts into flux, as `nircam_zero_point` does. The
+light of an even sky in one pixel is that of its own area, 0.55 percent less behind 335R.
+
+A calibrated image is a surface brightness, in which an even sky is even, and photometry of
+a point source on it needs the
+[map of pixel areas](https://jwst-pipeline.readthedocs.io/en/latest/jwst/photom/main.html).
+So the flat that the pipeline divides by holds the area of a pixel over `PIXAR_SR` as well
+as its yield. That is inferred from what the image is, and was not checked on a reference
+file. The detector has the area in its pixels, so `nircam_detector` takes it out of the
+flat, and `read_nircam_frame` puts it back in the counts, also for a detector without a
+flat. The area is that of one point, as the matrix is.
+
 ### Units
 
 Each factor enters once, and in one place.
@@ -114,7 +223,7 @@ Each factor enters once, and in one place.
 | From | To | Multiply by | Where |
 |------|----|-------------|-------|
 | MJy/sr in the file | counts/s, flat-fielded | 1 / PHOTMJSR | `read_nircam_frame` |
-| counts/s, flat-fielded | counts/s as recorded | flat, if the file was divided by it | `read_nircam_frame` |
+| counts/s, flat-fielded | counts/s as recorded | flat, or without one the area of a pixel over PIXAR_SR, if the file was divided by a flat | `read_nircam_frame` |
 | counts/s as recorded | electrons/s | gain | `read_nircam_frame` |
 | electrons/s | electrons in the frame | time | `read_nircam_frame` |
 | Jy of a star | electrons/s, all pixels | gain / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_observation.nircam_zero_point` |
@@ -123,7 +232,7 @@ Each factor enters once, and in one place.
 - The time is that from the reset to the last read, summed over the integrations. So the
   frame holds what the detector gives for the light of the whole exposure.
 - The flat of the file is undone, because photon noise counts recorded electrons, and
-  because the detector applies the same map to the light.
+  because the detector applies the yield and the area of a pixel to the light.
 
 ### The noise of a slope
 

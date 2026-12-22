@@ -516,11 +516,11 @@ def test_the_common_camera_reads_it():
     detector = nircam_detector(
         NRCALONG_F444W_MASK335R_HEADER,
         SUB320A335R,
-        origin_yx=(147, 147),
-        shape=(27, 27),
+        origin_yx=(162, 137),  # the mask of 335R in the middle
+        shape=(25, 25),
         oversample=2,
     )
-    optic, rule = _optic(), BandRule.from_band(BAND, order=2)
+    optic, rule = _optic(detector.grid.basis), BandRule.from_band(BAND, order=2)
     passed = reference_node_fractions(
         optic.path,
         optic.entrance,
@@ -545,10 +545,11 @@ def test_the_common_camera_reads_it():
         a_AU=jnp.array([5.0]),
         **still,
     )
-    pixel = detector.grid.basis[0][0]
+    # One column of pixels in arcsec; it leans, because a pixel is no square.
+    column = np.array(detector.grid.basis)[:, 0]
 
-    def look(offset=0.0, shift=0.0):
-        instrument = Instrument(optic, "long wave", rule, gain, Pose([shift, 0.0]))
+    def look(offset=(0.0, 0.0), shift=(0.0, 0.0)):
+        instrument = Instrument(optic, "long wave", rule, gain, Pose(list(shift)))
         observatory = Observatory(
             Telescope(25.4), {"long wave": detector}, {"F335M": instrument}
         )
@@ -557,7 +558,7 @@ def test_the_common_camera_reads_it():
             target="star",
             instrument="F335M",
             start_s=0.0,
-            pointing=Pointing(0.0, [1e3 * offset, 0.0]),
+            pointing=Pointing(0.0, [1e3 * v for v in offset]),
             plan=plan,
         )
         return expected({"star": scene}, observatory, exposure)[1].charge
@@ -572,8 +573,8 @@ def test_the_common_camera_reads_it():
     electrons = float(per_node.sum()) * flux * contrast * plan.live_time_s
     np.testing.assert_allclose(planet.sum(), electrons, rtol=5e-4)
 
-    shifted = np.asarray(look(shift=pixel).data)[0]
-    pointed = np.asarray(look(offset=pixel).data)[0]
+    shifted = np.asarray(look(shift=column).data)[0]
+    pointed = np.asarray(look(offset=column).data)[0]
     np.testing.assert_allclose(
         shifted[:, 1:], star[:, :-1], rtol=0, atol=1e-8 * star.max()
     )

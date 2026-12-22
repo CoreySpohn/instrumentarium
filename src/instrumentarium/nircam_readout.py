@@ -16,6 +16,9 @@ from hwoutils.provenance import build_stamps, stamp_tree
 from instrumentarium.nircam_observation import NRCALONG_F444W_MASK335R_HEADER
 
 __all__ = [
+    "NIRCAM_FILTER_SHIFTS_PX",
+    "NIRCAM_MASK_BASIS_ARCSEC",
+    "NIRCAM_MASK_CRPIX",
     "NIRCAM_READ_PATTERNS",
     "SUB320A335R",
     "NIRCamSubarray",
@@ -25,6 +28,62 @@ __all__ = [
     "ramp_readout",
     "validate_read_offsets",
 ]
+
+
+NIRCAM_MASK_CRPIX = {
+    "NRCA5_MASK335R": (150.2, 174.6),
+    "NRCA5_MASK430R": (151.3, 175.2),
+    "NRCA5_MASKLWB": (151.7, 176.9),
+    "NRCA2_MASK210R": (321.8, 331.5),
+}
+"""Where the reference point of a coronagraphic aperture is in its subarray, one-based
+(column, row), by aperture name: ``XSciRef`` and ``YSciRef`` of the SIAF, PRD
+PRDOPSSOC-072. The pipeline writes these numbers to ``CRPIX1`` and ``CRPIX2``. For a
+round mask it is the center of the mask. For a bar mask it is the place along the bar
+where a target is put, which for the long-wavelength bar depends on the filter."""
+
+NIRCAM_MASK_BASIS_ARCSEC = {
+    "NRCA5_MASK335R": ((0.062016, 0.0), (-0.000303, 0.062832)),
+    "NRCA5_MASK430R": ((0.062055, 0.0), (-0.000062, 0.062887)),
+    "NRCA5_MASKLWB": ((0.062355, 0.0), (0.000432, 0.063081)),
+    "NRCA2_MASK210R": ((0.030532, 0.0), (-0.000227, 0.030814)),
+}
+"""Steps on the sky of one pixel at the reference point of a coronagraphic aperture,
+``((a, b), (c, d))`` in arcsec: the rows are x and y of the SIAF ideal frame and the
+columns are per pixel along the columns and the rows of the subarray. The linear part
+of ``sci_to_idl`` of the SIAF, PRD PRDOPSSOC-072. The pixels are not square. What is
+left out, the second-order distortion, is under 0.01 pixel at 1 arcsec and reaches
+0.07 pixel in the long channel and 0.16 pixel in the short one at 5 arcsec."""
+
+
+NIRCAM_FILTER_SHIFTS_PX = {
+    "short": {
+        "F182M": (-0.071, -1.365),
+        "F187N": (-0.108, -1.216),
+        "F200W": (2.543, 4.119),
+        "F210M": (0.0, 0.0),
+        "F212N": (0.037, 0.344),
+    },
+    "long": {
+        "F250M": (0.056, -2.038),
+        "F300M": (0.086, -0.526),
+        "F322W2": (0.198, -0.583),
+        "F335M": (0.0, 0.0),
+        "F356W": (0.783, -0.159),
+        "F360M": (0.204, -0.087),
+        "F410M": (0.209, -0.132),
+        "F430M": (0.196, -0.182),
+        "F444W": (0.177, -0.205),
+        "F460M": (0.237, -0.766),
+        "F480M": (0.226, -0.899),
+    },
+}
+"""How far a filter moves the mask on the detector from ``CRPIX``, by channel: (column,
+row) in pixels of the subarray, against F210M in the short channel and F335M in the long
+one. The table ``filter_shifts_jarron`` of spaceKLIP
+(https://github.com/spacetelescope/spaceKLIP), which adds it to the reference position
+of the SIAF in ``update_nircam_centers``. It is the only source, and nothing confirms
+its sign or its values. ``nircam_frames.nircam_filter_pose`` makes a pose of it."""
 
 
 @dataclass(frozen=True)
@@ -41,6 +100,11 @@ class NIRCamSubarray:
         frame_time_s: Time to read a detector frame, in seconds.
         has_reference_pixels: Whether the window includes reference pixels.
         provenance: Pairs naming the source of each fact.
+        mask_crpix: Published place of the coronagraphic mask in the subarray, as
+            ``CRPIX1`` and ``CRPIX2`` give it, from ``NIRCAM_MASK_CRPIX``. None if
+            there is none.
+        pixel_basis_arcsec: Published steps on the sky of one pixel there, from
+            ``NIRCAM_MASK_BASIS_ARCSEC``. None if there is none.
     """
 
     name: str
@@ -52,6 +116,8 @@ class NIRCamSubarray:
     frame_time_s: float
     has_reference_pixels: bool
     provenance: tuple[tuple[str, str], ...] = ()
+    mask_crpix: tuple[float, float] | None = None
+    pixel_basis_arcsec: tuple[tuple[float, float], tuple[float, float]] | None = None
 
 
 SUB320A335R = NIRCamSubarray(
@@ -72,7 +138,11 @@ SUB320A335R = NIRCamSubarray(
         ("n_outputs", "exposure header NOUTPUTS"),
         ("frame_time_s", "exposure header TFRAME"),
         ("has_reference_pixels", "window lies inside the H2RG active area"),
+        ("mask_crpix", "SIAF PRDOPSSOC-072, aperture NRCA5_MASK335R"),
+        ("pixel_basis_arcsec", "SIAF PRDOPSSOC-072, aperture NRCA5_MASK335R"),
     ),
+    mask_crpix=NIRCAM_MASK_CRPIX["NRCA5_MASK335R"],
+    pixel_basis_arcsec=NIRCAM_MASK_BASIS_ARCSEC["NRCA5_MASK335R"],
 )
 
 NIRCAM_READ_PATTERNS = {"MEDIUM8": (8, 2), "DEEP8": (8, 12)}
