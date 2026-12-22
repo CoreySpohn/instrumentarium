@@ -235,7 +235,8 @@ def detector_of(**changes):
 
 
 def read(planes, detector, header=HEADER, **options):
-    return read_nircam_frame(planes, header, detector, **(NAMES | options))
+    options = NAMES | options
+    return read_nircam_frame(planes, header, detector, CALIBRATION, **options)
 
 
 def light_on(detector):
@@ -518,6 +519,25 @@ def test_a_star_of_known_flux():
     np.testing.assert_allclose(read(planes, detector)[1].data, recorded, rtol=1e-12)
 
 
+@pytest.mark.parametrize("header", [HEADER, HEADER | {"BUNIT": "DN/s", "S_FLAT": None}])
+def test_electrons_are_the_recorded_ones(header):
+    """Fails if a file before or after the flat field does not match its detector.
+
+    Without a flat in the detector the frame of a divided file is the light itself.
+    """
+    counts, flat = light_map() * flat_map() / GAIN, flat_map()
+    if header["S_FLAT"]:
+        counts = counts / flat * PHOTMJSR
+    planes = one_file(0 * flag_map()) | {"sci": np.stack([counts] * N_INTS)}
+    y, x = (slice(o, o + n) for o, n in zip(ORIGIN, WINDOW, strict=True))
+    _, frame = read(planes, detector_of(flat=flat), header)
+    recorded = (light_map() * flat_map() * TIME_S)[y, x]
+    np.testing.assert_allclose(frame.data, recorded, rtol=1e-12)
+    if header["S_FLAT"]:
+        _, even = read(planes, detector_of(flat=None), header)
+        np.testing.assert_allclose(even.data, light_map()[y, x] * TIME_S, rtol=1e-12)
+
+
 def test_a_file_becomes_an_exposure(tmp_path):
     """Fails if a keyword, an extension or the byte order of a file is misread.
 
@@ -544,7 +564,10 @@ def test_a_file_becomes_an_exposure(tmp_path):
     file.writeto(tmp_path / "calints.fits")
 
     exposure, frame = read_nircam_frame(
-        *open_nircam_file(tmp_path / "calints.fits"), detector_of(), **NAMES
+        *open_nircam_file(tmp_path / "calints.fits"),
+        detector_of(),
+        CALIBRATION,
+        **NAMES,
     )
     _, direct = read(planes, detector_of(), header)
     np.testing.assert_array_equal(frame.data, direct.data)
@@ -654,7 +677,7 @@ def test_refusals():
         ("not 5 frames", planes, detector, {"TGROUP": 9.0}, {}),
         ("one group", planes, detector, {"NGROUPS": 1}, {}),
         ("rateints or calints", averaged, detector, {}, {}),
-        ("not divided", planes, detector, {"S_FLAT": "SKIPPED"}, {}),
+        ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),
         ("east left", planes, detector, {"VPARITY": 1}, {}),
         ("measured with", planes, detector, {}, {"offsets": other}),
@@ -664,4 +687,3 @@ def test_refusals():
     for message, arrays, camera, changes, options in cases:
         with pytest.raises(ValueError, match=message):
             read(arrays, camera, HEADER | changes, **options)
-    read(planes, bare, HEADER | {"S_FLAT": "SKIPPED"})

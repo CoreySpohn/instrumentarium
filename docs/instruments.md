@@ -88,6 +88,7 @@ detector = nircam_detector(
 exposure, frame = read_nircam_frame(
     *open_nircam_file("roll1_calints.fits"),
     detector,
+    NRCALONG_F444W_HEADER,
     identity="roll 1",
     target="science star",
     instrument="F444W",
@@ -108,7 +109,7 @@ Each factor enters once, and in one place.
 | From | To | Multiply by | Where |
 |------|----|-------------|-------|
 | MJy/sr in the file | counts/s, flat-fielded | 1 / PHOTMJSR | `read_nircam_frame` |
-| counts/s, flat-fielded | counts/s as recorded | flat | `read_nircam_frame` |
+| counts/s, flat-fielded | counts/s as recorded | flat, if the file was divided by it | `read_nircam_frame` |
 | counts/s as recorded | electrons/s | gain | `read_nircam_frame` |
 | electrons/s | electrons in the frame | time | `read_nircam_frame` |
 | Jy of a star | electrons/s, all pixels | gain / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_observation.nircam_zero_point` |

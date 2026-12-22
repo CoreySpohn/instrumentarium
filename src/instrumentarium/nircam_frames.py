@@ -99,8 +99,9 @@ def nircam_detector(
             no light collected, between two integrations.
         flat: The flat that the pipeline divided by, on the subarray. Pixels where it is
             zero or not finite count as one, as in the pipeline. The mean of the others
-            goes into the gain. Without a flat, photon noise is off by the flat's
-            departure from one, pixel by pixel, and the light is not.
+            goes into the gain. Without a flat, a file that the pipeline divided by one
+            gives the right light, and photon noise that is off by the flat's departure
+            from one.
         origin_yx: First row and column of a window in the subarray, from zero.
         shape: Shape of the window, or None for the whole subarray.
         oversample: Light samples per pixel side.
@@ -270,6 +271,7 @@ def read_nircam_frame(
     planes: Mapping[str, ArrayLike],
     header: Mapping[str, Any],
     detector: IntegratingDetector,
+    calibration: NIRCamHeader,
     *,
     identity: str,
     target: str,
@@ -291,7 +293,10 @@ def read_nircam_frame(
         planes: ``sci``, ``dq``, ``var_poisson`` and ``var_rnoise`` of the whole
             subarray, of shape (integration, ny, nx), or (ny, nx) if there is only one.
         header: Values by FITS keyword, of both the primary and the SCI header.
-        detector: From ``nircam_detector``. Its window says which pixels to keep.
+        detector: From ``nircam_detector``. Its window says which pixels to keep. A file
+            that was not divided by a flat needs a detector that has one.
+        calibration: What the detector was built from. It holds the gain without the
+            mean of the flat.
         identity: Name of the exposure.
         target: Name of the target in the sky.
         instrument: Name of the instrument in the observatory.
@@ -325,7 +330,9 @@ def read_nircam_frame(
         (n_groups - 1) * group_time_s + n_frames * frame_time_s, n_integrations
     )
 
-    slope, dq, var_photon, var_read = _in_electrons(planes, header, detector)
+    slope, dq, var_photon, var_read = _in_electrons(
+        planes, header, detector, calibration
+    )
     if len(slope) != n_integrations:
         raise ValueError(
             f"{len(slope)} planes for {n_integrations} integrations; read the rateints "
@@ -389,7 +396,7 @@ def read_nircam_frame(
     return exposure, frame
 
 
-def _in_electrons(planes, header, detector):
+def _in_electrons(planes, header, detector, calibration):
     """Return slope, flags and variances of the subarray in electrons and seconds."""
     hardware = detector.hardware
     slope, dq, var_photon, var_read = (
@@ -398,14 +405,14 @@ def _in_electrons(planes, header, detector):
     if slope.shape[-2:] != hardware.shape or slope.ndim not in (2, 3):
         raise ValueError(f"expected planes of {hardware.shape}, got {slope.shape}")
     unit = {"bunit": header["BUNIT"], "photmjsr": header.get("PHOTMJSR")}
-    scale = np.asarray(hardware.gain_e_per_dn) / _dn_scale(unit)
-    if hardware.flat is not None:
-        if header["S_FLAT"] != "COMPLETE":
-            raise ValueError(
-                "the detector has a flat and the file was not divided by one; divide "
-                "it, or build the detector without the flat"
-            )
-        scale = scale * np.asarray(hardware.flat)
+    if header.get("S_FLAT") != "COMPLETE":
+        # The detector applies its flat to the light, and here the file already has it.
+        if hardware.flat is None:
+            raise ValueError("the file still has its flat: give the detector one too")
+        scale = calibration.gain_e_per_dn / _dn_scale(unit)
+    else:
+        flat = 1.0 if hardware.flat is None else np.asarray(hardware.flat)
+        scale = np.asarray(hardware.gain_e_per_dn) * flat / _dn_scale(unit)
     arrays = (slope * scale, dq, var_photon * scale**2, var_read * scale**2)
     return tuple(array.reshape(-1, *hardware.shape) for array in arrays)
 
