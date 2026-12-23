@@ -103,8 +103,7 @@ exposure, frame = read_nircam_frame(
     identity="roll 1",
     target="science star",
     instrument="F444W",
-    offsets=read_noise,  # from estimate_read_offsets
-    read_variance_scale=read_noise.rnoise_scale,
+    noise_calibration=read_noise,  # from estimate_read_offsets, or "file"
 )
 grid_noise = exposure.noise(detector, charge_e, exposure.plan)
 ```
@@ -266,14 +265,23 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 - **The variances of the file are not the noise.** They belong to other weights than those of
   the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.
 - **Lines of pixels share offsets.** Each row, each column and the alternating columns have
-  their own in every group. VAR_RNOISE holds them too, so give `offsets` together with the
-  `rnoise_scale` of the same calibration as `read_variance_scale`.
+  their own in every group. VAR_RNOISE holds them too, so a measured calibration carries both
+  the offsets and the factor `rnoise_scale` on VAR_RNOISE, and `read_nircam_frame` has no
+  default for it: the word `"file"` takes VAR_RNOISE as it is.
+- **A frame has a level of its own.** Each integration has its own offset of all pixels
+  beyond rows and columns, and the calibration carries its width (`level_rms`), measured
+  from differences of integrations. What all integrations of a frame have in common, such as a
+  background, leaves no trace in a difference: it belongs to the model of the scene, or to a
+  free offset of the fit.
 - **Flags.** {data}`~instrumentarium.nircam_flags.NIRCAM_UNKNOWN_FLAGS` lists those that make a
   value unknown. The meaning of each is in the
   [documentation of the pipeline](https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html).
 
 ## Frames and the y inversion
 
+- On slanted pixels the maps are turned by the angle of the second pixel axis
+  from +y, not of the first: the SIAF gives the ideal y axis of an aperture along the
+  rows (V3IdlYAngle equals V3SciYAngle) and slants the columns.
 - The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,
   rows are y).
 - The `inversion` stage reflects the field in y, as STPSF does after the
@@ -410,7 +418,12 @@ from optixstuff.light import Pose, Wavefront
 from optixstuff.spectral import Band
 
 optic = nircam_optics(
-    inputs, Band(3880.0, 4986.0), detector.grid.basis, si_map=si_map, response=response
+    inputs,
+    Band(3880.0, 4986.0),
+    detector.grid.basis,
+    si_map=si_map,
+    si_tilt_reference_nm=3350.0,  # or None for maps without the tilt
+    response=response,
 )
 star = optic.columns(
     [0.01, 0.0],  # the star on the mask, in arcsec
@@ -436,7 +449,8 @@ The substrate of the coronagraph is a wedge, which tilts the path of the instrum
 amount that depends on wavelength. The maps are referred to the mean of the band with the
 curve of STPSF for the long channel (reference 3350 nm, 2500 to 5000 nm, fitted up to
 4500 nm) or the short one (reference 2100 nm, 1700 to 2300 nm). A mean outside these is
-refused, and an optic without a mask gets no such tilt.
+refused, and an optic without a mask gets no such tilt. `si_tilt_reference_nm` has no default: a table whose
+mean tilt was taken out and one that still has it look alike, so the caller says which.
 
 The pixel basis needs a positive determinant. On which side of north the detector shows
 east is the parity of the pointing.

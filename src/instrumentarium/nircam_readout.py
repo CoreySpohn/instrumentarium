@@ -145,8 +145,23 @@ SUB320A335R = NIRCamSubarray(
     pixel_basis_arcsec=NIRCAM_MASK_BASIS_ARCSEC["NRCA5_MASK335R"],
 )
 
-NIRCAM_READ_PATTERNS = {"MEDIUM8": (8, 2), "DEEP8": (8, 12)}
-"""NIRCam MULTIACCUM patterns as (NFRAMES, GROUPGAP)."""
+NIRCAM_READ_PATTERNS = {
+    "RAPID": (1, 0),
+    "BRIGHT1": (1, 1),
+    "BRIGHT2": (2, 0),
+    "SHALLOW2": (2, 3),
+    "SHALLOW4": (4, 1),
+    "MEDIUM2": (2, 8),
+    "MEDIUM8": (8, 2),
+    "MEDIUMDEEP2": (2, 13),
+    "MEDIUMDEEP8": (8, 7),
+    "DEEP2": (2, 18),
+    "DEEP8": (8, 12),
+}
+"""NIRCam MULTIACCUM patterns as (NFRAMES, GROUPGAP): the table of the page *NIRCam
+Detector Readout Patterns* of the JWST documentation
+(https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-detector-overview/nircam-detector-readout-patterns),
+without the patterns of the dispersed Hartmann sensor."""
 
 
 def ramp_readout(pattern: str, n_groups: int, subarray: NIRCamSubarray) -> RampReadout:
@@ -185,6 +200,9 @@ class ReadNoiseCalibration:
         product_level: Pipeline product used for calibration.
         provenance: Program, observation, exposures, input units, PHOTMJSR
             and estimator version.
+        level_rms: Standard deviation in electron/s of the offset that all pixels
+            of one integration share, beside ``offsets``. None if it was not
+            measured.
     """
 
     offsets: ReadOffsets
@@ -198,6 +216,7 @@ class ReadNoiseCalibration:
     n_groups: int
     product_level: str = "calints"
     provenance: tuple[tuple[str, str], ...] = ()
+    level_rms: float | None = None
 
 
 NIRCAM_READ_NOISE: dict[tuple[str, str, str, str], ReadNoiseCalibration] = {}
@@ -310,7 +329,7 @@ def _median_variance(intercept, slope, mean_rate, count):
 
 
 def _line_variances(rows, columns, row_error, column_error):
-    """Remove the pair's common level, median noise and parity sampling error."""
+    """Split the lines of one pair into rows, columns, alternating and level."""
     row_use = np.isfinite(rows)
     even = np.arange(len(columns)) % 2 == 0
     groups = [np.isfinite(columns) & parity for parity in (even, ~even)]
@@ -331,7 +350,15 @@ def _line_variances(rows, columns, row_error, column_error):
     amplitude_error = (
         sum((col_var + column_error[g].mean()) / g.sum() for g in groups) / 4
     )
-    return amplitude, (row_var, col_var, amplitude**2 - amplitude_error)
+    # The row medians hold what the whole frame shares: the level, the mean of the
+    # column offsets and the mean of the row offsets and of their noise. The square of
+    # their mean, without what the last two put there, is that of the level.
+    common = rows[row_use].mean() + columns[np.isfinite(columns)].mean()
+    spread = rows[row_use].var(ddof=1) / row_use.sum()
+    spread += col_var / np.isfinite(columns).sum()
+    level = common**2 - spread
+    alternating = amplitude**2 - amplitude_error
+    return (amplitude, common), (row_var, col_var, alternating, level)
 
 
 def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
@@ -425,8 +452,9 @@ def estimate_read_offsets(
     Both the rate and pipeline-plane fits therefore use all usable pixels
     with both offsets measured, including the source. Each nonnegative SCI
     contributes separately to the white variance predictor.
-    Within each pair, row medians absorb the frame offset. Row scatter is
-    centered, column scatter is centered separately for each parity and
+    Within each pair, row medians absorb the frame offset, which is what the
+    level is measured from. Row scatter is centered, column scatter is
+    centered separately for each parity and
     the alternating amplitude is a contrast of those two parity means.
     The first clip uses the median absolute residual. Subsequent fits clip
     against the fitted white law and correct for median noise and covariance
@@ -451,9 +479,16 @@ def estimate_read_offsets(
         iterations: Number of clipped white fits, including the initial fit.
         clip_sigma: Maximum absolute standardized residual for white fits.
 
+    The level of an integration is what its pixels share beyond rows and columns:
+    the square of the mean of a pair's difference, less what the offsets of its lines
+    and their noise put into that mean, averaged over the pairs. It is not centered
+    on the other pairs, so a level that is higher in the first integration of every
+    exposure counts. A background that all integrations have in common leaves no
+    trace in a difference and is not in it.
+
     Returns:
-        Calibration and diagnostics in pair order. Row and column medians and
-        the signed alternating amplitude are differences in DN/s in readout
+        Calibration and diagnostics in pair order. Row and column medians, the
+        signed alternating amplitude and the level are differences in DN/s in readout
         order. Pixel counts refer to the offset sample. Empty lines have
         zero count and NaN median. Pair indices give the exposure and first
         integration, both zero-based.
@@ -475,6 +510,7 @@ def estimate_read_offsets(
         "row": [],
         "column": [],
         "alternating": [],
+        "level": [],
         "row_counts": [],
         "column_counts": [],
         "pixel_counts": [],
@@ -484,11 +520,14 @@ def estimate_read_offsets(
             _median_variance(intercept, slope, mean, n)
             for mean, n in zip(means, counts, strict=True)
         )
-        amplitude, estimates = _line_variances(rows, columns, row_error, column_error)
+        (amplitude, common), estimates = _line_variances(
+            rows, columns, row_error, column_error
+        )
         variances.append(estimates)
         diagnostics["row"].append(rows)
         diagnostics["column"].append(columns)
         diagnostics["alternating"].append(amplitude)
+        diagnostics["level"].append(common)
         diagnostics["row_counts"].append(counts[0])
         diagnostics["column_counts"].append(counts[1])
         diagnostics["pixel_counts"].append(counts[0].sum())
@@ -506,13 +545,14 @@ def estimate_read_offsets(
     provenance = (
         *metadata.items(),
         ("exposures", ",".join(str(exposures[i].get("exposure", i)) for i in used)),
-        ("estimator", "calints-pair-medians-v3"),
+        ("estimator", "calints-pair-medians-v4"),
     )
     # Both integrations contribute an intercept and an offset draw. The rate
     # predictor and pipeline planes already include both integrations.
     rms = gain_e_per_dn * np.sqrt(np.maximum(np.mean(variances, axis=0), 0) / 2)
     calibration = ReadNoiseCalibration(
-        offsets=ReadOffsets(*rms, fast_axis=subarray.fast_axis),
+        offsets=ReadOffsets(*rms[:3], fast_axis=subarray.fast_axis),
+        level_rms=float(rms[3]),
         variance_floor=float(intercept * gain_e_per_dn**2 / 2),
         variance_slope=float(slope * gain_e_per_dn),
         rnoise_scale=float(scales[0]),

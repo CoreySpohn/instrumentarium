@@ -1,0 +1,245 @@
+"""What a NIRCam visit needs from public files: wavefront, response and dither.
+
+Each function takes what is already open, an HDU list, tables or a header, and never a
+path.
+
+**The wavefront.** The telescope team measures the wavefront every few days and
+publishes each measurement in MAST. Its ``RESULT_PHASE`` is an OPD in microns over the
+whole pupil, seen at one field point of NIRCam, and it holds the error of the camera
+and of the telescope there. STPSF turns it into the telescope at another field point:
+take off the camera's error at the sensing point and the telescope's own dependence on
+the field between the two points. :func:`read_wss_wavefront` does the same and needs no
+STPSF, only three of its data files.
+
+The measurement has the sign of STPSF's OPD, where a positive value is a wavefront that
+runs ahead. This library counts path, so the sign is turned over here, as for the maps
+of a bundle.
+"""
+
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple
+
+import numpy as np
+from hwoutils.map_coordinates import map_coordinates
+from numpy.typing import ArrayLike
+from optixstuff.spectral import Band, Transmission
+from physicaloptix.elements.modes import noll_zernike
+
+from instrumentarium.nircam import _stpsf_opd_m_to_nm
+
+__all__ = [
+    "WssWavefront",
+    "nircam_dither_offset",
+    "nircam_response",
+    "read_wss_wavefront",
+]
+
+# The width of the square that the maps cover, the circle around the primary mirror
+# (JWST_CIRCUMSCRIBED_DIAMETER of STPSF).
+_MAP_WIDTH_M = 6.603464
+# (V2, V3) in arcsec of the field points that sense the wavefront, V2Ref and V3Ref of
+# the SIAF (PRDOPSSOC-072).
+_SENSING_V2V3 = {
+    "NRCA3_FP1": (69.555354, -515.813010),
+    "NRCA1_FP6": (95.449438, -503.021867),
+}
+_ARCSEC_PER = {"degrees": 3600.0, "arcmin": 60.0, "arcsec": 1.0}
+_METERS_PER = {"m": 1.0, "um": 1e-6, "nm": 1e-9}
+
+
+class WssWavefront(NamedTuple):
+    """The wavefront of the telescope at one field point, from one measurement.
+
+    Attributes:
+        opd_nm: Accumulated optical path on the pupil grid, in the convention of
+            ``NIRCamInputs``. Without the camera, which ``NIRCamInputs.si_opd_nm``
+            holds.
+        date_obs: When the measurement was taken, DATE-OBS of the file.
+        aperture: The field point that measured it.
+    """
+
+    opd_nm: np.ndarray
+    date_obs: str
+    aperture: str
+
+
+def read_wss_wavefront(
+    wss: Any,
+    *,
+    camera_at_sensing: Any,
+    field_table: Any,
+    v2v3_arcsec: tuple[float, float],
+    n_pupil: int,
+    pixel_m: float,
+) -> WssWavefront:
+    """Read a measured wavefront and move it to the field point of an observation.
+
+    Args:
+        wss: The HDU list of a wavefront file of MAST
+            (``R<date>-NRCA3_FP1-<n>.fits``), for the date of the observation.
+        camera_at_sensing: The HDU list of the camera's own error at the sensing
+            point, the target phase map that STPSF ships, in meters.
+        field_table: The HDU list of ``field_dep_table_nircam.fits`` of STPSF, the
+            dependence of the telescope on the field point.
+        v2v3_arcsec: Field point of the observation: V2Ref and V3Ref of its aperture
+            in the SIAF.
+        n_pupil: Side of the pupil grid of ``NIRCamInputs``.
+        pixel_m: Pixel of that grid. The grid is centered on the pupil.
+
+    Returns:
+        The wavefront.
+
+    Raises:
+        ValueError: The sensing point of the file is not one of the two that are
+            known, or the field table has a basis that is not read here.
+    """
+    primary = wss[0].header
+    aperture = str(primary["APERNAME"])
+    if aperture not in _SENSING_V2V3:
+        raise ValueError(f"unknown sensing point {aperture!r}")
+    x = (np.arange(n_pupil) - (n_pupil - 1) / 2) * pixel_m
+    xx, yy = np.meshgrid(x, x)
+    measured = _sample(_filled(np.asarray(wss["RESULT_PHASE"].data)), x) * 1e-6
+    camera = _sample(np.asarray(camera_at_sensing[0].data), x)
+    field = _field_term_m(field_table, v2v3_arcsec, xx, yy) - _field_term_m(
+        field_table, _SENSING_V2V3[aperture], xx, yy
+    )
+    lit = _sample(np.float64(np.asarray(wss["RESULT_PHASE"].data) != 0), x) > 0
+    opd_m = np.where(lit, measured - camera + field, 0.0)
+    opd_nm = np.asarray(_stpsf_opd_m_to_nm(opd_m))
+    return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture)
+
+
+def _sample(array, x_m):
+    """Cubic interpolation of a map that covers the pupil, at ``x_m`` on both axes."""
+    side = array.shape[0]
+    at = x_m / (_MAP_WIDTH_M / side) + (side - 1) / 2
+    rows, columns = np.meshgrid(at, at, indexing="ij")
+    return np.asarray(
+        map_coordinates(np.float64(array), (rows, columns), order=3, mode="nearest"),
+        dtype=np.float64,
+    )
+
+
+def _filled(opd, passes=3):
+    """Give the dark cells around the segments the mean of their lit neighbours."""
+    opd, known = np.float64(opd), np.asarray(opd) != 0
+    for _ in range(passes):
+        padded, weight = (np.pad(a, 1) for a in (np.where(known, opd, 0.0), known * 1))
+        total, count = (
+            sum(np.roll(a, (dy, dx), (0, 1)) for dy in (-1, 0, 1) for dx in (-1, 0, 1))[
+                1:-1, 1:-1
+            ]
+            for a in (padded, weight)
+        )
+        new = ~known & (count > 0)
+        opd = np.where(new, total / np.maximum(count, 1), opd)
+        known = known | new
+    return opd
+
+
+def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
+    """The telescope's own wavefront at a field point, in m, without piston and tilt.
+
+    The table holds, for each Noll mode, the coefficients of a Legendre series in the
+    two field angles (STPSF, ``OTE_Linear_Model_WSS``).
+    """
+    header = table[0].header
+    if (header["WFBASIS"], header["FIEBASIS"]) != (
+        "Noll Zernikes",
+        "Legendre Polynomials",
+    ):
+        raise ValueError("the field table has a basis that is not read here")
+    unit = _ARCSEC_PER[header["FANGUNIT"]]
+    place = []
+    for value, axis, edge in zip(v2v3_arcsec, ("2", "3"), "XY", strict=True):
+        angle = header[f"V{axis}SIGN"] * (value - header[f"V{axis}ORIGIN"] * unit)
+        # The range of the table is in arcmin whatever the unit of its origin is.
+        low, high = (header[f"{end}{edge}FIE"] * 60.0 for end in ("MIN", "MAX"))
+        angle = np.clip(angle, low, high)
+        place.append((2 * angle - low - high) / (high - low))
+    order = int(header["FIEORDER"])
+    in_x, in_y = (np.polynomial.legendre.legvander(p, order)[0] for p in place)
+    terms = np.array(
+        [in_y[i - k] * in_x[k] for i in range(order + 1) for k in range(i + 1)]
+    )
+    data = table[2].data
+    n_field = int(header["NCOEFFIE"])
+    rho = np.hypot(xx_m, yy_m) / (_MAP_WIDTH_M / 2)
+    theta = np.arctan2(yy_m, xx_m)
+    total = np.zeros_like(rho)
+    for z in range(3, int(header["NCOEFWF"])):
+        coefficient = np.dot(data.field(z)[:n_field], terms[:n_field])
+        total += coefficient * noll_zernike(z + 1, rho, theta)
+    return np.where(rho <= 1, total, 0.0) * _METERS_PER[header["OPDUNIT"]]
+
+
+def nircam_response(
+    tables: Mapping[str, tuple[ArrayLike, ArrayLike]],
+    band: Band,
+    knots_nm: Sequence[float],
+) -> tuple[Transmission, tuple[str, ...]]:
+    """Multiply throughput tables into the response curve of a filter.
+
+    The product of the tables has far more kinks than a band integral can follow, so
+    it is replaced by the line through ``knots_nm`` that is closest to it, in the
+    least squares over the wavelengths of all tables.
+
+    For long-wavelength coronagraphy the tables are three: the system throughput of
+    the filter as JDox publishes it for imaging
+    (``NRCA5_<filter>_system_throughput.txt``), the substrate of the mask
+    (``ModA_COM_Substrate_Transmission``, with the STPSF data) and the wedge of the
+    stop (``jwst_nircam_lw-lyot_trans_modmean``, of the exposure time calculator).
+
+    Args:
+        tables: For each source, by the name it goes by, wavelengths in nm and
+            throughput. Each has to cover the knots.
+        band: Edges of the filter.
+        knots_nm: Wavelengths of the line, increasing, from one edge of the band to
+            the other.
+
+    Returns:
+        The response, and the names of the tables it was made of.
+
+    Raises:
+        ValueError: There is no table, a table does not cover the knots, or the knots
+            do not go from edge to edge of the band.
+    """
+    knots = np.asarray(knots_nm, dtype=np.float64)
+    if not tables:
+        raise ValueError("a response needs a table")
+    if (knots[0], knots[-1]) != (band.low_nm, band.high_nm):
+        raise ValueError(f"the knots {knots} do not end at the edges of the band")
+    read = {}
+    for name, (wavelengths, values) in tables.items():
+        w, v = (np.asarray(a, dtype=np.float64) for a in (wavelengths, values))
+        if np.any(np.diff(w) <= 0) or w[0] > knots[0] or w[-1] < knots[-1]:
+            raise ValueError(f"{name} has to increase and cover {knots[[0, -1]]} nm")
+        read[name] = (w, v)
+    grid = np.unique(np.concatenate([w for w, _ in read.values()] + [knots]))
+    grid = grid[(grid >= knots[0]) & (grid <= knots[-1])]
+    product = np.prod([np.interp(grid, w, v) for w, v in read.values()], axis=0)
+    hats = np.stack([np.interp(grid, knots, e) for e in np.eye(len(knots))], axis=1)
+    # Each wavelength counts by the width it stands for.
+    width = np.sqrt(np.gradient(grid))
+    values = np.linalg.lstsq(hats * width[:, None], product * width)[0]
+    return Transmission(knots, np.maximum(values, 0.0)), tuple(read)
+
+
+def nircam_dither_offset(header: Mapping[str, Any]) -> tuple[float, float]:
+    """Return where the commanded dither put the star, on the axes of the detector.
+
+    XOFFSET and YOFFSET are arcseconds in the ideal frame of the aperture, the place of
+    the target from the start of its pattern (the SIAF has ideal +x along the columns
+    and ideal +y along the rows for the long-wavelength coronagraphs). The result is
+    the start value of ``Pointing.offset_mas`` and of ``pointing_offset_mas`` of
+    ``read_nircam_frame``. The error of the target acquisition is not in it, so a fit
+    should leave the pointing free.
+
+    Args:
+        header: The primary header of the file.
+
+    Returns:
+        (x, y) in mas.
+    """
+    return 1e3 * float(header["XOFFSET"]), 1e3 * float(header["YOFFSET"])

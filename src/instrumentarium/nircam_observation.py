@@ -19,7 +19,8 @@ Frames and signs, each stated once:
 - The relay reflects y once (the ``inversion`` stage). The relay path owns that map
   (``entrance_from_detector = diag(1, -1)``) and applies it to the detector-frame
   source offsets; neither the optics nor the caller reflect anything.
-- The detector basis has a rotation (the clock ``Q``) and a triangular part. Every
+- The detector basis has a rotation (the clock ``Q``, that of the second pixel axis
+  from +y, ``_pupil_clock``) and a triangular part. Every
   pupil-plane array of this instrument (the entrance amplitude, the OTE and SI maps,
   the stop outline) lives in the clocked frame, the frame whose axes are the detector
   axes rotated by ``Q``; ``AffineFraunhofer`` evaluates the exposure grid exactly
@@ -236,6 +237,17 @@ def throughput_breaks_nm(wavelengths_nm, response, *, kink_rtol=1e-3):
     scale = max(float(np.max(np.abs(slope))), np.finfo(np.float64).tiny)
     jump = np.abs(np.diff(slope)) > kink_rtol * scale
     return x[1:-1][jump]
+
+
+def _pupil_clock(basis_arcsec):
+    """Return the turn of the pupil on a detector with these pixel axes, in radians.
+
+    It is the angle of the second pixel axis from +y, ``atan2(-b, d)`` for the basis
+    ``((a, b), (c, d))``. In the SIAF the ideal y axis of an aperture is that axis
+    (V3IdlYAngle equals V3SciYAngle), and the pixels are slanted along the first.
+    """
+    (_, along), (_, up) = basis_arcsec
+    return math.atan2(-float(along), float(up))
 
 
 def lyot_outline(lyot_amplitude, pupil_diameter_m):
@@ -570,7 +582,10 @@ class NIRCamOptics(AbstractObservationOptics):
         self._check_nodes(nodes_nm)
         fine = grid.refined(self.oversample, margin_px)
         evaluator = AffineFraunhofer(
-            self.relay.entrance.grid, fine, self.relay.pupil_diameter_m
+            self.relay.entrance.grid,
+            fine,
+            self.relay.pupil_diameter_m,
+            clock=self.clock_rad,
         )
         if not math.isclose(
             evaluator.clock_rad, self.clock_rad, rel_tol=0, abs_tol=_CLOCK_MATCH_ATOL
@@ -789,7 +804,7 @@ def nircam_instrument(
     oversample=2,
     parity=-1,
     si_map=None,
-    si_tilt_reference_nm=3350.0,
+    si_tilt_reference_nm,
     n_ote_modes=11,
     n_si_modes=11,
     ote_drift=None,
@@ -830,7 +845,8 @@ def nircam_instrument(
         si_tilt_reference_nm: Reference wavelength of the STPSF coronagraphic
             wedge tilt in either SI input, 3350 nm in the long channel and 2100 nm
             in the short one. The same tilt correction at the
-            photon-response-weighted band mean is added to every node. Use None for
+            photon-response-weighted band mean is added to every node. It has no
+            default. Use None for
             a map already referenced to the band or measured without the wedge. It
             is not used without a focal mask.
         n_ote_modes: Noll modes of the OTE basis before piston, tip and tilt go.
@@ -899,7 +915,12 @@ def nircam_instrument(
     # One probe evaluator on a one-pixel grid of the real basis: it states the static
     # clock and checks the sampling now; the science stage is appended per call.
     probe_grid = PixelGrid((2, 2), 0.0, 0.0, tuple(map(tuple, basis)), "arcsec")
-    probe = AffineFraunhofer(pupil_grid, probe_grid.refined(oversample, 0), diameter_m)
+    probe = AffineFraunhofer(
+        pupil_grid,
+        probe_grid.refined(oversample, 0),
+        diameter_m,
+        clock=_pupil_clock(basis),
+    )
     clock = probe.clock_rad
     stop = PlacedStop(
         renderer,

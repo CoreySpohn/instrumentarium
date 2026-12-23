@@ -14,6 +14,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from chargedup.integration import IntegratingDetector
+from chargedup.response import ChargeResponse
 from coronagraphoto.exposure import Exposure, Frame
 from hwoutils.constants import rad2arcsec
 from hwoutils.leaves import as_float_leaf
@@ -73,7 +74,8 @@ def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
 
     Returns:
         The planes and the header that ``read_nircam_frame`` takes. The keywords of the
-        SCI extension are added to those of the primary header.
+        SCI extension are added to those of the primary header. ``var_flat`` is among
+        the planes if the file has it.
     """
     from astropy.io import fits
 
@@ -81,7 +83,8 @@ def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         header = {**file[0].header, **file["SCI"].header}
         planes = {
             name.lower(): np.array(file[name].data)
-            for name in ("SCI", "DQ", "VAR_POISSON", "VAR_RNOISE")
+            for name in ("SCI", "DQ", "VAR_POISSON", "VAR_RNOISE", "VAR_FLAT")
+            if name != "VAR_FLAT" or name in file
         }
     return planes, header
 
@@ -96,6 +99,7 @@ def nircam_detector(
     origin_yx: tuple[int, int] = (0, 0),
     shape: tuple[int, int] | None = None,
     oversample: int = 1,
+    max_diffusion_sigma_um: float | None = None,
 ) -> IntegratingDetector:
     """Build the detector whose reading is the mean of a frame.
 
@@ -128,6 +132,10 @@ def nircam_detector(
         origin_yx: First row and column of a window in the subarray, from zero.
         shape: Shape of the window, or None for the whole subarray.
         oversample: Light samples per pixel side.
+        max_diffusion_sigma_um: The largest width of the charge diffusion that a fit
+            may try. It sets how much light around the window is computed, so a
+            larger one costs a larger array. None allows half more than the width
+            of the calibration.
 
     Returns:
         The detector. The instruments of all filters on this array name it.
@@ -157,6 +165,7 @@ def nircam_detector(
         read_time_s=subarray.frame_time_s,
         flat=flat,
         flat_support=support,
+        **_diffusion_room(calibration, max_diffusion_sigma_um),
     )
     return IntegratingDetector(
         hardware,
@@ -166,6 +175,14 @@ def nircam_detector(
         axis_xy=(crpix[0] - 1, crpix[1] - 1),
         basis_arcsec=basis,
     )
+
+
+def _diffusion_room(calibration, max_sigma_um):
+    """Return the charge response of a detector that was given more room."""
+    if max_sigma_um is None:
+        return {}
+    width = calibration.diffusion_sigma_um
+    return {"response": ChargeResponse(width, max_sigma_um=max_sigma_um)}
 
 
 def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
@@ -378,8 +395,9 @@ class SlopeNoise(eqx.Module):
             unbroken, because its charge still reaches its neighbors.
         read_variance_e2: Variance of the read noise of one group, (y, x).
         dark_e_per_s: Dark current that the pipeline subtracted.
-        offsets_e_per_s: Standard deviations of the offsets of a row, of a column and of
-            alternating columns, in the slope of one unbroken faint ramp. Or None.
+        offsets_e_per_s: Standard deviations of the offsets of a row, of a column, of
+            alternating columns and, if it was measured, of the whole frame, in the
+            slope of one unbroken faint ramp. Or None.
         group_time_s: Time from one group to the next.
         photon_factors: Photon variance of a slope times the group time, over the rate,
             by groups in the piece and by power of the weights, (n_groups + 1, 6).
@@ -387,6 +405,9 @@ class SlopeNoise(eqx.Module):
             of one group, same shape.
         photons_share_pieces: Whether the pipeline weighted the pieces of a ramp by
             their photon noise too, as it did before version 3.0.0.
+        flat_error: Standard deviation of the flat over the flat, (y, x), or None. It
+            is the same in every integration and every dither, so averaging does not
+            reduce it. Frames are given it one by one, as if it were their own.
     """
 
     pieces: Array
@@ -397,6 +418,7 @@ class SlopeNoise(eqx.Module):
     photon_factors: Array
     read_factors: Array
     photons_share_pieces: bool = eqx.field(static=True)
+    flat_error: Array | None = None
 
     def __call__(
         self, detector: IntegratingDetector, charge_e: Array, plan: FramePlan
@@ -450,6 +472,8 @@ class SlopeNoise(eqx.Module):
 
         window = _window(detector)
         after = (read * spread)[window] * groups**2
+        if self.flat_error is not None:
+            after = after + (self.flat_error * jnp.maximum(charge_e, 0))[window] ** 2
         offsets = None
         if self.offsets_e_per_s is not None:
             # One set of offsets stands for the average of those of all integrations.
@@ -459,7 +483,10 @@ class SlopeNoise(eqx.Module):
             # the even ones. What a pixel takes up beyond that is its own.
             own = spread[window] / self.read_factors[-1, 0]
             after = after + (own - shared) * jnp.sum(widths**2)
-            offsets = ReadOffsets(*(widths * jnp.sqrt(shared))[:, None])
+            scaled = (widths * jnp.sqrt(shared))[:, None]
+            offsets = ReadOffsets(
+                *scaled[:3], level=scaled[3] if len(scaled) > 3 else None
+            )
         return GridNoise(
             (charge * photon * groups)[None],
             after[None],
@@ -490,8 +517,7 @@ def read_nircam_frame(
     identity: str,
     target: str,
     instrument: str,
-    offsets: ReadNoiseCalibration | None = None,
-    read_variance_scale: float = 1.0,
+    noise_calibration: ReadNoiseCalibration | str,
     read_noise_dn: ArrayLike | None = None,
     dark_e_per_s: float = 0.0,
     pointing_offset_mas: ArrayLike | None = None,
@@ -518,10 +544,13 @@ def read_nircam_frame(
         identity: Name of the exposure.
         target: Name of the target in the sky.
         instrument: Name of the instrument in the observatory.
-        offsets: Read offsets from ``estimate_read_offsets``, for this subarray, read
-            pattern and number of groups. None leaves them out.
-        read_variance_scale: Factor on VAR_RNOISE, which holds the offsets of the lines
-            too. With ``offsets`` give the ``rnoise_scale`` of the same calibration.
+        noise_calibration: What is known of the read noise, which has no default. A
+            ``ReadNoiseCalibration`` of this subarray, read pattern and number of
+            groups, from ``estimate_read_offsets``: its ``rnoise_scale`` multiplies
+            VAR_RNOISE, and its offsets of rows and columns and its level of each
+            integration enter the noise. Or the
+            word ``"file"``: VAR_RNOISE is taken as it is and nothing is shared
+            between pixels of a line.
         read_noise_dn: Image of the reference file that the header names in R_READNO,
             cut to the subarray: the noise between two reads, in counts. Without it, a
             pixel that lost groups in every integration is marked ``SUSPECT``.
@@ -542,8 +571,7 @@ def read_nircam_frame(
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
     n_frames, step, group_time_s, frame_time_s = _timing(header, detector, subarray)
     _check_place(header, detector)
-    if not 0 < read_variance_scale < np.inf:
-        raise ValueError("read_variance_scale must be positive")
+    calibration_of_noise, scale = _read_noise_choice(noise_calibration)
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
     if int(header["VPARITY"]) != -1:
@@ -597,18 +625,24 @@ def read_nircam_frame(
     words = np.where(recorded, words, REJECTED)
     window = _window(detector)
 
+    flat_error = _flat_error(planes, good)
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
-        read_variance_e2=as_float_leaf(read_variance_scale * _cut(read, detector)),
+        read_variance_e2=as_float_leaf(scale * _cut(read, detector)),
         dark_e_per_s=as_float_leaf(dark_e_per_s),
         offsets_e_per_s=None
-        if offsets is None
-        else _widths(offsets, header, subarray, _flat_gain(detector, calibration)),
+        if calibration_of_noise is None
+        else _widths(
+            calibration_of_noise, header, subarray, _flat_gain(detector, calibration)
+        ),
         group_time_s=as_float_leaf(group_time_s),
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
         photons_share_pieces=Version(str(header["CAL_VER"])).release < (3,),
+        flat_error=None
+        if flat_error is None
+        else as_float_leaf(_cut(flat_error, detector)),
     )
     exposure = Exposure(
         identity,
@@ -627,6 +661,17 @@ def read_nircam_frame(
         _cut(words, detector)[window],
     )
     return exposure, frame
+
+
+def _read_noise_choice(choice):
+    """Return the measured calibration, or None, and the factor on VAR_RNOISE."""
+    if isinstance(choice, str):
+        if choice != "file":
+            raise ValueError(f'expected a calibration or "file", not {choice!r}')
+        return None, 1.0
+    if not 0 < choice.rnoise_scale < np.inf:
+        raise ValueError(f"rnoise_scale must be positive, not {choice.rnoise_scale}")
+    return choice, choice.rnoise_scale
 
 
 def _timing(header, detector, subarray):
@@ -669,6 +714,24 @@ def _in_electrons(planes, header, detector, calibration):
     return tuple(array.reshape(-1, *hardware.shape) for array in arrays)
 
 
+def _flat_error(planes, good):
+    """The relative error of the flat that VAR_FLAT holds, on the subarray.
+
+    The pipeline writes VAR_FLAT as the slope squared times the square of this ratio.
+    """
+    if "var_flat" not in planes:
+        return None
+    slope, var_flat = (
+        np.asarray(planes[name], dtype=np.float64).reshape(good.shape)
+        for name in ("sci", "var_flat")
+    )
+    known = good & np.isfinite(var_flat) & (var_flat >= 0) & (slope != 0)
+    ratio = np.sqrt(np.where(known, var_flat, 0.0)) / np.abs(
+        np.where(known, slope, 1.0)
+    )
+    return np.sum(ratio, axis=0) / np.maximum(known.sum(axis=0), 1)
+
+
 def _flat_gain(detector, calibration):
     """Electrons per count that was divided by the flat of the pipeline, at its mean."""
     area = _relative_area(detector.basis_arcsec, calibration)
@@ -701,7 +764,10 @@ def _widths(calibration, header, subarray, flat_gain):
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:
         raise ValueError("offsets need rows along the last axis")
     # Measured in counts that were divided by the flat.
-    widths = jnp.stack([offsets.row_rms, offsets.column_rms, offsets.alternating_rms])
+    widths = [offsets.row_rms, offsets.column_rms, offsets.alternating_rms]
+    if calibration.level_rms is not None:
+        widths.append(as_float_leaf(calibration.level_rms))
+    widths = jnp.stack(widths)
     return widths * flat_gain / calibration.gain_e_per_dn
 
 
