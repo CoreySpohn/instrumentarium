@@ -364,12 +364,16 @@ convention or checksum mismatch raises. The full layout is in the
 ## Band integration
 
 {func}`~instrumentarium.nircam_optics.nircam_optics` accepts every wavelength of its band, and a
-camera reads it at the nodes of an `optixstuff.light.BandRule`. Each node has its
-own $\lambda/D$ scale, OPD phase, mask sampling and SI path, and all of them land
-on the grid of the detector. A rule has to break where the response or the path of
-the instrument bends: give those wavelengths, such as the knots of
-{func}`~instrumentarium.nircam_response` and of the maps of `si_map`, as
-`breaks_nm` of `BandRule.from_band`.
+camera draws its images at the nodes of an `optixstuff.light.BandRule`. Each node has
+its own $\lambda/D$ scale, OPD phase, mask sampling and SI path, and all of them land
+on the grid of the detector.
+
+**The curve of the filter is not read at the nodes.** The observatory places them where
+{func}`~instrumentarium.nircam_response` passes light, and the light of a band is the
+integral of spectrum and curve over all wavelengths, with any number of nodes. So the
+knots of the response need no breaks. A path that bends sharply in wavelength does:
+give the wavelengths of the maps of `si_map` as `breaks_nm` of `BandRule.from_band`
+where they differ by much.
 
 ## Detector pixels
 
