@@ -35,9 +35,9 @@ The OTE OPD acts before the focal mask and the SI wavefront error after the
 Lyot stop. They are separate optics: folding them into one entrance screen
 changes the coronagraphic image, because the occulter redistributes only the
 light that reaches the mask plane with the OTE error. Every stage can be
-tapped by name in `OpticalPath.propagate`, and
-{func}`~instrumentarium.mask_plane_field` forms the field just after
-the mask from the `inversion` tap.
+tapped by name in `OpticalPath.propagate`, and the `mask_plane` method of the
+`focal_mask` stage forms the field just after the mask from the `inversion`
+tap.
 
 Requires a user-supplied NIRCam prescription bundle.
 

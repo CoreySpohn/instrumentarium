@@ -93,11 +93,10 @@ Taps: ``OpticalPath.propagate(field, taps=...)`` records any stage output by
 name (``entrance_pupil``, ``ote_opd``, ``inversion``, ``focal_mask`` = the
 field arriving at the Lyot plane, ``lyot_stop`` = just after the Lyot stop,
 ``si_wfe``). The mask-plane field (after the mask) is not a stage output of
-the pupil-to-pupil mask stage; ``mask_plane_field(path, taps)`` computes it
-from the ``inversion`` tap.
+the pupil-to-pupil mask stage; the ``focal_mask`` element computes it from the
+``inversion`` tap (its ``mask_plane`` method).
 """
 
-import dataclasses
 import hashlib
 import json
 import math
@@ -446,43 +445,6 @@ def _thaw(value):
     return value
 
 
-def _init_added_fields(module, base, added):
-    """Set the fields a subclass adds, as a generated initializer would.
-
-    A public constructor here is written out (to freeze provenance before
-    anything walks the arguments), so a subclass inherits it instead of
-    getting a generated one. The fields the subclass declares arrive here by
-    keyword; a declared field left out takes its default.
-
-    Args:
-        module: The module being initialized.
-        base: The class whose written-out constructor sets its own fields.
-        added: The extra keyword arguments.
-
-    Raises:
-        TypeError: If a keyword names no added field, or an added field
-            without a default is left out.
-    """
-    own = {f.name for f in dataclasses.fields(base)}
-    fields = {
-        f.name: f for f in dataclasses.fields(module) if f.init and f.name not in own
-    }
-    name = type(module).__name__
-    for key, value in added.items():
-        if key not in fields:
-            raise TypeError(f"{name}() got an unexpected keyword argument {key!r}")
-        setattr(module, key, value)
-    for key, field in fields.items():
-        if key in added:
-            continue
-        if field.default is not dataclasses.MISSING:
-            setattr(module, key, field.default)
-        elif field.default_factory is not dataclasses.MISSING:
-            setattr(module, key, field.default_factory())
-        else:
-            raise TypeError(f"{name}() missing required keyword argument {key!r}")
-
-
 class NIRCamInputs(eqx.Module):
     """The optical prescription arrays, their physical sampling and provenance.
 
@@ -531,13 +493,11 @@ class NIRCamInputs(eqx.Module):
         si_support=None,
         si_wavelength_nm=None,
         provenance=None,
-        **added,
     ):
         """Assign the fields; the field converters then run as declared.
 
         The provenance is frozen first, so a value it refuses is reported
-        with its key path before anything else walks the arguments. A
-        subclass that adds fields passes them by keyword.
+        with its key path before anything else walks the arguments.
 
         Args:
             pupil_amplitude: See the class attributes.
@@ -549,7 +509,6 @@ class NIRCamInputs(eqx.Module):
             si_support: See the class attributes.
             si_wavelength_nm: See the class attributes.
             provenance: See the class attributes; None records nothing.
-            **added: Fields a subclass adds, by name.
         """
         self.provenance = _Provenance({} if provenance is None else provenance)
         self.pupil_amplitude = pupil_amplitude
@@ -560,7 +519,6 @@ class NIRCamInputs(eqx.Module):
         self.si_opd_nm = si_opd_nm
         self.si_support = si_support
         self.si_wavelength_nm = si_wavelength_nm
-        _init_added_fields(self, NIRCamInputs, added)
 
     def __check_init__(self):
         """Validate array shapes and the pupil diameter."""
@@ -941,8 +899,9 @@ def build_nircam(
     Lyot-plane pupil, see ``FocalPlaneMask``), ``lyot_stop``, ``si_wfe``
     (SI support times the post-mask OPD phasor) and ``science_focal`` (MFT to
     the oversampled output grid). Any of them can be tapped by name in
-    ``OpticalPath.propagate``; ``mask_plane_field`` gives the mask-plane
-    field. With every optional stage off, the path is the no-mask path.
+    ``OpticalPath.propagate``, and the ``mask_plane`` method of the
+    ``focal_mask`` element gives the mask-plane field. With every optional
+    stage off, the path is the no-mask path.
 
     Args:
         inputs: The prescription arrays and pupil diameter.
@@ -1051,33 +1010,6 @@ def build_nircam(
     return path, point_source(flat, position_lod=position_lod)
 
 
-def mask_plane_field(path, taps):
-    """The field just after the focal mask, on the mask-plane window.
-
-    Args:
-        path: A path from ``build_nircam`` with the ``focal_mask`` stage.
-        taps: The tapped fields of ``path.propagate``; must include
-            ``"inversion"``, the field entering the focal mask.
-
-    Returns:
-        A focal-plane ``Field`` on the mask-plane window (lambda/D, rows y);
-        ``intensity().integrated().data`` is the fraction of entrance-pupil
-        energy per window sample.
-
-    Raises:
-        ValueError: The path has no focal mask or the tap is missing.
-    """
-    ops = {stage.name: stage.op for stage in path.stages}
-    if _FOCAL_MASK_STAGE not in ops:
-        raise ValueError("the path has no focal_mask stage")
-    if "inversion" not in taps:
-        raise ValueError(
-            "tap 'inversion' (the field entering the focal mask) is needed to "
-            "form the mask-plane field"
-        )
-    return ops[_FOCAL_MASK_STAGE].mask_plane(taps["inversion"])
-
-
 def _node_tuple(values):
     return tuple(float(v) for v in values)
 
@@ -1106,27 +1038,22 @@ class NIRCamBand(eqx.Module):
         static=True, default_factory=dict, converter=_Provenance
     )
 
-    def __init__(
-        self, wavelengths_nm, weights, si_opd_nm=None, provenance=None, **added
-    ):
+    def __init__(self, wavelengths_nm, weights, si_opd_nm=None, provenance=None):
         """Assign the fields; the field converters then run as declared.
 
         The provenance is frozen first, so a value it refuses is reported
-        with its key path before anything else walks the arguments. A
-        subclass that adds fields passes them by keyword.
+        with its key path before anything else walks the arguments.
 
         Args:
             wavelengths_nm: See the class attributes.
             weights: See the class attributes.
             si_opd_nm: See the class attributes.
             provenance: See the class attributes; None records nothing.
-            **added: Fields a subclass adds, by name.
         """
         self.provenance = _Provenance({} if provenance is None else provenance)
         self.wavelengths_nm = wavelengths_nm
         self.weights = weights
         self.si_opd_nm = si_opd_nm
-        _init_added_fields(self, NIRCamBand, added)
 
     def __check_init__(self):
         """Validate the node table, the weight count and the SI cube.

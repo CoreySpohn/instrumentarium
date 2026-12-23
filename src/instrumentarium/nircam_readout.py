@@ -219,12 +219,6 @@ class ReadNoiseCalibration:
     level_rms: float | None = None
 
 
-NIRCAM_READ_NOISE: dict[tuple[str, str, str, str], ReadNoiseCalibration] = {}
-"""Add entries only with a validation report, keyed by detector, subarray name,
-read pattern and product level.
-"""
-
-
 def nircam_offset_detector(
     calibration: ReadNoiseCalibration, *, header=NRCALONG_F444W_MASK335R_HEADER
 ) -> OffsetNoiseDetector:

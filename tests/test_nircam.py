@@ -43,7 +43,6 @@ from instrumentarium import (
     NIRCamBand,
     NIRCamInputs,
     build_nircam,
-    mask_plane_field,
 )
 from instrumentarium.nircam import mask_region
 
@@ -128,6 +127,12 @@ def _expected_field(amp, opd_nm, det_npix, oversample, source_arcsec):
     pupil = amp[::-1, :] * np.exp(2j * np.pi * opd_nm[::-1, :] * NM_TO_M / lam_m)
     norm = 1.0 / np.sqrt(np.sum(amp**2) / npup**2)
     return norm * (ky @ pupil @ kx.T) / npup**2
+
+
+def _mask_plane(path, taps):
+    """The field just after the focal mask, from the field that entered it."""
+    mask = next(stage.op for stage in path.stages if stage.name == "focal_mask")
+    return mask.mask_plane(taps["inversion"])
 
 
 class TestArguments:
@@ -745,17 +750,11 @@ class TestMaskedStructure:
         taps = ("entrance_pupil", "inversion", "focal_mask", "lyot_stop", "si_wfe")
         out, tapped = path.propagate(field, taps=taps)
         assert all(tapped[name].plane is PlaneKind.PUPIL for name in taps)
-        mask_plane = mask_plane_field(path, tapped)
+        mask_plane = _mask_plane(path, tapped)
         assert mask_plane.plane is PlaneKind.FOCAL
         assert mask_plane.data.shape == (NPUP * 4, NPUP * 4)
         assert mask_plane.grid.step == pytest.approx(0.25, rel=1e-15)
         assert out.data.shape == (32, 32)
-
-    def test_mask_plane_tap_needs_the_pre_mask_field(self):
-        path, field = build_case(_config(16, 2, focal_mask=True), _masked_inputs())
-        _, tapped = path.propagate(field, taps=("focal_mask",))
-        with pytest.raises(ValueError, match="inversion"):
-            mask_plane_field(path, tapped)
 
 
 class TestUnityMask:
@@ -845,7 +844,7 @@ class TestKnownAttenuation:
         assert float(taps["focal_mask"].energy()) == pytest.approx(
             0.25, rel=2 * NPUP * eps(pre.dtype), abs=0
         )
-        mask_plane = mask_plane_field(
+        mask_plane = _mask_plane(
             build_case(config, _masked_inputs(mask=_UniformMask(0.5)))[0], taps
         )
         assert float(mask_plane.energy()) == pytest.approx(
@@ -942,7 +941,7 @@ class TestMaskSupport:
             atol=float(ulps(2 * NPUP, np.abs(out.data).max())),
         )
         path, _ = build_case(_config(16, 2, **common), inputs)
-        post_mask_energy = float(mask_plane_field(path, full).energy())
+        post_mask_energy = float(_mask_plane(path, full).energy())
         assert float(full["focal_mask"].energy()) == pytest.approx(
             post_mask_energy, rel=2 * NPUP * eps(out.data.dtype), abs=0
         )

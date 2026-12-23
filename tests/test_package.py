@@ -33,7 +33,6 @@ DESTINATIONS = [
     ("instrumentarium", "RomanFull"),
     ("instrumentarium", "build_nircam"),
     ("instrumentarium", "compile_train"),
-    ("instrumentarium", "mask_plane_field"),
     ("physicaloptix.elements", "BandLimitedRoundMask"),
     ("physicaloptix.elements", "CoordinateInversion"),
     ("physicaloptix.elements", "array_leaf"),
@@ -90,7 +89,6 @@ def test_public_names_are_the_instrument_exports():
         "estimate_read_offsets",
         "lyot_outline",
         "map_agreement",
-        "mask_plane_field",
         "nircam_dither_offset",
         "nircam_instrument",
         "nircam_offset_detector",
@@ -101,13 +99,6 @@ def test_public_names_are_the_instrument_exports():
         "validate_read_offsets",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
-
-
-def test_no_unvalidated_read_noise():
-    """Fails if an unvalidated calibration is published as a default."""
-    assert not hasattr(instrumentarium, "NIRCAM_READ_NOISE")
-    assert "NIRCAM_READ_NOISE" not in instrumentarium.nircam_readout.__all__
-    assert instrumentarium.nircam_readout.NIRCAM_READ_NOISE == {}
 
 
 def _private_physicaloptix_imports(tree):

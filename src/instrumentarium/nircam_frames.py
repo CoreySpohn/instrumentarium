@@ -470,10 +470,10 @@ class SlopeNoise(eqx.Module):
         photon = jnp.sum(share**2 * self.photon_factors[m, power], axis=(0, 1))
         spread = jnp.sum(share**2 * self.read_factors[m, power], axis=(0, 1))
 
-        window = _window(detector)
-        after = (read * spread)[window] * groups**2
+        after = detector.recorded(read * spread) * groups**2
         if self.flat_error is not None:
-            after = after + (self.flat_error * jnp.maximum(charge_e, 0))[window] ** 2
+            flat = self.flat_error * jnp.maximum(charge_e, 0)
+            after = after + detector.recorded(flat) ** 2
         offsets = None
         if self.offsets_e_per_s is not None:
             # One set of offsets stands for the average of those of all integrations.
@@ -481,7 +481,7 @@ class SlopeNoise(eqx.Module):
             widths = self.offsets_e_per_s * time_s
             # Any weights that give a slope overlap with the even ones by the square of
             # the even ones. What a pixel takes up beyond that is its own.
-            own = spread[window] / self.read_factors[-1, 0]
+            own = detector.recorded(spread) / self.read_factors[-1, 0]
             after = after + (own - shared) * jnp.sum(widths**2)
             scaled = (widths * jnp.sqrt(shared))[:, None]
             offsets = ReadOffsets(
@@ -498,13 +498,6 @@ class SlopeNoise(eqx.Module):
 def _normalized(weights, axis):
     total = jnp.sum(weights, axis=axis, keepdims=True)
     return weights / jnp.where(total > 0, total, 1)
-
-
-def _window(detector):
-    """Slices of the recorded pixels in the charge grid."""
-    (y, x), (ny, nx) = detector.charge_grid.shape, detector.grid.shape
-    y, x = (y - ny) // 2, (x - nx) // 2
-    return slice(y, y + ny), slice(x, x + nx)
 
 
 def read_nircam_frame(
@@ -623,8 +616,6 @@ def read_nircam_frame(
     doubtful = unsure | np.any(good & _has_any(dq, reported), axis=0)
     words = np.where(whole, 0, GROUPS_LEFT_OUT) | np.where(doubtful, SUSPECT, 0)
     words = np.where(recorded, words, REJECTED)
-    window = _window(detector)
-
     flat_error = _flat_error(planes, good)
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
     noise = SlopeNoise(
@@ -657,8 +648,8 @@ def read_nircam_frame(
     )
     frame = Frame(
         identity,
-        _cut(np.where(recorded, data, np.nan), detector)[window],
-        _cut(words, detector)[window],
+        detector.recorded(_cut(np.where(recorded, data, np.nan), detector)),
+        detector.recorded(_cut(words, detector)),
     )
     return exposure, frame
 
