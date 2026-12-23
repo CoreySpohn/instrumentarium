@@ -42,6 +42,7 @@ from optixstuff import (
 from optixstuff.data import ExposureData
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid
+from physicaloptix.elements import noll_zernike
 from physicaloptix.elements.stop_renderer import outline_coverage
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -207,16 +208,20 @@ def test_lyot_outline_reproduces_the_public_raster():
 def test_optics_satisfy_the_observation_contract():
     built = _built(5, 0.0)
     assert built.optics.relay.entrance_from_detector == ((1.0, 0.0), (0.0, -1.0))
-    # This 2x2 patch is outside the STPSF radius of 15.5 pixels. One corner
-    # falls inside the 16-pixel raster radius. Outside the disk the tilt-free
-    # maps are affine, so their mixed second difference vanishes.
+    # The maps are mixtures of three planes and the Noll modes, which are held from half
+    # a diagonal of a cell beyond the STPSF radius of 15.5 pixels. A mode that stopped
+    # at that radius would leave a step in lit cells of the raster, whose radius is 16.
+    y, x = (np.indices((NPUP, NPUP)) - 15.5) / 15.5
+    rho, theta = np.hypot(x, y).ravel(), np.arctan2(y, x).ravel()
+    held = np.minimum(rho, 1 + np.sqrt(0.5) / 15.5)
+    noll = [noll_zernike(j, rho if j < 4 else held, theta) for j in range(1, 12)]
+    noll = np.stack(noll, axis=1)
     for modes in (built.ote_basis.B, built.optics.si_basis):
         assert len(modes) == 11 - 3
-        patch = np.asarray(modes)[:, :2, 8:10]
-        difference = np.diff(np.diff(patch, axis=1), axis=2)
-        # Four rounded sample values and three additions in the difference.
-        atol = float(ulps(8, np.max(np.abs(patch))))
-        np.testing.assert_allclose(difference, 0, atol=atol, rtol=0)
+        maps = np.asarray(modes).reshape(8, -1).T
+        mixture = np.linalg.lstsq(noll, maps, rcond=None)[0]
+        atol = float(ulps(1024, np.abs(maps).max()))
+        np.testing.assert_allclose(noll @ mixture, maps, atol=atol, rtol=0)
     images = _fractions(built)
     ox.check_node_images(
         images,
@@ -227,6 +232,12 @@ def test_optics_satisfy_the_observation_contract():
     )
     assert float(images.data.sum()) > 0.0
     assert float(built.optics.response_at(built.quadrature.nodes_nm[0]).min()) > 0.0
+
+
+def test_a_pupil_wider_than_the_disk_gets_no_tilt_among_its_modes():
+    """Fails if tip and tilt, which are no planes beyond the disk, stay as modes."""
+    inputs = dataclasses.replace(_inputs(), pupil_amplitude=jnp.ones((NPUP, NPUP)))
+    assert len(build(order=5, inputs=inputs).ote_basis.B) == 11 - 3
 
 
 @pytest.mark.parametrize("achromatic", [False, True], ids=["cube", "map"])
@@ -471,6 +482,7 @@ def _scene():
         jnp.array([2800.0, 3200.0, 3800.0]),
         jnp.array([0.0, 90.0, 180.0]),
         jnp.full((1, 3, 3), 1e-4),
+        held="linear",
     )
     zeros = jnp.zeros(1)
     return Scene.from_classical(

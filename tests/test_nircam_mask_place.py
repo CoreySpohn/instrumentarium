@@ -132,7 +132,7 @@ def _on_the_pixels(matrix, separation, angle_deg):
 def _scene(*planets, sky=True):
     table = [1800.0, 2500.0, 3700.0], [0.0, 90.0, 180.0]
     model = GridPhysicalModel(
-        *map(jnp.array, table), jnp.full((len(planets), 3, 3), 1e-3)
+        *map(jnp.array, table), jnp.full((len(planets), 3, 3), 1e-3), held="linear"
     )
     separation, angle = np.array(planets).T
     still = dict.fromkeys(("e", "i_rad", "w_rad", "M0_rad"), jnp.zeros(len(planets)))

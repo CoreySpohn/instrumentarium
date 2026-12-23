@@ -91,6 +91,7 @@ def scene(*, separation_arcsec=None, pa_deg=0.0, contrast=0.0, star=None, colour
             jnp.array([2800.0, 3200.0, 3800.0]),
             jnp.array([0.0, 90.0, 180.0]),
             jnp.broadcast_to(values[None, :, None], (1, 3, 3)),
+            held="linear",
         )
         planets = (Planet(jnp.ones(1), model),)
         orbit = dict(
