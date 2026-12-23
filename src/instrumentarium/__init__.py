@@ -7,6 +7,12 @@ from instrumentarium.nircam import (
     build_nircam,
     mask_plane_field,
 )
+from instrumentarium.nircam_files import (
+    WssWavefront,
+    nircam_dither_offset,
+    nircam_response,
+    read_wss_wavefront,
+)
 from instrumentarium.nircam_observation import (
     NRCALONG_F444W_MASK335R_HEADER,
     NIRCamHeader,
@@ -57,6 +63,7 @@ __all__ = [
     "RomanFull",
     "SiModePrior",
     "WavefrontSurface",
+    "WssWavefront",
     "WssWavefrontPrior",
     "build_nircam",
     "build_si_mode_prior",
@@ -66,9 +73,12 @@ __all__ = [
     "lyot_outline",
     "map_agreement",
     "mask_plane_field",
+    "nircam_dither_offset",
     "nircam_instrument",
     "nircam_offset_detector",
+    "nircam_response",
     "ramp_readout",
+    "read_wss_wavefront",
     "si_sigmas_nm",
     "validate_read_offsets",
 ]
