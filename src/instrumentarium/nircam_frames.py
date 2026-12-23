@@ -490,8 +490,7 @@ def read_nircam_frame(
     identity: str,
     target: str,
     instrument: str,
-    offsets: ReadNoiseCalibration | None = None,
-    read_variance_scale: float = 1.0,
+    noise_calibration: ReadNoiseCalibration | str,
     read_noise_dn: ArrayLike | None = None,
     dark_e_per_s: float = 0.0,
     pointing_offset_mas: ArrayLike | None = None,
@@ -518,10 +517,12 @@ def read_nircam_frame(
         identity: Name of the exposure.
         target: Name of the target in the sky.
         instrument: Name of the instrument in the observatory.
-        offsets: Read offsets from ``estimate_read_offsets``, for this subarray, read
-            pattern and number of groups. None leaves them out.
-        read_variance_scale: Factor on VAR_RNOISE, which holds the offsets of the lines
-            too. With ``offsets`` give the ``rnoise_scale`` of the same calibration.
+        noise_calibration: What is known of the read noise, which has no default. A
+            ``ReadNoiseCalibration`` of this subarray, read pattern and number of
+            groups, from ``estimate_read_offsets``: its ``rnoise_scale`` multiplies
+            VAR_RNOISE, and its offsets of rows and columns enter the noise. Or the
+            word ``"file"``: VAR_RNOISE is taken as it is and nothing is shared
+            between pixels of a line.
         read_noise_dn: Image of the reference file that the header names in R_READNO,
             cut to the subarray: the noise between two reads, in counts. Without it, a
             pixel that lost groups in every integration is marked ``SUSPECT``.
@@ -542,8 +543,7 @@ def read_nircam_frame(
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
     n_frames, step, group_time_s, frame_time_s = _timing(header, detector, subarray)
     _check_place(header, detector)
-    if not 0 < read_variance_scale < np.inf:
-        raise ValueError("read_variance_scale must be positive")
+    calibration_of_noise, scale = _read_noise_choice(noise_calibration)
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
     if int(header["VPARITY"]) != -1:
@@ -600,11 +600,13 @@ def read_nircam_frame(
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
-        read_variance_e2=as_float_leaf(read_variance_scale * _cut(read, detector)),
+        read_variance_e2=as_float_leaf(scale * _cut(read, detector)),
         dark_e_per_s=as_float_leaf(dark_e_per_s),
         offsets_e_per_s=None
-        if offsets is None
-        else _widths(offsets, header, subarray, _flat_gain(detector, calibration)),
+        if calibration_of_noise is None
+        else _widths(
+            calibration_of_noise, header, subarray, _flat_gain(detector, calibration)
+        ),
         group_time_s=as_float_leaf(group_time_s),
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
@@ -627,6 +629,17 @@ def read_nircam_frame(
         _cut(words, detector)[window],
     )
     return exposure, frame
+
+
+def _read_noise_choice(choice):
+    """Return the measured calibration, or None, and the factor on VAR_RNOISE."""
+    if isinstance(choice, str):
+        if choice != "file":
+            raise ValueError(f'expected a calibration or "file", not {choice!r}')
+        return None, 1.0
+    if not 0 < choice.rnoise_scale < np.inf:
+        raise ValueError(f"rnoise_scale must be positive, not {choice.rnoise_scale}")
+    return choice, choice.rnoise_scale
 
 
 def _timing(header, detector, subarray):

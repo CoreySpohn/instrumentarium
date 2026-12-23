@@ -243,7 +243,8 @@ def detector_of(**changes):
 
 def read(planes, detector, header=HEADER, **options):
     known = (detector, CALIBRATION, SUBARRAY)
-    return read_nircam_frame(planes, header, *known, **(NAMES | options))
+    options = {"noise_calibration": "file"} | NAMES | options
+    return read_nircam_frame(planes, header, *known, **options)
 
 
 def light_on(detector):
@@ -283,7 +284,7 @@ def test_scatter_of_sampled_ramps_is_the_noise():
     """
     rng = np.random.default_rng(0)
     detector, flags = detector_of(), flag_map()
-    options = dict(offsets=offsets_calibration())
+    options = dict(noise_calibration=offsets_calibration())
     data = []
     for _ in range(3):
         groups = draw_ramps(rng, 200, light_map(), offsets=OFFSETS_E_PER_S)
@@ -412,7 +413,7 @@ def test_offsets_of_lines(light):
     covariance of whole ones, and share none if they have no integration in common.
     """
     detector, planes = detector_of(), one_file(flag_map())
-    exposure, _ = read(planes, detector, offsets=offsets_calibration())
+    exposure, _ = read(planes, detector, noise_calibration=offsets_calibration())
     noise = exposure.noise
     quiet = dataclasses.replace(noise, offsets_e_per_s=None)
     charge = light * light_on(detector)
@@ -659,6 +660,7 @@ def test_a_file_becomes_an_exposure(tmp_path):
         lambda d: d.hardware.read_time_s, detector_of(), jnp.asarray(frame_time_s)
     )
     options = NAMES | dict(pointing_offset_mas=(5, -3), settings=("stop moved",))
+    options["noise_calibration"] = "file"
     exposure, frame = read_nircam_frame(
         *open_nircam_file(tmp_path / "calints.fits"),
         *(detector, CALIBRATION, SUBARRAY),
@@ -770,7 +772,7 @@ def test_noise_follows_the_light_it_is_given():
     """Fails if a compiled, mapped or differentiated noise is another one."""
     detector = detector_of()
     planes = one_file(flag_map())
-    exposure, _ = read(planes, detector, offsets=offsets_calibration())
+    exposure, _ = read(planes, detector, noise_calibration=offsets_calibration())
     noise, plan, charge = exposure.noise, exposure.plan, light_on(detector)
     plain = noise(detector, charge, plan)
     compiled = eqx.filter_jit(lambda e, d, q: e.noise(d, q, e.plan))
@@ -787,7 +789,8 @@ def test_noise_follows_the_light_it_is_given():
     # Between two powers of the weights the photon variance is linear in the light.
     _, slope = jax.jvp(lambda q: noise(detector, q, plan).before, (charge,), (charge,))
     np.testing.assert_allclose(slope, plain.before, rtol=1e-12)
-    options = dict(offsets=offsets_calibration(), read_variance_scale=0.7)
+    measured = dataclasses.replace(offsets_calibration(), rnoise_scale=0.7)
+    options = dict(noise_calibration=measured)
     scaled = read(planes, detector, **options)[0].noise(detector, charge, plan)
     calm = dataclasses.replace(noise, read_variance_e2=0.7 * noise.read_variance_e2)
     calm = calm(detector, charge, plan)
@@ -829,6 +832,8 @@ def test_refusals():
     planes = one_file(flag_map())
     offsets = offsets_calibration()
     fewer = dataclasses.replace(offsets, n_groups=5)
+    negative = dataclasses.replace(offsets, rnoise_scale=-0.1)
+    measured = {"noise_calibration": offsets}
     elsewhere = dataclasses.replace(SUBARRAY, name="SUB320A430R")
     elsewhere = dataclasses.replace(offsets, subarray=elsewhere)
     full = {"TFRAME": 10.73677, "TGROUP": 5 * 10.73677}
@@ -842,9 +847,9 @@ def test_refusals():
         ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),
         ("east left", planes, detector, {"VPARITY": 1}, {}),
-        ("measured with", planes, detector, {}, {"offsets": fewer}),
-        ("measured with", planes, detector, {}, {"offsets": elsewhere}),
-        ("rows along", planes, detector, {"FASTAXIS": 2}, {"offsets": offsets}),
+        ("measured with", planes, detector, {}, {"noise_calibration": fewer}),
+        ("measured with", planes, detector, {}, {"noise_calibration": elsewhere}),
+        ("rows along", planes, detector, {"FASTAXIS": 2}, measured),
         ("TFRAME is", planes, detector, full, {}),
         ("SUBARRAY is", planes, detector, {"SUBARRAY": "SUB320A430R"}, {}),
         ("DETECTOR is", planes, detector, {"DETECTOR": "NRCA2"}, {}),
@@ -854,9 +859,18 @@ def test_refusals():
         ("dithered", planes, detector, {"YOFFSET": -0.015}, {}),
         ("expected planes", short, detector, {}, {}),
         ("expected planes", cut, detector, {}, {}),
-        ("must be positive", planes, detector, {}, {"read_variance_scale": -0.1}),
+        ("must be positive", planes, detector, {}, {"noise_calibration": negative}),
+        ('or "file"', planes, detector, {}, {"noise_calibration": "header"}),
         ("kept all", planes | {"dq": planes["dq"] | JUMP}, detector, {}, {}),
     ]
     for message, arrays, camera, changes, options in cases:
         with pytest.raises(ValueError, match=message):
             read(arrays, camera, HEADER | changes, **options)
+
+
+def test_the_read_noise_has_no_default():
+    """Fails if a frame is read without a word on where its read noise comes from."""
+    detector = detector_of()
+    planes = one_file(flag_map())
+    with pytest.raises(TypeError, match="noise_calibration"):
+        read_nircam_frame(planes, HEADER, detector, CALIBRATION, SUBARRAY, **NAMES)

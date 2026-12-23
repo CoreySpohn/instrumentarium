@@ -379,3 +379,11 @@ def test_detector_covariance():
     assert abs(report["frame_offsets_e_per_s"][0] - level) <= ulps(ops, level)
     reduced = chi2 / (delta.size - 1)
     assert abs(report["chi2_per_dof"][0] - reduced) <= ulps(ops, reduced)
+
+
+@pytest.mark.parametrize("pattern", sorted(NIRCAM_READ_PATTERNS))
+def test_every_read_pattern_is_estimated(pattern):
+    """Fails if a calibration cannot be measured from a pattern of the instrument."""
+    settings = SETTINGS | {"read_pattern": pattern}
+    cal, _ = estimate_read_offsets(_synthetic(2, (0, 0, 0)), **settings)
+    assert cal.read_pattern == pattern

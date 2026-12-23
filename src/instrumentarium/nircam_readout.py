@@ -145,8 +145,23 @@ SUB320A335R = NIRCamSubarray(
     pixel_basis_arcsec=NIRCAM_MASK_BASIS_ARCSEC["NRCA5_MASK335R"],
 )
 
-NIRCAM_READ_PATTERNS = {"MEDIUM8": (8, 2), "DEEP8": (8, 12)}
-"""NIRCam MULTIACCUM patterns as (NFRAMES, GROUPGAP)."""
+NIRCAM_READ_PATTERNS = {
+    "RAPID": (1, 0),
+    "BRIGHT1": (1, 1),
+    "BRIGHT2": (2, 0),
+    "SHALLOW2": (2, 3),
+    "SHALLOW4": (4, 1),
+    "MEDIUM2": (2, 8),
+    "MEDIUM8": (8, 2),
+    "MEDIUMDEEP2": (2, 13),
+    "MEDIUMDEEP8": (8, 7),
+    "DEEP2": (2, 18),
+    "DEEP8": (8, 12),
+}
+"""NIRCam MULTIACCUM patterns as (NFRAMES, GROUPGAP): the table of the page *NIRCam
+Detector Readout Patterns* of the JWST documentation
+(https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-detector-overview/nircam-detector-readout-patterns),
+without the patterns of the dispersed Hartmann sensor."""
 
 
 def ramp_readout(pattern: str, n_groups: int, subarray: NIRCamSubarray) -> RampReadout:

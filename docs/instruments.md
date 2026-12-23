@@ -103,8 +103,7 @@ exposure, frame = read_nircam_frame(
     identity="roll 1",
     target="science star",
     instrument="F444W",
-    offsets=read_noise,  # from estimate_read_offsets
-    read_variance_scale=read_noise.rnoise_scale,
+    noise_calibration=read_noise,  # from estimate_read_offsets, or "file"
 )
 grid_noise = exposure.noise(detector, charge_e, exposure.plan)
 ```
@@ -266,8 +265,9 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 - **The variances of the file are not the noise.** They belong to other weights than those of
   the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.
 - **Lines of pixels share offsets.** Each row, each column and the alternating columns have
-  their own in every group. VAR_RNOISE holds them too, so give `offsets` together with the
-  `rnoise_scale` of the same calibration as `read_variance_scale`.
+  their own in every group. VAR_RNOISE holds them too, so a measured calibration carries both
+  the offsets and the factor `rnoise_scale` on VAR_RNOISE, and `read_nircam_frame` has no
+  default for it: the word `"file"` takes VAR_RNOISE as it is.
 - **Flags.** {data}`~instrumentarium.nircam_flags.NIRCAM_UNKNOWN_FLAGS` lists those that make a
   value unknown. The meaning of each is in the
   [documentation of the pipeline](https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html).
