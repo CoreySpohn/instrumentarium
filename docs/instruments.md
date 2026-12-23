@@ -225,7 +225,7 @@ Each factor enters once, and in one place.
 | counts/s, flat-fielded | counts/s as recorded | flat, or without one the area of a pixel over PIXAR_SR, if the file was divided by a flat | `read_nircam_frame` |
 | counts/s as recorded | electrons/s | gain | `read_nircam_frame` |
 | electrons/s | electrons in the frame | time | `read_nircam_frame` |
-| Jy of a star | electrons/s, all pixels | gain / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_observation.nircam_zero_point` |
+| Jy of a star | electrons/s, all pixels | gain / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_frames.nircam_zero_point` |
 | Jy of a star | photons/s/m^2/nm | 1 / (h wavelength) | `hwoutils.conversions` |
 
 - The time is that from the reset to the last read, summed over the integrations. So the
@@ -391,16 +391,18 @@ convention or checksum mismatch raises. The full layout is in the
 
 ## Band integration
 
-{class}`~instrumentarium.NIRCamBand` holds wavelength nodes, their
-relative photon weights and, optionally, an SI OPD per node (the SI wavefront
-error depends on wavelength). `NIRCamBand.from_bundle(path, nlambda)` reads one
-node set. {func}`~instrumentarium.nircam_instrument` builds one
-{class}`~physicaloptix.polychromatic.PolychromaticPath` that propagates every
-node independently (its own $\lambda/D$ scale, OPD phase, source tilt, mask
-sampling and SI OPD) onto the single angular output grid set by the pixel
-scale, and sums the energy images with weights normalized to unit sum. The
-result stays a fraction of entrance-pupil energy; the weights do not
-set absolute throughput.
+{func}`~instrumentarium.nircam_optics.nircam_optics` accepts every wavelength of its band, and a
+camera reads it at the nodes of an `optixstuff.light.BandRule`. Each node has its
+own $\lambda/D$ scale, OPD phase, mask sampling and SI path, and all of them land
+on the grid of the detector. A rule has to break where the response or the path of
+the instrument bends: give those wavelengths, such as the knots of
+{func}`~instrumentarium.nircam_response` and of the maps of `si_map`, as
+`breaks_nm` of `BandRule.from_band`.
+
+{class}`~instrumentarium.NIRCamBand` holds wavelength nodes, their relative photon
+weights and, optionally, an SI OPD per node (the SI wavefront error depends on
+wavelength). `NIRCamBand.from_bundle(path, nlambda)` reads one node set of a
+bundle, to compare with STPSF at the same wavelengths.
 
 ## Detector pixels
 
@@ -467,29 +469,25 @@ of the pointing from the change of the detector's place. They do not tell a poin
 both share from a shift that both share: on a planet away from the mask the two look the
 same.
 
-## The observation instrument
+## The camera
 
-{func}`~instrumentarium.nircam_instrument` assembles what a keyed forward model
-reads of one NIRCam configuration: the optics, the detector and the zero point,
-all from public pieces and the values of an exposure header.
+The pieces of one NIRCam configuration are all built from public files and the
+values of an exposure header. [A whole visit](real_visit.md) puts them together.
 
 | Piece | Built from |
 |-------|------------|
-| `NIRCamOptics` | the band path (a private relay of the node paths), with the Lyot stop as a placed outline, the OTE and SI wavefronts as keyed screens, and the science stage evaluated on the exposure's own grid at each call |
+| optic | {func}`~instrumentarium.nircam_optics.nircam_optics`: the prescription over a band, with the wavefronts as named modes |
 | stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy |
-| wavefront bases | Noll Zernike modes made tilt free under the nominal entrance amplitude (OTE) and under the stop and SI support (SI) |
-| band rule | Gauss-Legendre pieces split at the kinks of the response table |
-| detector | a `chargedup.IntegratingDetector`: pixel box, charge diffusion, inter-pixel coupling from the header `ALPHA` and `BETA`, gain |
-| zero point | `PHOTMJSR`, `PIXAR_SR` and the gain of the header, on the infinite aperture |
+| wavefront modes | Noll Zernike modes made tilt free under the entrance amplitude (telescope) and under the stop and SI support (instrument) |
+| detector | {func}`~instrumentarium.nircam_detector`: pixel box, charge diffusion, inter-pixel coupling from the header `ALPHA` and `BETA`, gain |
+| zero point | {func}`~instrumentarium.nircam_zero_point`: `PHOTMJSR`, `PIXAR_SR` and the gain of the header, on the infinite aperture |
+| frames | {func}`~instrumentarium.read_nircam_frame`: a slope image in electrons, with its noise |
 
-The relay reflects y once. The relay path owns that map as
-`entrance_from_detector` and applies it to the detector-frame source offsets, so
-neither the optics nor the caller reflect anything. The clock of the detector
-basis is a static fact of the SIAF map and is checked against every grid the
-optics are called with. The charge-diffusion width, read noise and dark current
-are fields of `NIRCamHeader`; the width of `NRCALONG_F444W_MASK335R_HEADER` is the
-STPSF default, a heuristic prior and not a measured sensor constant. Its `PHOTMJSR` was
-measured behind the mask 335R and its Lyot stop, and is not that of the clear pupil.
+The charge-diffusion width, read noise and dark current are fields of
+{class}`~instrumentarium.NIRCamHeader`; the width of
+`NRCALONG_F444W_MASK335R_HEADER` is the STPSF default, a heuristic prior and not a
+measured sensor constant. Its `PHOTMJSR` was measured behind the mask 335R and its
+Lyot stop, and is not that of the clear pupil.
 
 ## Validation
 

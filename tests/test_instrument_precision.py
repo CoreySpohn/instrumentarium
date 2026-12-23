@@ -11,7 +11,7 @@ from hwoutils.precision import PrecisionError, complex_of, float_dtype
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from physicaloptix.elements import BandLimitedRoundMask
 from physicaloptix.sources import integrate_detector_pixels
-from test_band_oracle import nircam_band_image, nircam_band_model
+from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
     NIRCamBand,
@@ -94,15 +94,6 @@ def _nircam_independent(config, inputs, band):
     return integrate_detector_pixels(
         nircam_band_image(config.case, inputs, band), 2
     ).data
-
-
-def _nircam_shared(config, inputs, band):
-    case = config.case
-    model, source = nircam_band_model(
-        case._replace(stages=case.stages - {"ote_opd"}), inputs, band
-    )
-    image = model.image(source)
-    return image.data, integrate_detector_pixels(image, case.oversample).data
 
 
 def _roman_compact(kind):
@@ -273,15 +264,6 @@ def _roman_phase(offset):
             id="nircam-band-detector",
         ),
         pytest.param(
-            _nircam_shared,
-            lambda: _nircam(256, 80),
-            8 * 256,
-            id="nircam-mask335r-f444w",
-            marks=pytest.mark.medium(
-                reason="three full-band FFTs and focal transforms in two precisions"
-            ),
-        ),
-        pytest.param(
             _compact_image, lambda: _roman_compact("spc"), 8 * 16, id="roman-spc"
         ),
         pytest.param(
@@ -308,8 +290,7 @@ def test_instrument_forward_precision(forward, make_inputs, roundings):
 
     Each 2D transform includes two one-dimensional sums. Budget four pupil
     widths for the masked monochromatic field and eight for the band intensity
-    or compact model with its additional transforms. The full relay adds two
-    focal mask transform pairs and a detector resampling, for twelve widths.
+    or compact model with its additional transforms.
     The DM calibration interpolates up to nine coupled actuators, then
     convolves and interpolates on a 24-sample grid with 16 cubic taps; allow
     128 roundings. The tilt and astigmatism evaluate at most 16 arithmetic and

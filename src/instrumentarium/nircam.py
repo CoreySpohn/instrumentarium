@@ -81,13 +81,10 @@ later renormalization happens, so ``out.intensity().integrated().data`` is
 the fraction of entrance-pupil energy per output sample and finite-field,
 mask and Lyot losses are kept.
 
-Band and pixels: the observation builder ``nircam_instrument`` holds one relay over
-the wavelength nodes of a ``NIRCamBand`` (each node with its own lambda/D scale, mask
-sampling and SI OPD) and propagates each node onto the one angular output grid set by
-the pixel scale. Detector pixels, charge
-diffusion, inter-pixel coupling and gain belong to ``chargedup``; the observation
-builder ``nircam_instrument`` (module ``instrumentarium.nircam_observation``) hands the
-band images to its ``IntegratingDetector``.
+Band and camera: this path is monochromatic, the reference that is compared with
+STPSF plane by plane. The camera that observes over a band is the live optic of
+``instrumentarium.nircam_optics``. ``NIRCamBand`` reads the wavelength nodes of a
+bundle.
 
 Taps: ``OpticalPath.propagate(field, taps=...)`` records any stage output by
 name (``entrance_pupil``, ``ote_opd``, ``inversion``, ``focal_mask`` = the
@@ -113,7 +110,7 @@ from hwoutils.precision import complex_of, like
 from hwoutils.radial import get_center
 from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
-from physicaloptix.core import ChromaticTable, Field, PlaneKind
+from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
 from physicaloptix.elements import (
     BandLimitedRoundMask,
@@ -123,7 +120,6 @@ from physicaloptix.elements import (
     ModeBasis,
     PhaseScreen,
     SampledOptic,
-    SampledPhaseScreen,
     array_leaf,
     mask_window,
     optional_float_leaf,
@@ -131,7 +127,6 @@ from physicaloptix.elements import (
     select_mask_transform,
 )
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.polychromatic import PolychromaticPath
 from physicaloptix.sources import point_source
 from physicaloptix.transforms import Fraunhofer
 
@@ -1203,67 +1198,3 @@ class NIRCamBand(eqx.Module):
             si_opd_nm=si_opd_nm,
             provenance=provenance,
         )
-
-
-def _nircam_relay(inputs, band, sampling, stop):
-    """The band relay of the observation builder: one late-bound path over the nodes.
-
-    Stages, in order: ``entrance_pupil``, ``ote_offset``, ``inversion``,
-    ``focal_mask`` (when ``inputs`` carries a mask), ``lyot_stop`` (``stop``),
-    ``si_wfe`` (when ``band`` carries an SI cube), ``si_offset``. The stages whose
-    data depend on the wavelength (the focal mask sampled at each node's lambda/D
-    scale, the per-node SI phasor) are ``ChromaticTable`` data built exactly as
-    ``build_nircam`` builds them for that node. The two offset stages are OPD screens
-    in nanometers that start at zero, in the entrance frame (``ote_offset``) and the
-    exit frame (``si_offset``). There is no science stage; the caller appends the
-    evaluator it needs. The path is planned (``PolychromaticPath.plan``): the mask
-    stages run their x transforms on the rows that vary along x only.
-
-    Args:
-        inputs: The prescription; its Lyot, SI and OTE arrays are not read.
-        band: The nodes, weights and optional SI cube.
-        sampling: The ``MaskSampling``.
-        stop: The element placed at the Lyot stop.
-
-    Returns:
-        The ``PolychromaticPath`` with the NIRCam y reflection as its
-        ``entrance_from_detector``.
-    """
-    nodes = band.wavelengths_nm
-    pupil_grid, amplitude, entrance = _entrance(inputs)
-    zero_opd = jnp.zeros_like(entrance.data.real)
-    stages = [
-        Stage(
-            "entrance_pupil",
-            SampledOptic(
-                transmission=amplitude, grid=pupil_grid, plane=PlaneKind.PUPIL
-            ),
-        ),
-        Stage("ote_offset", SampledPhaseScreen(zero_opd, pupil_grid)),
-        Stage("inversion", CoordinateInversion(grid=pupil_grid, axis="y")),
-    ]
-    if inputs.focal_mask is not None:
-        masks = tuple(
-            _focal_mask_stage(inputs, sampling, pupil_grid, wavelength_nm)
-            for wavelength_nm in nodes
-        )
-        stages.append(Stage(_FOCAL_MASK_STAGE, ChromaticTable(masks, nodes)))
-    stages.append(Stage(_LYOT_STOP_STAGE, stop))
-    if band.si_opd_nm is not None:
-        phasors = tuple(
-            _si_stage(band.si_opd_nm[k], inputs.si_support, wavelength_nm, pupil_grid)
-            for k, wavelength_nm in enumerate(nodes)
-        )
-        stages.append(Stage("si_wfe", ChromaticTable(phasors, nodes)))
-    stages.append(Stage("si_offset", SampledPhaseScreen(zero_opd, pupil_grid)))
-    relay = PolychromaticPath(
-        OpticalPath(stages=tuple(stages)),
-        entrance,
-        nodes,
-        band.weights,
-        inputs.pupil_diameter_m,
-        entrance_from_detector=_RELAY_ENTRANCE_FROM_DETECTOR,
-    )
-    # The mask transmission is concrete here and fixed by the calibration, so the
-    # exact row plan (x transforms only on the rows that vary along x) is set once.
-    return relay.plan()

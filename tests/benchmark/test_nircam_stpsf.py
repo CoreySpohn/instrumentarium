@@ -53,7 +53,7 @@ import pytest
 from conftest import build_case, nircam_config
 from optixstuff.grids import Image, Measure, PixelGrid
 from physicaloptix.sources import integrate_detector_pixels
-from test_band_oracle import nircam_band_model
+from test_band_oracle import nircam_band_image
 
 from instrumentarium import NIRCamBand, NIRCamInputs
 
@@ -265,22 +265,9 @@ def test_f335m_band_case(bench, stage, source, bound, record_case):
         float(a.max()) for a in _band_reference(bench, "a-pupil", (0.0, 0.0))
     )
     config = _config(bench, stage, source)
-    model, point = nircam_band_model(config, bench["inputs"], bench["band"])
-    po = np.asarray(model.image(point).data)
-    det = np.asarray(
-        integrate_detector_pixels(
-            Image(
-                po,
-                PixelGrid.regular(
-                    po.shape, config.pixel_scale_arcsec / config.oversample, "arcsec"
-                ),
-                (),
-                Measure.integral(),
-                "stellar_flux_fraction",
-            ),
-            config.oversample,
-        ).data
-    )
+    image = nircam_band_image(config, bench["inputs"], bench["band"])
+    po = np.asarray(image.data)
+    det = np.asarray(integrate_detector_pixels(image, config.oversample).data)
     _check(
         f"{_case_id(stage, source)} (F335M, {BAND_NODES} nodes)",
         po,

@@ -10,6 +10,5 @@ physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@535a8b126b5923cd
 chargedup @ git+https://github.com/CoreySpohn/chargedup@b8c239c798142eae8375138ded8fffdba39eb94e
 coronachrome @ git+https://github.com/CoreySpohn/coronachrome@2b8e0118a1f0142de47930e9f890f506817766ec
 coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@59b9a24e68a0c4b5ee4f0b753976635fd449924e
-photomancy @ git+https://github.com/CoreySpohn/photomancy@ec94c4410207adbe1208ac35a9dc00592b5f393d
 sinchole @ git+https://github.com/CoreySpohn/sinchole@668a654d2584918645edb5b0ae88ec2d2ef9c86a
 priorities @ git+https://github.com/CoreySpohn/priorities@3bb24e6bf5161302d5b192c3b676bec2a482cf55

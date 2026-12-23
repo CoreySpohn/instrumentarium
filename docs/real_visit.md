@@ -21,10 +21,10 @@ from instrumentarium.nircam_frames import (
     nircam_detector,
     nircam_filter_pose,
     nircam_pixel_basis,
+    nircam_zero_point,
     open_nircam_file,
     read_nircam_frame,
 )
-from instrumentarium.nircam_observation import nircam_zero_point
 from instrumentarium.nircam_optics import nircam_optics
 
 calibration, subarray = nircam.NRCALONG_F444W_MASK335R_HEADER, nircam.SUB320A335R

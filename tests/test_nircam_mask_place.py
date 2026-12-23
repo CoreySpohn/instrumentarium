@@ -18,31 +18,27 @@ from coronagraphoto.observation import expected
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from hwoutils.constants import arcsec2rad
 from hwoutils.testing import ulps
+from nircam_prescription import CORE_SIGMA, DIAMETER_M
 from optixstuff import FramePlan, Pointing
-from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Image, Pose
 from optixstuff.spectral import Band, Transmission
 from physicaloptix.elements import BandLimitedRoundMask
 from physicaloptix.path import reference_node_fractions
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import AYOZodi, FlatStar, Planet, Scene
-from test_nircam_optics import BAND, RESPONSE, SI_NM, _channel, _images, _si_maps
-from test_nircam_relay import CORE_SIGMA, DIAMETER_M
 
 from instrumentarium import (
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
-    MaskSampling,
     NIRCamInputs,
-    nircam_instrument,
 )
 from instrumentarium.nircam_frames import (
     _check_place,
     nircam_detector,
     nircam_filter_pose,
     nircam_pixel_basis,
+    nircam_zero_point,
 )
-from instrumentarium.nircam_observation import nircam_zero_point
 from instrumentarium.nircam_optics import nircam_optics
 from instrumentarium.nircam_readout import (
     NIRCAM_MASK_BASIS_ARCSEC,
@@ -517,77 +513,3 @@ def test_the_caller_gives_the_room_for_diffusion():
                 eqx.filter_jit(moved.gather)(spot)
         else:
             assert np.isfinite(eqx.filter_jit(moved.gather)(spot).data).all()
-
-
-@pytest.mark.medium(reason="builds the older model of the observation and its images")
-@vv.seam("instrumentarium", "chargedup")
-@vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
-def test_the_older_reader_agrees_pixel_by_pixel():
-    """Fails if the two readers of one header place the mask differently.
-
-    The older model takes a crop whose center the caller sets from CRPIX. The detector
-    here takes CRPIX itself. A star on the mask and one beside it agree in every pixel
-    to 256 ULPs of each peak.
-    """
-    header = dict(CRPIX1=150.38, CRPIX2=174.39)
-    row, column, side = 163, 139, 21
-    detector = nircam_detector(
-        NRCALONG_F444W_MASK335R_HEADER,
-        SUB320A335R,
-        crpix=(header["CRPIX1"], header["CRPIX2"]),
-        origin_yx=(row, column),
-        shape=(side, side),
-        oversample=2,
-    )
-    basis = detector.grid.basis
-    theirs = PixelGrid(
-        (side, side),
-        header["CRPIX1"] - 1 - column,
-        header["CRPIX2"] - 1 - row,
-        basis,
-        "arcsec",
-    )
-    assert detector.grid.same_registration(theirs)
-
-    built = nircam_instrument(
-        _channel(),
-        BAND,
-        header=NRCALONG_F444W_MASK335R_HEADER,
-        lyot_amplitude=np.asarray(_channel().lyot_amplitude),
-        sampling=MaskSampling(2),
-        throughput=RESPONSE,
-        basis_arcsec=basis,
-        detector_shape=(24, 24),
-        si_map=(SI_NM, _si_maps()),
-        order=3,
-        si_tilt_reference_nm=3350.0,
-    )
-    optic = nircam_optics(
-        _channel(),
-        BAND,
-        basis,
-        si_map=(SI_NM, _si_maps()),
-        response=Transmission(*RESPONSE),
-        mask_oversample=2,
-        si_tilt_reference_nm=3350.0,
-    )
-    keyed, nodes = built.optics, built.quadrature.nodes_nm[0]
-    margin = detector.margin_px
-    cells = theirs.refined(2, margin)
-    places = jnp.array([[0.0, 0.0], [0.35, -0.2]])
-    old = keyed.node_fractions(
-        nodes_nm=nodes,
-        offsets_arcsec=places,
-        registration_arcsec=jnp.zeros(2),
-        grid=theirs,
-        margin_px=margin,
-        opd_nm=built.baseline_opd_nm,
-        si_coeffs=jnp.zeros(keyed.n_si_coeffs),
-        si_drift_coeffs=jnp.zeros(0),
-        state=keyed.nominal_state(),
-    ).data / cells.cell_area("grid")
-    ours = detector.grid.refined(2, margin)
-    new = _images(optic, places, nodes, ours, pose=Pose([0.0, 0.0])).data
-    for image, target in zip(new, np.asarray(old), strict=True):
-        atol = float(ulps(256, target.max()))
-        np.testing.assert_allclose(image, target, rtol=0, atol=atol)

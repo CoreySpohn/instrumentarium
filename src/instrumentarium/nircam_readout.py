@@ -3,17 +3,8 @@
 from dataclasses import dataclass
 from statistics import NormalDist
 
-import equinox as eqx
-import jax.numpy as jnp
 import numpy as np
-import optixstuff as ox
-from chargedup import OffsetNoiseDetector, RampReadout, ReadOffsets
-from hwoutils.constants import rad2arcsec
-from hwoutils.leaves import as_float_leaf
-from hwoutils.precision import host_build
-from hwoutils.provenance import build_stamps, stamp_tree
-
-from instrumentarium.nircam_observation import NRCALONG_F444W_MASK335R_HEADER
+from chargedup import RampReadout
 
 __all__ = [
     "NIRCAM_FILTER_SHIFTS_PX",
@@ -23,10 +14,9 @@ __all__ = [
     "SUB320A335R",
     "NIRCamSubarray",
     "ReadNoiseCalibration",
+    "ReadOffsetRms",
     "estimate_read_offsets",
-    "nircam_offset_detector",
     "ramp_readout",
-    "validate_read_offsets",
 ]
 
 
@@ -95,7 +85,7 @@ class NIRCamSubarray:
         detector: DETECTOR keyword.
         origin: One-based detector pixels (SUBSTRT1, SUBSTRT2).
         shape: Array shape (ny, nx) in the DMS frame.
-        fast_axis: Array axis along a readout row, as in ReadOffsets.
+        fast_axis: Array axis along a readout row, as in ReadOffsetRms.
         n_outputs: Number of amplifier outputs.
         frame_time_s: Time to read a detector frame, in seconds.
         has_reference_pixels: Whether the window includes reference pixels.
@@ -184,6 +174,33 @@ def ramp_readout(pattern: str, n_groups: int, subarray: NIRCamSubarray) -> RampR
 
 
 @dataclass(frozen=True)
+class ReadOffsetRms:
+    """Standard deviations of the offsets that lines of pixels share in a read.
+
+    Attributes:
+        row_rms: Of a row, in electron/s.
+        column_rms: Of a column, in electron/s.
+        alternating_rms: Of the offset that changes sign from column to column.
+        fast_axis: Array axis along a readout row.
+    """
+
+    row_rms: float
+    column_rms: float
+    alternating_rms: float = 0.0
+    fast_axis: int = -1
+
+    def __post_init__(self):
+        """Refuse widths that are negative or not finite."""
+        for name in ("row_rms", "column_rms", "alternating_rms"):
+            value = float(getattr(self, name))
+            if not 0 <= value < np.inf:
+                raise ValueError(f"{name} must be finite and not negative")
+            object.__setattr__(self, name, value)
+        if self.fast_axis not in (-2, -1, 0, 1):
+            raise ValueError("fast_axis must be an axis of an image")
+
+
+@dataclass(frozen=True)
 class ReadNoiseCalibration:
     """Noise of one fitted integration at the specified gain and read pattern.
 
@@ -205,7 +222,7 @@ class ReadNoiseCalibration:
             measured.
     """
 
-    offsets: ReadOffsets
+    offsets: ReadOffsetRms
     variance_floor: float
     variance_slope: float
     rnoise_scale: float
@@ -217,47 +234,6 @@ class ReadNoiseCalibration:
     product_level: str = "calints"
     provenance: tuple[tuple[str, str], ...] = ()
     level_rms: float | None = None
-
-
-def nircam_offset_detector(
-    calibration: ReadNoiseCalibration, *, header=NRCALONG_F444W_MASK335R_HEADER
-) -> OffsetNoiseDetector:
-    """Build a unit-QE chargedup detector for a calibrated rate image.
-
-    Args:
-        calibration: Per-integration noise and the gain used to measure it.
-        header: Supplies the nominal pixel area and surface brightness conversion.
-            The calibration gain takes precedence over the nominal header gain.
-
-    Returns:
-        A detector stamped with the same conversion as a ZeroPoint built
-        from the header PHOTMJSR and calibration gain.
-    """
-    subarray = calibration.subarray
-    if calibration.offsets.fast_axis % 2 != subarray.fast_axis % 2:
-        raise ValueError("offsets and subarray disagree on fast_axis")
-    gain = calibration.gain_e_per_dn
-    if not 0 < gain < np.inf:
-        raise ValueError("gain_e_per_dn must be finite and positive")
-    conversion = as_float_leaf(header.photmjsr) / as_float_leaf(gain)
-    return OffsetNoiseDetector(
-        pixel_scale_arcsec=rad2arcsec * np.sqrt(header.pixar_sr),
-        shape=subarray.shape,
-        variance_floor=calibration.variance_floor,
-        variance_slope=calibration.variance_slope,
-        offsets=calibration.offsets,
-        readout_pattern=calibration.read_pattern,
-        product_level=calibration.product_level,
-        built_at=build_stamps(
-            zero_point_conversion=stamp_tree(
-                (header.bunit, conversion), label="conversion"
-            ),
-            detector=subarray.detector,
-            subarray=subarray.name,
-            n_groups=calibration.n_groups,
-            provenance=calibration.provenance,
-        ),
-    )
 
 
 def _dn_scale(exposure):
@@ -545,7 +521,7 @@ def estimate_read_offsets(
     # predictor and pipeline planes already include both integrations.
     rms = gain_e_per_dn * np.sqrt(np.maximum(np.mean(variances, axis=0), 0) / 2)
     calibration = ReadNoiseCalibration(
-        offsets=ReadOffsets(*rms[:3], fast_axis=subarray.fast_axis),
+        offsets=ReadOffsetRms(*rms[:3], fast_axis=subarray.fast_axis),
         level_rms=float(rms[3]),
         variance_floor=float(intercept * gain_e_per_dn**2 / 2),
         variance_slope=float(slope * gain_e_per_dn),
@@ -560,136 +536,3 @@ def estimate_read_offsets(
     return calibration, {
         name: np.asarray(values) for name, values in diagnostics.items()
     }
-
-
-@eqx.filter_jit
-def _whiten_pair(detector, plan, valid, residual, rate):
-    """Whiten the normalized contrast and a constant at the same covariance."""
-    # Band-integrated rates only. The nominal F444W wavelength labels the
-    # single plane and plays no part in the noise model.
-    bands = (ox.Band(4440, 4440),)
-    rates = ox.Rates(bands, "electron", planet=rate[None])
-    contrast = ox.Observation(
-        observed=residual[None],
-        valid=valid[None],
-        variance=None,
-        plan=plan,
-        observable=detector.observable,
-        variance_source="model",
-        built_at=detector.built_at,
-        bands=bands,
-    )
-    data = detector.whiten(contrast, residual[None], rates)[0]
-    constant = detector.whiten(contrast, jnp.ones_like(residual[None]), rates)[0]
-    return data, constant, detector.status(contrast, rates)
-
-
-def _validate_half(exposures, calibration, center, radial_bins):
-    """Profile one frame level per held-out pair at fixed noise calibration."""
-    detector = nircam_offset_detector(calibration)
-    subarray = calibration.subarray
-    gain = calibration.gain_e_per_dn
-    frames, drops = NIRCAM_READ_PATTERNS[calibration.read_pattern]
-    plan = ox.RampPlan(
-        (frames + drops) * subarray.frame_time_s, int(calibration.n_groups), 1
-    )
-    y, x = np.indices(subarray.shape)
-    radius = np.hypot(x - center[0], y - center[1])
-    chi2 = np.zeros(len(radial_bins) - 1)
-    dof = np.zeros_like(chi2)
-    total_dof = 0
-    frame_offsets = []
-    rows, columns = [], []
-    fast = subarray.fast_axis % 2
-    for _, _, valid, delta, rate, _, _ in _pairs(exposures, subarray.shape):
-        # Var((a-b)/sqrt(2)) is the single-integration covariance at
-        # the mean of the two clipped rates, since the white law is affine.
-        whitened, constant, status = _whiten_pair(
-            detector,
-            plan,
-            jnp.asarray(valid),
-            jnp.asarray(delta * (gain / np.sqrt(2))),
-            jnp.asarray(rate * (gain / 2)),
-        )
-        if int(status):
-            raise ValueError(f"invalid pair covariance, detector status {int(status)}")
-        # In whitened coordinates GLS is projection onto W 1. The diagonal
-        # of the residual projector apportions the lost degree across bins.
-        data = np.asarray(whitened)
-        template = np.asarray(constant)
-        norm2 = np.sum(template**2)
-        level = np.sum(template * data) / norm2
-        frame_offsets.append(float(level * np.sqrt(2)))
-        z = data - level * template
-        total_dof += int(valid.sum()) - 1
-        leverage = template[valid] ** 2 / norm2
-        dof += np.histogram(radius[valid], bins=radial_bins, weights=1 - leverage)[0]
-        chi2 += np.histogram(radius[valid], bins=radial_bins, weights=z[valid] ** 2)[0]
-        for axis, values in ((fast, rows), (1 - fast, columns)):
-            n = valid.sum(axis)
-            values.extend(z.sum(axis)[n > 0] / np.sqrt(n[n > 0]))
-    if min(len(rows), len(columns)) < 2:
-        raise ValueError("too few usable held-out lines")
-    return {
-        "chi2_per_dof": [
-            float(c / n) if n else None for c, n in zip(chi2, dof, strict=True)
-        ],
-        "dof": dof.tolist(),
-        "total_dof": total_dof,
-        "frame_offsets_e_per_s": frame_offsets,
-        "row_mean_variance": float(np.var(rows, ddof=1)),
-        "column_mean_variance": float(np.var(columns, ddof=1)),
-    }
-
-
-def validate_read_offsets(
-    exposures, calibration_fn, *, center, radial_bins, **calibration_kwargs
-) -> dict:
-    """Check the fitted law on disjoint exposures in both directions.
-
-    Args:
-        exposures: Sequence as for estimate_read_offsets.
-        calibration_fn: Called on each training half. Returns a calibration
-            or the (calibration, diagnostics) pair from estimate_read_offsets.
-        center: Zero-based (x, y) in the native array.
-        radial_bins: Increasing finite radial bin edges in pixels.
-        **calibration_kwargs: Passed to calibration_fn, including any source
-            mask. Validation includes all usable pixels, even inside that mask.
-
-    Returns:
-        A JSON-ready report keyed by the training parity. Each held-out
-        difference has one constant fitted by generalized least squares
-        using the same mask and whitener. ``frame_offsets_e_per_s`` gives
-        those first-minus-second levels in pair order. ``total_dof`` counts
-        all usable pixels less one per pair, including pixels outside the
-        bins. Each radial ``dof`` subtracts that bin's share of the squared
-        normalized whitened constant. Bins with no residual degrees of
-        freedom report null chi2/dof. Row and column means of the profiled
-        residuals are scaled by the square root of their usable count.
-    """
-    edges = np.asarray(radial_bins, dtype=np.float64)
-    if (
-        edges.ndim != 1
-        or edges.size < 2
-        or not np.isfinite(edges).all()
-        or edges[0] < 0
-        or not (np.diff(edges) > 0).all()
-    ):
-        raise ValueError("radial_bins must be increasing nonnegative finite edges")
-    if len(exposures) < 2 or np.shape(center) != (2,) or not np.isfinite(center).all():
-        raise ValueError("need two or more exposures and a finite (x, y) center")
-    report = {"radial_bins": edges.tolist(), "center": np.asarray(center).tolist()}
-    for i, name in enumerate(("train_even", "train_odd")):
-        fitted = calibration_fn(exposures[i::2], **calibration_kwargs)
-        calibration = fitted[0] if isinstance(fitted, tuple) else fitted
-        # The detector's scoring contract requires float64. Only the concrete
-        # report is built at that precision, independent of the caller's lane.
-        report[name] = host_build(
-            _validate_half,
-            exposures[1 - i :: 2],
-            calibration,
-            center,
-            edges,
-            what="calints validation",
-        )
-    return report
