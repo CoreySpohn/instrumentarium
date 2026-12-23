@@ -9,9 +9,9 @@ from astropy.io import fits
 from hwoutils.constants import m2nm, nm2m
 from hwoutils.testing import ulps
 from physicaloptix.elements import noll_zernike
-from test_nircam import _write_bundle
 
 from instrumentarium import NIRCamInputs, SiModePrior, build_si_mode_prior
+from instrumentarium.nircam_files import WssWavefront
 from instrumentarium.wavefront_prior import (
     ALIGNMENT_NOLL,
     ALIGNMENT_SIGMA_NM,
@@ -21,7 +21,6 @@ from instrumentarium.wavefront_prior import (
     LagModelRecord,
     WssWavefrontPrior,
     _zernike_modes,
-    field_term_opd_nm,
     map_agreement,
     si_sigmas_nm,
 )
@@ -42,46 +41,16 @@ def _map_m(seed, rms_nm):
     return m * rms_nm * nm2m / np.sqrt(np.mean(m[SUPPORT] ** 2))
 
 
-def _inputs(opd_m):
-    return NIRCamInputs(
-        pupil_amplitude=AMP,
-        pupil_diameter_m=6.6,
-        ote_opd_nm=-m2nm * opd_m,
-    )
-
-
-EPOCH = _map_m(1, 70.0)
-FIELD = _map_m(2, 30.0)
-REFERENCE_NM = -m2nm * (EPOCH + FIELD)
-
-
-def test_field_term_sign_and_mean():
-    """The field term is -1e9 times STPSF's map; the mean adds it, removing nothing."""
-    assert np.allclose(field_term_opd_nm(FIELD), -m2nm * FIELD, atol=1e-4)
-    prior = WssWavefrontPrior.from_inputs(_inputs(EPOCH), FIELD)
-    _, rms_piston_removed_nm, corr = map_agreement(
-        prior.ote_mean_nm, REFERENCE_NM, SUPPORT
-    )
-    assert rms_piston_removed_nm < 0.05
-    assert corr > 0.9999
-
-
-def test_bundle_ote_mean_sign_and_support(tmp_path):
-    """Convert both STPSF maps and mask the mean using the pupil amplitude."""
-    epoch_m = np.where(SUPPORT, EPOCH, 2.0 * nm2m)
-    epoch_m[N // 2, N // 2] = 0.0
-    field_m = FIELD + 3.0 * nm2m
-    inputs = NIRCamInputs.from_bundle(_write_bundle(tmp_path, AMP, epoch_m))
-    prior = WssWavefrontPrior.from_inputs(inputs, field_m)
-    mean_nm = np.asarray(prior.ote_mean_nm)
-    expected_nm = -m2nm * (epoch_m + field_m)
-    # One unit conversion per map followed by one addition.
-    atol = float(ulps(4, np.abs(mean_nm).max()))
-    np.testing.assert_allclose(
-        mean_nm[SUPPORT], expected_nm[SUPPORT], rtol=0, atol=atol
-    )
+def test_the_prior_mean_is_the_wavefront_of_the_date_on_the_pupil():
+    """Fails if the map is changed on the pupil, or survives outside it."""
+    opd_nm = -m2nm * _map_m(1, 70.0) + 2.0
+    wavefront = WssWavefront(opd_nm, "2030-01-02T03:04:05", "NRCA3_FP1")
+    inputs = NIRCamInputs(pupil_amplitude=AMP, pupil_diameter_m=6.6)
+    mean_nm = np.asarray(WssWavefrontPrior.from_inputs(inputs, wavefront).ote_mean_nm)
+    np.testing.assert_allclose(mean_nm[SUPPORT], opd_nm[SUPPORT], rtol=1e-6)
     np.testing.assert_array_equal(mean_nm[~SUPPORT], 0)
-    np.testing.assert_array_equal(prior.base_nm, inputs.ote_opd_nm)
+    with pytest.raises(ValueError, match="support"):
+        WssWavefrontPrior.from_inputs(inputs, wavefront._replace(opd_nm=opd_nm[1:]))
 
 
 def test_map_agreement_reports_both_rms_values():
@@ -90,38 +59,6 @@ def test_map_agreement_reports_both_rms_values():
     support = np.array([[True, True], [False, False]])
     candidate_nm = np.array([[2.0, 4.0], [27.0, -50.0]])
     assert map_agreement(candidate_nm, reference_nm, support) == (1.0, 0.0, 1.0)
-
-
-def test_inputs_without_ote_map_are_refused():
-    inputs = NIRCamInputs(pupil_amplitude=AMP, pupil_diameter_m=6.6)
-    with pytest.raises(ValueError, match="ote_opd_nm"):
-        WssWavefrontPrior.from_inputs(inputs, FIELD)
-
-
-def _mutants():
-    other = _map_m(3, 70.0)
-    pgeo = _map_m(4, 190.0)
-    return {
-        "y_flip_field": (EPOCH, FIELD[::-1]),
-        "y_flip_base": (EPOCH[::-1], FIELD),
-        "one_pixel_shift_base": (np.roll(EPOCH, 1, axis=1), FIELD),
-        "one_pixel_shift_field": (EPOCH, np.roll(FIELD, 1, axis=0)),
-        "other_epoch_map": (other, FIELD),
-        "pgeo_map": (pgeo, FIELD),
-        "field_omitted": (EPOCH, np.zeros_like(FIELD)),
-        "field_subtracted_twice": (EPOCH, -FIELD),
-    }
-
-
-@pytest.mark.parametrize("name", list(_mutants()))
-def test_f1_mutants_fail(name):
-    """Each mutant of the mean misses the 0.05 nm and 0.9999 limits of F1."""
-    base_m, field_m = _mutants()[name]
-    prior = WssWavefrontPrior.from_inputs(_inputs(base_m), field_m)
-    _, rms_piston_removed_nm, corr = map_agreement(
-        prior.ote_mean_nm, REFERENCE_NM, SUPPORT
-    )
-    assert rms_piston_removed_nm > 0.05 or corr < 0.9999
 
 
 def test_alignment_term_defaults_and_basis():

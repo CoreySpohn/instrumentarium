@@ -1,15 +1,9 @@
 """Wavefront-prior content of the JWST NIRCam coronagraph fits.
 
 The telescope (OTE) prior is centered on the measured Wavefront Sensing Subsystem (WSS)
-map of the observation epoch, which a prescription bundle already holds as
-``NIRCamInputs.ote_opd_nm``, plus a deterministic field term. The generic Gaussian-field
-machinery lives in physicaloptix.
+map of the observation epoch, moved to the field point of the observation by
+``read_wss_wavefront``. The generic Gaussian-field machinery lives in physicaloptix.
 
-- Mean: ``base + field term`` on the pupil support. The WSS map is sensed at a
-  short-wave detector point and STPSF's ``load_wss_opd`` already removes that point's
-  field dependence to give the global OTE map, so the map at the coronagraph mask point
-  is the bundle map plus the field difference at that point. ``field_term_opd_nm``
-  uses the same STPSF-to-library OPD conversion as ``NIRCamInputs.from_bundle``.
 - ``AlignmentTerm``: the calibration error between the WSS map and the coronagraph, low
   order, in the telescope plane before the mask. Independent Gaussian leaves on Zernike
   Noll 4 to 11, mean zero. The adopted width is 5 nm rms per mode.
@@ -37,7 +31,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from physicaloptix.elements.modes import zernike_basis
 
-from instrumentarium.nircam import _stpsf_disk_diameter, _stpsf_opd_m_to_nm
+from instrumentarium.nircam import _stpsf_disk_diameter
 
 ALIGNMENT_NOLL = tuple(range(4, 12))
 # Adopted alignment width in nm rms per mode.
@@ -46,19 +40,6 @@ ALIGNMENT_SIGMA_NM = 5.0
 ALIGNMENT_SIGMA_WIDE_NM = 10.0
 SI_NOLL = tuple(range(4, 22))
 SI_GROUP = "NIRCamLWA"
-
-
-def field_term_opd_nm(field_difference_m):
-    """The field term in this library's OPD convention.
-
-    Args:
-        field_difference_m: STPSF's field-dependent OPD at the observation's field
-            point, meters, STPSF sign and orientation (the bundle ``ote_opd`` frame).
-
-    Returns:
-        ``-1e9 * field_difference_m``, nanometers, the sign of ``ote_opd_nm``.
-    """
-    return _stpsf_opd_m_to_nm(as_float_leaf(field_difference_m))
 
 
 def map_agreement(candidate_nm, reference_nm, support):
@@ -179,64 +160,49 @@ class AlignmentTerm(eqx.Module):
 
 
 class WssWavefrontPrior(eqx.Module):
-    """The OTE prior mean: bundle base plus field term.
-
-    The base is the nearest WSS map, the bundle's ``ote_opd_nm``. The field term is an
-    input from STPSF at the observation's field point. Both are on the bundle grid
-    in this library's sign.
+    """The OTE prior mean: the measured map at the field point of the observation.
 
     Attributes:
-        base_nm: The WSS map of the epoch, ``NIRCamInputs.ote_opd_nm``.
-        field_nm: The field term, ``field_term_opd_nm`` of the STPSF map.
-        support: Optional Boolean pupil mask applied to the mean. The stored maps
-            retain their input values.
+        opd_nm: ``WssWavefront.opd_nm`` of ``read_wss_wavefront``, on the pupil grid.
+        support: Optional Boolean pupil mask applied to the mean. The stored map
+            retains its input values.
     """
 
-    base_nm: Array = eqx.field(converter=as_float_leaf)
-    field_nm: Array = eqx.field(converter=as_float_leaf)
+    opd_nm: Array = eqx.field(converter=as_float_leaf)
     support: Array | None = eqx.field(
         default=None, converter=lambda x: None if x is None else jnp.asarray(x, bool)
     )
 
     def __check_init__(self):
-        """Require base, field term, and any pupil mask on the same 2D grid."""
-        if self.base_nm.shape != self.field_nm.shape or self.base_nm.ndim != 2:
-            raise ValueError(
-                f"base {self.base_nm.shape} and field term {self.field_nm.shape} "
-                "must be 2D maps on one grid"
-            )
-        if self.support is not None and self.support.shape != self.base_nm.shape:
-            raise ValueError("support must match the base map shape")
+        """Require a 2D map, and any pupil mask on the same grid."""
+        if self.opd_nm.ndim != 2:
+            raise ValueError(f"the map must be 2D, got {self.opd_nm.shape}")
+        if self.support is not None and self.support.shape != self.opd_nm.shape:
+            raise ValueError("support must match the shape of the map")
 
     @classmethod
-    def from_inputs(cls, inputs, field_difference_m):
-        """The prior of a ``NIRCamInputs`` and STPSF's field difference map.
+    def from_inputs(cls, inputs, wavefront):
+        """The prior of a ``NIRCamInputs`` and the wavefront of the date.
 
         Args:
-            inputs: The prescription with the OTE base map and pupil amplitude.
-            field_difference_m: STPSF's field difference, meters, STPSF sign.
+            inputs: The prescription, for its pupil amplitude.
+            wavefront: The ``WssWavefront`` of ``read_wss_wavefront``, read on the
+                pupil grid of the inputs.
 
         Returns:
-            The prior on the grid of the inputs.
+            The prior, zero outside the pupil.
 
         Raises:
-            ValueError: The inputs carry no OTE map, or the grids differ.
+            ValueError: The grids differ.
         """
-        if inputs.ote_opd_nm is None:
-            raise ValueError("the inputs carry no ote_opd_nm to center the prior on")
-        return cls(
-            base_nm=inputs.ote_opd_nm,
-            field_nm=field_term_opd_nm(field_difference_m),
-            support=inputs.pupil_amplitude > 0,
-        )
+        return cls(wavefront.opd_nm, support=inputs.pupil_amplitude > 0)
 
     @property
     def ote_mean_nm(self):
-        """Base plus field term, zero outside the pupil support when supplied."""
-        mean_nm = self.base_nm + self.field_nm
+        """The map, zero outside the pupil support when supplied."""
         if self.support is None:
-            return mean_nm
-        return jnp.where(self.support, mean_nm, 0)
+            return self.opd_nm
+        return jnp.where(self.support, self.opd_nm, 0)
 
 
 def _optional_float(x):
