@@ -25,11 +25,6 @@ READOUT_CELLS = (
     "zero row",
     "zero column",
     "zero alternating",
-    *(
-        f"{fold} {stat}"
-        for fold in ("even", "odd")
-        for stat in ("row", "column", "inner", "outer", "control")
-    ),
 )
 SLOPE_CELLS = ("mean", "whole", "lossy", "row", "column", "core", "aperture")
 

@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 from astropy.io import fits
 from chargedup import RampReadout
-from chargedup import ReadOffsets as RateOffsets
 from chargedup.coupling import apply_kernel
 from hwoutils.constants import arcsec2rad
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT, is_unknown
@@ -35,10 +34,11 @@ from instrumentarium.nircam_flags import NIRCAM_FLAGS
 from instrumentarium.nircam_frames import (
     _slope_factors,
     nircam_detector,
+    nircam_zero_point,
     open_nircam_file,
     read_nircam_frame,
 )
-from instrumentarium.nircam_observation import nircam_zero_point
+from instrumentarium.nircam_readout import ReadOffsetRms
 
 DECISIONS = {
     cell: register(f"slope scatter {cell}", tails=2, level=1e-4 / len(SLOPE_CELLS))
@@ -236,7 +236,7 @@ def offsets_calibration():
     level = LEVEL_E_PER_S / flat_map().mean()
     known = (GAIN, SUBARRAY, "SHALLOW4", N_GROUPS)
     return ReadNoiseCalibration(
-        RateOffsets(*widths), 1, 0, 1, 1, *known, level_rms=level
+        ReadOffsetRms(*widths), 1, 0, 1, 1, *known, level_rms=level
     )
 
 

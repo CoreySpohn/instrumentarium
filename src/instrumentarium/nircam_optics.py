@@ -31,9 +31,10 @@ from collections.abc import Sequence
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import nm2um
 from hwoutils.leaves import as_float_leaf
 from jaxtyping import ArrayLike
-from optixstuff import Placement
+from optixstuff import Outline, Placement, Segment
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.spectral import Band, Transmission
 from physicaloptix.core import Field, PlaneKind
@@ -47,6 +48,7 @@ from physicaloptix.elements import (
     SampledOptic,
     SampledPhaseScreen,
     TabulatedPhaseScreen,
+    contour_loops,
     tilt_free_basis,
     zernike_basis,
 )
@@ -59,13 +61,26 @@ from instrumentarium.nircam import (
     NIRCamInputs,
     _stpsf_disk_diameter,
 )
-from instrumentarium.nircam_observation import (
-    _pupil_clock,
-    _si_wedge_correction_nm,
-    lyot_outline,
-)
 
-__all__ = ["nircam_optics"]
+__all__ = ["lyot_outline", "nircam_optics"]
+
+# Name of the frame of a stop outline, the exit pupil behind the mask.
+LYOT_FRAME = "lyot_exit"
+
+# Diameter of the circle around the telescope's pupil, the unit disk of STPSF's modes.
+_TELESCOPE_DIAMETER_M = 6.603464
+
+
+# Tilt by the wedge of the round and bar masks, for the short and the long channel: the
+# range in nm that the source gives for the curve, and the coefficients of Noll mode 3
+# in nm against micrometers, highest power first. From ctilt_short and ctilt_long of
+# NIRCamFieldAndWavelengthDependentAberration in
+# https://github.com/spacetelescope/stpsf/blob/develop/stpsf/optics.py
+_WEDGE_CURVES_NM = (
+    ((1700.0, 2300.0), (-1620.3792, 3240.7584)),
+    # Fitted up to 4500 nm. STPSF uses it for F460M and F480M too, and so does this.
+    ((2500.0, 5000.0), (-134.9596, 1939.0256, -8683.2786, 12515.1242)),
+)
 
 _TILTS = 3  # Noll modes 1 to 3 are piston, tip and tilt.
 
@@ -262,3 +277,104 @@ def _modes(name, last, weight, pupil, diameter_m) -> ModeBasis | None:
     return ModeBasis(
         free.B, jnp.zeros(len(names)), weight_digest=free.weight_digest, names=names
     )
+
+
+def _pupil_clock(basis_arcsec):
+    """Return the turn of the pupil on a detector with these pixel axes, in radians.
+
+    It is the angle of the second pixel axis from +y, ``atan2(-b, d)`` for the basis
+    ``((a, b), (c, d))``. In the SIAF the ideal y axis of an aperture is that axis
+    (V3IdlYAngle equals V3SciYAngle), and the pixels are slanted along the first.
+    """
+    (_, along), (_, up) = basis_arcsec
+    return math.atan2(-float(along), float(up))
+
+
+def lyot_outline(lyot_amplitude, pupil_diameter_m):
+    """The stop outline of a Lyot raster: its level-one-half contour, in meters.
+
+    This is a declared reconstruction. The raster is the only public description of the
+    stop, so the outline is its half-transmission contour as
+    ``physicaloptix.contour_loops`` draws it, with linear interpolation of the sample
+    values along the cell edges; a graded raster (area coverage) therefore gives the
+    edge to a fraction of a sample, and a binary raster gives its staircase to half a
+    sample. Loops run with the transmitting side on the left (outer loops
+    counterclockwise, holes clockwise).
+
+    Args:
+        lyot_amplitude: Host-readable array ``(n, n)`` of the stop transmission on the
+            pupil grid of ``NIRCamInputs``, in the exit frame.
+        pupil_diameter_m: Pupil diameter in meters, the extent of the raster.
+
+    Returns:
+        The ``optixstuff.Outline`` in meters, in the ``"lyot_exit"`` frame.
+
+    Raises:
+        ValueError: The raster is not square or holds no contour.
+    """
+    raster = np.asarray(lyot_amplitude, dtype=np.float64)
+    if raster.ndim != 2 or raster.shape[0] != raster.shape[1]:
+        # check (invariant)
+        raise ValueError(f"the stop raster must be square, got {raster.shape}")
+    n = raster.shape[0]
+    loops = contour_loops(np.pad(raster, 1))
+    if not loops:
+        # check (invariant)
+        raise ValueError("the stop raster has no contour at half transmission")
+    grid = PixelGrid.pupil(n)
+    (a, b), (c, d) = grid.basis  # the identity scaled by 1 / n: it keeps orientation
+    to_m = float(pupil_diameter_m)
+    edges = []
+    for loop in loops:
+        dx, dy = loop[:, 0] - 1.0 - grid.center_x, loop[:, 1] - 1.0 - grid.center_y
+        xy = np.stack([to_m * (a * dx + b * dy), to_m * (c * dx + d * dy)], axis=1)
+        edges.append(
+            [
+                Segment(tuple(p), tuple(q))
+                for p, q in zip(xy, np.roll(xy, -1, axis=0), strict=True)
+            ]
+        )
+    return Outline.from_loops(edges, unit="m", frame=LYOT_FRAME)
+
+
+def _si_wedge_correction_nm(pupil, diameter_m, reference_nm, band, response):
+    """Path in nm that moves the tilt of a coronagraph's wedge to the mean of a band.
+
+    Args:
+        pupil: Grid of the pupil.
+        diameter_m: Width of that grid in meters.
+        reference_nm: Wavelength at which the maps have no tilt from the wedge.
+        band: The band, which the response has to cover.
+        response: Relative electrons per photon.
+    """
+    if not response.low_nm <= band.low_nm <= band.high_nm <= response.high_nm:
+        raise ValueError(
+            f"the response covers {response.low_nm} to {response.high_nm} nm and not "
+            f"all of {band}; give the response of this filter"
+        )
+    mean_nm = band.center_nm
+    if band.width_nm > 0:
+        knots_nm = response.wavelength_nm.nm
+        inside = (knots_nm > band.low_nm) & (knots_nm < band.high_nm)
+        knots_nm = np.r_[band.low_nm, knots_nm[inside], band.high_nm]
+        values = np.asarray(response(knots_nm))
+        if not np.any(values):
+            raise ValueError(
+                f"the response is zero over {band}; give the response of this filter"
+            )
+        mean_nm = float(Transmission(knots_nm, values).mean_nm)
+    first, last = sorted((reference_nm, mean_nm))
+    curve = [c for (low, high), c in _WEDGE_CURVES_NM if low <= first <= last <= high]
+    if not curve:
+        raise ValueError(
+            f"no curve of the wedge leads from {reference_nm} nm to the mean of the "
+            f"band, {mean_nm:.0f} nm. They hold for 1700 to 2300 nm (reference 2100) "
+            "and 2500 to 5000 nm (reference 3350). Give si_tilt_reference_nm=None for "
+            "maps that are referred to the band"
+        )
+    ref, mean = np.polyval(curve[0], np.array([reference_nm, mean_nm]) * nm2um)
+    # The imported path has the opposite sign to STPSF. Noll mode 3 is 2 y on the unit
+    # disk, and a wedge has no edge there. The frame is the detector's, behind the
+    # reflection.
+    y = np.asarray(pupil.coordinates()[1]) * diameter_m / (_TELESCOPE_DIAMETER_M / 2)
+    return (mean - ref) * 2 * y

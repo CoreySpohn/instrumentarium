@@ -11,32 +11,34 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import scipy.linalg
+from conftest import build_case, nircam_config
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.observation import expected
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from hwoutils.planck import planck_photon_radiance
 from hwoutils.testing import ulps
-from optixstuff import FramePlan, Pointing
+from nircam_prescription import DIAMETER_M, NPUP, SCALE, _inputs, _lyot, _si_cube
+from optixstuff import FramePlan, Outline, Pointing, Segment
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.spectral import Band, Transmission
 from optixstuff.testing_optics import check_optics
-from physicaloptix.elements import ModeBasis, SampledPhaseScreen
+from physicaloptix.core import PlaneKind
+from physicaloptix.elements import ModeBasis, SampledOptic, SampledPhaseScreen
+from physicaloptix.elements.stop_renderer import outline_coverage
 from physicaloptix.path import reference_node_fractions
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import AffineFraunhofer
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
-from test_nircam_relay import DIAMETER_M, NPUP, SCALE, _inputs, _lyot, _si_cube
 
 from instrumentarium import (
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
-    MaskSampling,
-    nircam_instrument,
 )
-from instrumentarium.nircam_frames import nircam_detector
-from instrumentarium.nircam_observation import nircam_zero_point
-from instrumentarium.nircam_optics import nircam_optics
+from instrumentarium.nircam_frames import nircam_detector, nircam_zero_point
+from instrumentarium.nircam_optics import lyot_outline, nircam_optics
 from instrumentarium.nircam_readout import NIRCAM_MASK_BASIS_ARCSEC
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
@@ -104,91 +106,88 @@ def _images(optic, places, nodes, grid, wavefront=None, pose=None):
     return read(optic, places, jnp.asarray(nodes), wavefront, pose)
 
 
-@pytest.mark.medium(reason="builds the older model twice, at three and at five nodes")
+@pytest.mark.medium(reason="builds the reference path at three wavelengths")
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
-def test_images_equal_the_keyed_model():
-    """Fails if a frame, a sign, the wedge, the stop or the color of a surface changes.
+def test_images_equal_one_path_per_wavelength():
+    """Fails if a frame, a sign, the stop or the color of a surface changes.
 
-    The keyed model of ``nircam_instrument`` interpolates the instrument's path to its
-    own nodes and has its own reflection, pointing and registration. The star, two
-    planets, both wavefronts, a moved stop and a moved detector agree at the nodes of
-    the full rule and at those of a coarse one, to 256 ULPs of each peak.
+    ``build_nircam`` builds a path at one wavelength, with the mask and the lambda/D
+    scale of that wavelength, and is the path that is compared with STPSF. The star,
+    two planets and both wavefronts agree at three wavelengths to 256 ULPs of each
+    peak, and so does the light that the stop passes. The stop is the raster in both,
+    and the maps are taken without the tilt of the wedge.
     """
-    optic = _optic(ROLLED)
+    channel = _channel()
+    optic = nircam_optics(
+        channel,
+        BAND,
+        SQUARE,
+        si_map=(SI_NM, _si_maps()),
+        mask_oversample=2,
+        si_tilt_reference_nm=None,
+    )
     rng = np.random.default_rng(0)
     ote, si = 10 * rng.normal(size=8), 8 * rng.normal(size=8)
-    registration, shift = jnp.array([0.02, 0.013]), jnp.array([0.03, -0.02])
+    raster = SampledOptic(channel.lyot_amplitude, optic.entrance.grid, PlaneKind.PUPIL)
     moved = eqx.tree_at(
-        lambda o: (_stop_shift(o), _si_coeffs(o)), optic, (shift, jnp.asarray(si))
+        lambda o: (o.path.stage("lyot_stop"), _si_coeffs(o)),
+        optic,
+        (raster, jnp.asarray(si)),
     )
-    native = PixelGrid((21, 21), 10.2, 9.7, ROLLED, "arcsec")
-    fine = native.refined(2, 2)
-    rule = BandRule.from_band(BAND, order=5)
-    for order, nodes in ((5, rule.nodes_nm), (3, optic.coarse(rule, 3).nodes_nm)):
-        built = nircam_instrument(
-            _channel(),
-            BAND,
-            header=NRCALONG_F444W_MASK335R_HEADER,
-            lyot_amplitude=np.asarray(_channel().lyot_amplitude),
-            sampling=MaskSampling(2),
-            throughput=RESPONSE,
-            basis_arcsec=ROLLED,
-            detector_shape=(24, 24),
-            si_map=(SI_NM, _si_maps()),
-            order=order,
-            si_tilt_reference_nm=3350.0,
+    # The telescope's modes are held as the detector sees them, mirrored in y.
+    ote_nm = np.tensordot(ote, np.asarray(optic.modes.B)[:, ::-1], axes=1)
+    si_nm = np.tensordot(si, np.asarray(optic.path.stage("si_modes").basis.B), axes=1)
+    grid = PixelGrid.regular((42, 42), SCALE / 2, "arcsec")
+    nodes = (3000.0, 3300.0, 3600.0)
+    images = _images(moved, AT, nodes, grid, Wavefront(optic.modes.names, ote))
+    assert not np.any(images.status)
+    for k, nm in enumerate(nodes):
+        surface = (
+            sum(w * m for w, m in zip(np.eye(3)[k], _si_maps(), strict=True))
+            if nm in SI_NM
+            else np.stack(
+                [np.interp(nm, SI_NM, column) for column in _si_maps().reshape(3, -1).T]
+            ).reshape(NPUP, NPUP)
         )
-        keyed = built.optics
-        np.testing.assert_allclose(keyed.relay.wavelengths_nm, nodes, rtol=1e-12)
-        # Its modes are mixtures of the same Noll modes, which have no names there.
-        mixed = np.asarray(built.ote_basis.retained) @ np.concatenate(
-            [np.zeros(3), ote]
+        inputs = dataclasses.replace(
+            channel,
+            ote_opd_nm=channel.ote_opd_nm + jnp.asarray(ote_nm),
+            si_opd_nm=jnp.asarray(surface + si_nm),
+            si_wavelength_nm=nm,
         )
-        si_map = np.tensordot(si, optic.path.stage("si_modes").basis.B, axes=1)
-        si_basis = np.asarray(keyed.si_basis).reshape(len(si), -1).T
-        si_mixed = np.linalg.lstsq(si_basis, si_map.ravel(), rcond=None)[0]
-        atol = float(ulps(1024, np.abs(si_map).max()))
-        np.testing.assert_allclose(
-            si_basis @ si_mixed, si_map.ravel(), rtol=0, atol=atol
-        )
-        state = eqx.tree_at(lambda s: s.placement.shift_m, keyed.nominal_state(), shift)
-        expected = keyed.node_fractions(
-            nodes_nm=built.quadrature.nodes_nm[0],
-            offsets_arcsec=AT,
-            registration_arcsec=registration,
-            grid=native,
-            margin_px=2,
-            opd_nm=built.baseline_opd_nm
-            + jnp.tensordot(jnp.asarray(mixed), built.ote_basis.B, axes=1),
-            si_coeffs=si_mixed,
-            si_drift_coeffs=jnp.zeros(0),
-            state=state,
-        ).data / fine.cell_area("grid")
-        images = _images(
-            moved,
-            AT,
-            nodes,
-            fine,
-            Wavefront(optic.modes.names, ote),
-            Pose(registration),
-        )
-        assert not np.any(images.status)
-        for image, target in zip(images.data, np.asarray(expected), strict=True):
+        for image, place in zip(images.data, np.asarray(AT), strict=True):
+            case = nircam_config(
+                nm,
+                SCALE,
+                21,
+                2,
+                source_position_arcsec=tuple(map(float, place)),
+                mask_oversample=2,
+                ote_opd=True,
+                focal_mask=True,
+                lyot_stop=True,
+                si_wfe=True,
+            )
+            path, field = build_case(case, inputs)
+            out, _ = path.propagate(field)
+            target = np.asarray(out.intensity().integrated().data) / grid.cell_area(
+                "grid"
+            )
             atol = float(ulps(256, target.max()))
-            np.testing.assert_allclose(image, target, rtol=0, atol=atol)
+            np.testing.assert_allclose(image[k], target, rtol=0, atol=atol)
 
-        # What a zero point needs: the light that the stop passes without the mask.
-        passed = reference_node_fractions(
-            moved.path,
-            moved.entrance,
-            nodes[:1],
-            through="si_support",
-            without=("focal_mask",),
-        )
-        target = keyed.reference_node_fractions(
-            nodes_nm=built.quadrature.nodes_nm[0], state=state
-        )
-        np.testing.assert_allclose(passed[0], target, rtol=float(ulps(64, 1.0)), atol=0)
+    # What a zero point needs: the light that the stop passes without the mask.
+    passed = reference_node_fractions(
+        moved.path,
+        moved.entrance,
+        nodes,
+        through="si_support",
+        without=("focal_mask",),
+    )
+    amplitude = np.asarray(channel.pupil_amplitude)
+    behind = amplitude[::-1] * np.asarray(channel.lyot_amplitude * channel.si_support)
+    share = np.sum(behind**2) / np.sum(amplitude**2)
+    np.testing.assert_allclose(passed, share, rtol=float(ulps(64, 1.0)), atol=0)
 
 
 @vv.case("lyot-coronagraph", "code-verification", basis="mutation")
@@ -599,18 +598,21 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
     nm."""
     short = Band(1900.0, 2200.0), dict(si_tilt_reference_nm=2100.0), 81.01896
     long = Band(3900.0, 4900.0), dict(si_tilt_reference_nm=3350.0), 238.83650
+    # A response that rises linearly from 1 to 2 puts the mean 5/9 across the band, at
+    # 4454.5 nm: 381.80383 - 112.99891 nm.
+    sloped = Band(4204.5, 4654.5), dict(si_tilt_reference_nm=3350.0), 268.80491
     whole = _channel()
     camera = dataclasses.replace(whole, focal_mask=None, lyot_amplitude=None)
     maps = np.stack([_si_maps()[0]] * 2)
 
-    def path(inputs, band, **options):
+    def path(inputs, band, response=(1.0, 1.0), **options):
         edges = [band.low_nm, band.high_nm]
         optic = nircam_optics(
             inputs,
             band,
             SQUARE,
             si_map=(edges, maps),
-            response=Transmission(edges, [1.0, 1.0]),
+            response=Transmission(edges, list(response)),
             mask_oversample=2,
             **options,
         )
@@ -623,6 +625,27 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
             path(whole, band, **options), expected, rtol=0, atol=1e-3
         )
         np.testing.assert_array_equal(path(camera, band, **options), 0)
+    # The one map of the inputs gets the same tilt as a table of maps.
+    band, options, size_nm = long
+    single = dataclasses.replace(
+        whole, si_opd_nm=jnp.asarray(maps[0]), si_wavelength_nm=band.center_nm
+    )
+    optic = nircam_optics(
+        single,
+        band,
+        SQUARE,
+        response=Transmission([band.low_nm, band.high_nm], [1.0, 1.0]),
+        mask_oversample=2,
+        **options,
+    )
+    added = np.asarray(optic.path.stage("si_opd").opd_nm) - maps[0]
+    expected = size_nm * 4 * y_m / 6.603464
+    np.testing.assert_allclose(added, expected, rtol=0, atol=1e-3)
+    band, options, size_nm = sloped
+    expected = np.broadcast_to(size_nm * 4 * y_m / 6.603464, maps.shape)
+    np.testing.assert_allclose(
+        path(whole, band, (1.0, 2.0), **options), expected, rtol=0, atol=1e-3
+    )
     for band, options in (
         (short[0], long[1]),
         (long[0], short[1]),
@@ -638,6 +661,11 @@ def test_what_a_channel_has():
     Without mask, stop and surface the optic images through the open pupil.
     """
     whole = _channel()
+    # The stop keeps the side of its notch.
+    stop = _optic().path.stage("lyot_stop").outline
+    drawn = outline_coverage(stop, PixelGrid.pupil(NPUP), DIAMETER_M)
+    assert drawn[22:26, 9:13].mean() < 0.3
+    assert drawn[22:26, 19:23].mean() > 0.7
     assert [stage.name for stage in _optic().path.stages] == [
         "ote_opd",
         "inversion",
@@ -702,9 +730,8 @@ def test_what_a_channel_has():
 
 def test_the_tilt_of_the_wedge_has_no_default():
     """Fails if a table of the instrument is taken to hold the tilt without a word."""
-    for build in (nircam_optics, nircam_instrument):
-        parameter = inspect.signature(build).parameters["si_tilt_reference_nm"]
-        assert parameter.default is inspect.Parameter.empty
+    parameter = inspect.signature(nircam_optics).parameters["si_tilt_reference_nm"]
+    assert parameter.default is inspect.Parameter.empty
 
 
 @pytest.mark.parametrize("aperture", sorted(NIRCAM_MASK_BASIS_ARCSEC))
@@ -732,3 +759,239 @@ def test_the_pupil_is_turned_like_the_rows_of_slanted_pixels(aperture):
         seen = PixelGrid((5, 5), 2.0, 2.0, tuple(map(tuple, turned.tolist())), "arcsec")
         image = optic.columns(jnp.zeros(2), None, [BAND.low_nm], seen)
         assert np.isfinite(image.data).all()
+
+
+# ---------------------------------------------------------------- the stop outline
+
+
+# A disk of 13 samples radius contoured from its coverage raster agrees in area to
+# 0.4 percent when measured; the bound leaves a factor of two, and a contour level of
+# 0.3 or a half-sample shift moves the area by more than 3 percent.
+CONTOUR_AREA_RTOL = 8e-3
+
+
+def _disk_raster(radius_px, n=64, centre=None):
+    grid = PixelGrid.pupil(n)
+    outline_r = radius_px / n * DIAMETER_M
+    angles = np.linspace(0, 2 * np.pi, 721)[:-1]
+    ring = [(outline_r * np.cos(a), outline_r * np.sin(a)) for a in angles]
+    loop = [Segment(p, q) for p, q in zip(ring, ring[1:] + ring[:1], strict=True)]
+    shape = Outline.from_loops([loop], unit="m", frame="lyot_exit")
+    return grid, shape, outline_coverage(shape, grid, DIAMETER_M)
+
+
+def _outline_area(outline):
+    total = 0.0
+    for loop in outline.boundary(n_arc=64):
+        x, y = np.asarray(loop).T
+        total += 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    return total
+
+
+def test_lyot_outline_contour_recovers_a_disk():
+    """A coverage raster of a disk contours back to the disk's area.
+
+    Tolerance basis: spike (``CONTOUR_AREA_RTOL``). Fails if: the contour level is
+    wrong (0.3 shifts the edge 0.2 samples out), or the contour is shifted half a
+    sample.
+    """
+    radius_px = 13.0
+    _, _, coverage = _disk_raster(radius_px)
+    exact = np.pi * (radius_px / 64 * DIAMETER_M) ** 2
+    good = _outline_area(lyot_outline(coverage, DIAMETER_M))
+    assert good == pytest.approx(exact, rel=CONTOUR_AREA_RTOL)
+    # Raising every sample by 0.3 moves the half-transmission contour to level 0.2.
+    wrong_level = _outline_area(lyot_outline(coverage + 0.3, DIAMETER_M))
+    assert abs(wrong_level / exact - 1.0) > 3 * CONTOUR_AREA_RTOL
+    assert abs(good / exact - 1.0) < abs(wrong_level / exact - 1.0)
+
+
+def test_lyot_outline_reproduces_the_public_raster():
+    """Rasterized back, the outline of the shipped raster matches it.
+
+    The shipped raster is binary, so its contour cuts each corner by up to a quarter
+    sample: the area-weighted match is bounded by the boundary fraction.
+    Tolerance basis: spike. Fails if: the outline is taken from another raster (the
+    mutant flips the raster in y) or its orientation is reversed.
+    """
+    raster = _lyot()
+    outline = lyot_outline(raster, DIAMETER_M)
+    grid = PixelGrid.pupil(NPUP)
+    back = outline_coverage(outline, grid, DIAMETER_M)
+    assert np.abs(back - raster).mean() < 0.02
+    assert np.abs(back.sum() - raster.sum()) < 0.01 * raster.sum()
+    flipped = outline_coverage(
+        lyot_outline(raster[:, ::-1], DIAMETER_M), grid, DIAMETER_M
+    )
+    assert np.abs(flipped - raster).mean() > 3 * np.abs(back - raster).mean()
+
+
+def test_a_pupil_wider_than_the_disk_gets_no_tilt_among_its_modes():
+    """Fails if tip and tilt, which are no planes beyond the disk, stay as modes."""
+    inputs = dataclasses.replace(_channel(), pupil_amplitude=jnp.ones((NPUP, NPUP)))
+    optic = nircam_optics(inputs, BAND, SQUARE, si_tilt_reference_nm=None)
+    assert optic.modes.n_modes == 11 - 3
+
+
+# ----------------------------------------------------------------------- the gauge
+
+
+def _largest_cosine(maps, weight):
+    """Largest weighted cosine of a map with piston, tip or tilt."""
+    x, y = (np.asarray(a) for a in PixelGrid.pupil(NPUP).coordinates())
+    frame = np.stack([np.ones_like(x), x, y]).reshape(3, -1)
+    flat = np.asarray(maps, dtype=np.float64).reshape(len(maps), -1)
+    w = np.asarray(weight, dtype=np.float64).ravel()
+    unit_frame = np.sqrt(np.einsum("ip,p,ip->i", frame, w, frame))
+    unit_maps = np.sqrt(np.einsum("ip,p,ip->i", flat, w, flat))
+    return np.abs((frame * w) @ flat.T / unit_frame[:, None] / unit_maps).max()
+
+
+@pytest.mark.parametrize("name", ["ote", "si"])
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_the_modes_are_free_of_piston_tip_and_tilt(name):
+    """Fails if a named mode holds a piston or a tilt under the light it acts on.
+
+    The telescope's modes act on the pupil, the instrument's on what the stop and the
+    support pass. A true tilt added to each basis is seen.
+    """
+    channel = _channel()
+    amplitude = np.asarray(channel.pupil_amplitude)
+    if name == "ote":
+        maps, weight = np.asarray(_optic().modes.B)[:, ::-1], amplitude
+    else:
+        maps = np.asarray(_optic().path.stage("si_modes").basis.B)
+        weight = np.asarray(channel.lyot_amplitude * channel.si_support)
+    assert _largest_cosine(maps, weight) < float(ulps(64, 1.0))
+    x = np.asarray(PixelGrid.pupil(NPUP).coordinates()[0])
+    assert _largest_cosine(np.concatenate([maps, x[None]]), weight) > 0.1
+
+
+def _least_observable(block, others):
+    """Sine of the smallest angle between the columns of a block and those of others."""
+    residual = block - others @ np.linalg.lstsq(others, block, rcond=None)[0]
+    values = scipy.linalg.eigh(
+        residual.T @ residual, block.T @ block, eigvals_only=True
+    )
+    return float(np.sqrt(max(values.min(), 0.0)))
+
+
+def _whitened_slopes(optic):
+    """Slopes of two exposures, whitened, by what moves.
+
+    Two exposures at rolls of -5 and 5 degrees hold a star and a planet with a
+    hundredth of it. Each has its own pointing (20 mas); the modes of both surfaces,
+    the stop, the flux of the star and the place of the detector are shared. The noise
+    is a floor of 1e-3 of the peak and a shot term of the same size at the peak.
+    """
+    grid = PixelGrid.regular((41, 41), SCALE / 2, "arcsec")
+    nodes = jnp.array([3000.0, 3500.0])
+    rolls = np.radians([-5.0, 5.0])
+    planets = jnp.array([[0.6 * np.cos(r), 0.6 * np.sin(r)] for r in rolls])
+    n_ote = optic.modes.n_modes
+    sizes = dict(point=4, ote=n_ote, si=8, stop=2, flux=1, pose=2)
+
+    def images(z):
+        parts = dict(
+            zip(sizes, jnp.split(z, np.cumsum(list(sizes.values()))[:-1]), strict=True)
+        )
+        moved = eqx.tree_at(
+            lambda o: (_stop_shift(o), _si_coeffs(o)),
+            optic,
+            (0.03 * parts["stop"], 4.0 * parts["si"]),
+        )
+        wave = Wavefront(optic.modes.names, 20.0 * parts["ote"])
+        pose = Pose(0.005 * parts["pose"])
+        out = []
+        for point, planet in zip(parts["point"].reshape(2, 2), planets, strict=True):
+            at = 0.02 * (1 + point) + jnp.stack([jnp.zeros(2), planet])
+            light = jax.vmap(
+                lambda p: moved.columns(p, None, nodes, grid, wave, pose).data
+            )(at)
+            flux = jnp.array([1 + 0.05 * parts["flux"][0], 0.01])
+            out.append(jnp.tensordot(flux, light, axes=1).ravel())
+        return jnp.concatenate(out)
+
+    zero = jnp.zeros(sum(sizes.values()))
+    nominal = np.asarray(eqx.filter_jit(images)(zero))
+    slopes = np.asarray(eqx.filter_jit(jax.jacfwd(images))(zero))
+    peak = np.abs(nominal).max()
+    slopes = (
+        slopes / np.sqrt((1e-3 * peak) ** 2 + 1e-3 * peak * np.abs(nominal))[:, None]
+    )
+    ends = np.cumsum(list(sizes.values()))[:-1]
+    return dict(zip(sizes, np.split(slopes, ends, axis=1), strict=True))
+
+
+@pytest.mark.medium(reason="forward slopes of two exposures, two optics")
+@vv.case("scene-fits", "code-verification", basis="spike")
+def test_a_pointing_is_observable_beside_the_wavefront_and_the_stop():
+    """Fails if a fit cannot tell a pointing or a detector place from its nuisances.
+
+    The pointing keeps at least 0.3 of its length outside what the modes, the stop and
+    the flux can do, and the place of the detector at least 0.1 outside those and the
+    pointing. A telescope basis with a true tilt absorbs the pointing.
+    """
+    optic = _optic()
+    columns = _whitened_slopes(optic)
+    nuisance = np.hstack([columns[k] for k in ("ote", "si", "stop", "flux")])
+    assert _least_observable(columns["point"], nuisance) >= 0.3
+    others = np.hstack([nuisance, columns["point"]])
+    assert _least_observable(columns["pose"], others) >= 0.1
+
+    x, _ = optic.entrance.grid.coordinates()
+    own = optic.modes
+    tilted = ModeBasis(
+        jnp.concatenate([own.B, 40 * x[None]]),
+        jnp.zeros(own.n_modes + 1),
+        names=(*own.names, "tilt"),
+    )
+    columns = _whitened_slopes(dataclasses.replace(optic, modes=tilted))
+    nuisance = np.hstack([columns[k] for k in ("ote", "si", "stop", "flux")])
+    assert _least_observable(columns["point"], nuisance) < 1e-3
+
+
+# ------------------------------------------------------------------- the band rule
+
+
+@pytest.mark.medium(reason="images at the nodes of three band rules")
+@vv.case("airy-fraunhofer", "solution-verification", basis="spike")
+def test_the_default_band_rule_holds_the_image():
+    """Fails if a rule of five nodes misses the rate or a bright pixel of the band.
+
+    The star on the axis is summed over the band with the response of the optic's
+    detector flat, for a blackbody, a steep and a flat spectrum, against a rule of
+    order 12. A rule that leaves out one percent of the band at each end is seen.
+    """
+    optic = _optic()
+    grid = PixelGrid.regular((42, 42), SCALE / 2, "arcsec")
+
+    def band_image(rule, kind):
+        nodes = np.asarray(rule.nodes_nm)
+        x = (nodes - BAND.low_nm) / (BAND.high_nm - BAND.low_nm)
+        spectrum = {
+            "blackbody": np.asarray(planck_photon_radiance(nodes, 3000.0)),
+            "steep": np.exp(-6.0 * x),
+            "flat": np.ones_like(x),
+        }[kind]
+        images = np.asarray(_images(optic, jnp.zeros((1, 2)), nodes, grid).data[0])
+        return np.tensordot(np.asarray(rule.weights_nm) * spectrum, images, axes=1)
+
+    edge = 0.01 * (BAND.high_nm - BAND.low_nm)
+    inside = Band(BAND.low_nm + edge, BAND.high_nm - edge)
+    # The path of the instrument bends at its middle wavelength, so the rule does too.
+    five, dense, shrunk = (
+        BandRule.from_band(band, order=order, breaks_nm=SI_NM[1:2])
+        for band, order in ((BAND, 5), (BAND, 12), (inside, 5))
+    )
+    for kind in ("blackbody", "steep", "flat"):
+        target = band_image(dense, kind)
+        got = band_image(five, kind)
+        assert abs(got.sum() / target.sum() - 1) < 1e-4, kind
+        rows, cols = np.indices(target.shape)
+        radius = np.hypot(rows - 20.5, cols - 20.5).astype(int)
+        rings = [radius == r for r in range(radius.max() + 1)]
+        for ring in sorted(rings, key=lambda ring: -target[ring].mean())[:3]:
+            worst = np.abs(got - target)[ring].max() / target[ring].max()
+            assert worst < 5e-4, (kind, worst)
+        assert abs(band_image(shrunk, kind).sum() / target.sum() - 1) > 1e-3, kind

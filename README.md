@@ -16,8 +16,9 @@ be compared with that calculation plane by plane:
 - **NIRCam.** `build_nircam` assembles an
   `OpticalPath` for JWST NIRCam imaging and round-mask coronagraphy from an
   exported prescription bundle, matched to STPSF, and returns the path and its
-  entrance field; `nircam_instrument` builds the band instrument a keyed
-  forward model reads.
+  entrance field. For observations, `nircam_optics` builds the optic of a channel
+  over a band, `nircam_detector` and `nircam_zero_point` its detector and zero
+  point, and `read_nircam_frame` reads the files of the JWST pipeline.
 - **Roman Coronagraph.** `RomanCompact` is the compact train and `RomanFull`
   runs a PROPER-style full train compiled by `compile_train`, both matched to
   the Roman preflight PROPER prescription.

@@ -1,28 +1,22 @@
 """Synthetic native calints and independent checks of NIRCam read timing."""
 
-import json
 from dataclasses import replace
 from statistics import NormalDist
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
 import pytest
-from chargedup import RampReadout, ReadOffsets
-from hwoutils.provenance import build_stamps
+from chargedup import RampReadout
 from hwoutils.testing import ulps
 from test_error_budget_registry import READOUT_CELLS, register
 
 from instrumentarium import (
     NIRCAM_READ_PATTERNS,
-    NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
-    ReadNoiseCalibration,
+    ReadOffsetRms,
     estimate_read_offsets,
-    nircam_offset_detector,
     ramp_readout,
-    validate_read_offsets,
 )
 
 DECISIONS = {
@@ -261,129 +255,6 @@ def test_zero_offsets():
         assert (float(rms) / GAIN) ** 2 < _sigma(name) * variance * np.sqrt(2 / df)
 
 
-def test_held_out_whitening():
-    """Fails for leakage, unprofiled frame offsets or missing column noise.
-
-    The variance ratio has fractional standard error sqrt(2/n_test + 2/n_fit)
-    from independent halves. Each line supplies one normalized mean. Each
-    annulus uses its retained pixel count and the corresponding training
-    sample. A missing column contribution adds at least
-    (NY - 5) * column_variance / max_white.
-    """
-    exposures = _synthetic(16, frame_rms=FRAME_RMS, photmjsr=PHOTMJSR)
-    seen = []
-
-    def fit(train, **kwargs):
-        seen.append([exp["exposure"] for exp in train])
-        return estimate_read_offsets(train, **kwargs)
-
-    options = dict(center=CENTER, radial_bins=[0, SOURCE_RADIUS, 80, 90], **SETTINGS)
-    report = validate_read_offsets(exposures, fit, **options)
-    assert seen == [["0", "2"], ["1", "3"]]
-    json.dumps(report, allow_nan=False)
-
-    def rows_only(train, **kwargs):
-        cal, _ = estimate_read_offsets(train, **kwargs)
-        return replace(cal, offsets=ReadOffsets(cal.offsets.row_rms, 0))
-
-    control = validate_read_offsets(exposures, rows_only, **options)
-    pairs = 2 * 16
-    for fold in ("even", "odd"):
-        case = report[f"train_{fold}"]
-        assert case["chi2_per_dof"][-1] is None
-        for axis, size in (("row", NY), ("column", NX)):
-            band = _sigma(f"{fold} {axis}") * np.sqrt(4 / (pairs * (size - 2)))
-            assert abs(case[f"{axis}_mean_variance"] - 1) < band
-        assert len(case["frame_offsets_e_per_s"]) == pairs
-        expected = pairs * (NY * NX - 5 - 1)
-        assert case["total_dof"] == expected
-        # One subtraction per bin and accumulation over pairs.
-        assert abs(sum(case["dof"]) - expected) <= ulps(2 * pairs, float(expected))
-        fit_counts = pairs * np.array([EXCLUDE.sum(), (~EXCLUDE).sum() - 5 - NY - NX])
-        for i, region in enumerate(("inner", "outer")):
-            band = _sigma(f"{fold} {region}") * np.sqrt(
-                2 / case["dof"][i] + 2 / fit_counts[i]
-            )
-            assert abs(case["chi2_per_dof"][i] - 1) < band
-        excess = (NY - 5) * RMS[1] ** 2 / (FLOOR + SLOPE * SOURCE)
-        lower = (1 + excess) * (
-            1 - _sigma(f"{fold} control") * np.sqrt(4 / (pairs * NX))
-        )
-        assert control[f"train_{fold}"]["column_mean_variance"] > lower > 2
-
-
-def test_detector_covariance():
-    """Fails for incorrect stamps, covariance units or unweighted frame fitting.
-
-    Build the dense shared-pixel covariance independently and compare it
-    with the detector's marginal variance and mode projections. Allow one
-    rounding per term of the mode product and the four diagonal terms.
-    """
-    subarray = replace(WINDOW, shape=(3, 4))
-    cal = ReadNoiseCalibration(
-        ReadOffsets(*RMS), FLOOR, SLOPE, *SCALES, GAIN, subarray, "DEEP8", 4
-    )
-    detector = nircam_offset_detector(cal)
-    assert detector.readout_pattern == "DEEP8" and detector.product_level == "calints"
-    assert detector.shape == subarray.shape
-    plan = ox.RampPlan(20 * subarray.frame_time_s, 4, 2)
-    rate = jnp.arange(12, dtype=detector.variance_floor.dtype).reshape(1, 3, 4)
-    band = ox.Band(4440, 4440)
-    rates = ox.Rates((band,), "electron", planet=rate)
-    _, marginal = detector.mean_and_variance(rates, plan)
-    row, col = np.indices(subarray.shape).reshape(2, -1)
-    expected = (
-        np.diag(FLOOR + SLOPE * np.asarray(rate).ravel())
-        + RMS[0] ** 2 * (row[:, None] == row)
-        + RMS[1] ** 2 * (col[:, None] == col)
-        + RMS[2] ** 2 * (-1) ** (col[:, None] + col)
-    ) / 2
-    modes = jax.vmap(detector.offsets.project)(jnp.eye(12).reshape(12, 3, 4))
-    actual = np.asarray(modes @ modes.T) / 2
-    np.fill_diagonal(actual, np.asarray(marginal).ravel())
-    np.testing.assert_allclose(
-        actual, expected, rtol=0, atol=float(ulps(12, marginal.max()))
-    )
-    header = NRCALONG_F444W_MASK335R_HEADER
-    point = ox.ZeroPoint.build(
-        band=band,
-        aperture=ox.ReferenceAperture("infinite", None, None, "nircam"),
-        nodes_nm=jnp.array([4440.0]),
-        weights_nm=jnp.ones(1),
-        response=jnp.ones(1),
-        reference_node_fractions=jnp.ones(1),
-        pixel_solid_angle_sr=header.pixar_sr,
-        photmjsr=header.photmjsr,
-        gain=GAIN,
-        data_unit=header.bunit,
-    )
-    stamps = build_stamps(zero_point_conversion=point.conversion_digest())
-    assert set(stamps) <= set(detector.built_at)
-
-    # A masked corner breaks row and column symmetry. Choose rates whose
-    # mean and difference both equal the rate used for the dense covariance.
-    image = np.asarray(rate[0], dtype=np.float64)
-    sci = np.stack((1.5 * image, 0.5 * image)) / GAIN
-    dq = np.zeros_like(sci, dtype=np.uint32)
-    dq[0, 0, :2] = 1
-    exposure = dict(sci=sci, dq=dq, var_rnoise=sci, var_poisson=sci)
-    report = validate_read_offsets(
-        [exposure, exposure], lambda _: cal, center=(0, 0), radial_bins=[0, 5]
-    )["train_even"]
-    # A difference has four times the covariance of a two-integration mean.
-    covariance = 4 * expected[2:, 2:]
-    delta = image.ravel()[2:]
-    weights = np.linalg.solve(covariance, np.ones_like(delta))
-    level = weights @ delta / weights.sum()
-    residual = delta - level
-    chi2 = residual @ np.linalg.solve(covariance, residual)
-    # Allow a dot product per row of each dense solve and projection.
-    ops = 2 * delta.size**2
-    assert abs(report["frame_offsets_e_per_s"][0] - level) <= ulps(ops, level)
-    reduced = chi2 / (delta.size - 1)
-    assert abs(report["chi2_per_dof"][0] - reduced) <= ulps(ops, reduced)
-
-
 @pytest.mark.parametrize("pattern", sorted(NIRCAM_READ_PATTERNS))
 def test_every_read_pattern_is_estimated(pattern):
     """Fails if a calibration cannot be measured from a pattern of the instrument."""
@@ -410,3 +281,13 @@ def test_level_of_each_integration(rows):
         cal.offsets.row_rms, plain.offsets.row_rms, rtol=0.02, atol=0.02 * GAIN
     )
     assert len(diag["level"]) == 64
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [dict(row_rms=-1.0), dict(column_rms=np.nan), dict(fast_axis=2)],
+    ids=["negative", "not-finite", "no-axis"],
+)
+def test_offset_widths_that_cannot_be_are_refused(bad):
+    with pytest.raises(ValueError, match=r"rms|fast_axis"):
+        ReadOffsetRms(**(dict(row_rms=1.0, column_rms=1.0) | bad))

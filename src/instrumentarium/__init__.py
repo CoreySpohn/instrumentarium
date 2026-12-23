@@ -12,24 +12,25 @@ from instrumentarium.nircam_files import (
     nircam_response,
     read_wss_wavefront,
 )
-from instrumentarium.nircam_observation import (
+from instrumentarium.nircam_frames import (
     NRCALONG_F444W_MASK335R_HEADER,
     NIRCamHeader,
-    NIRCamInstrument,
-    NIRCamOptics,
-    WavefrontSurface,
-    lyot_outline,
-    nircam_instrument,
+    nircam_detector,
+    nircam_filter_pose,
+    nircam_pixel_basis,
+    nircam_zero_point,
+    open_nircam_file,
+    read_nircam_frame,
 )
+from instrumentarium.nircam_optics import lyot_outline
 from instrumentarium.nircam_readout import (
     NIRCAM_READ_PATTERNS,
     SUB320A335R,
     NIRCamSubarray,
     ReadNoiseCalibration,
+    ReadOffsetRms,
     estimate_read_offsets,
-    nircam_offset_detector,
     ramp_readout,
-    validate_read_offsets,
 )
 from instrumentarium.roman import RomanCompact
 from instrumentarium.roman_full import RomanFull, compile_train
@@ -53,14 +54,12 @@ __all__ = [
     "NIRCamBand",
     "NIRCamHeader",
     "NIRCamInputs",
-    "NIRCamInstrument",
-    "NIRCamOptics",
     "NIRCamSubarray",
     "ReadNoiseCalibration",
+    "ReadOffsetRms",
     "RomanCompact",
     "RomanFull",
     "SiModePrior",
-    "WavefrontSurface",
     "WssWavefront",
     "WssWavefrontPrior",
     "build_nircam",
@@ -69,12 +68,15 @@ __all__ = [
     "estimate_read_offsets",
     "lyot_outline",
     "map_agreement",
+    "nircam_detector",
     "nircam_dither_offset",
-    "nircam_instrument",
-    "nircam_offset_detector",
+    "nircam_filter_pose",
+    "nircam_pixel_basis",
     "nircam_response",
+    "nircam_zero_point",
+    "open_nircam_file",
     "ramp_readout",
+    "read_nircam_frame",
     "read_wss_wavefront",
     "si_sigmas_nm",
-    "validate_read_offsets",
 ]

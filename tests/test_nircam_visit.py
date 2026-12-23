@@ -25,7 +25,7 @@ from test_nircam_files import _camera, _field_table, _wss
 from test_nircam_mask_place import _scene
 
 from instrumentarium import nircam_dither_offset, nircam_response, read_wss_wavefront
-from instrumentarium.nircam_observation import nircam_zero_point
+from instrumentarium.nircam_frames import nircam_zero_point
 
 DITHERS = ({"XOFFSET": 0.0, "YOFFSET": 0.0}, {"XOFFSET": 0.030, "YOFFSET": -0.020})
 DRAWS = 200

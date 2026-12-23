@@ -6,6 +6,7 @@ an ``Exposure`` that says how it was read, and a ``Frame`` in electrons. The pag
 and the sources of both.
 """
 
+import dataclasses
 from collections.abc import Iterable, Mapping
 from itertools import combinations_with_replacement
 from typing import Any
@@ -13,20 +14,24 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
+from chargedup import CoaddedReadout, InterpixelCapacitance
+from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
 from chargedup.response import ChargeResponse
 from coronagraphoto.exposure import Exposure, Frame
+from coronagraphoto.observatory import ZeroPoint
 from hwoutils.constants import rad2arcsec
+from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
 from jaxtyping import Array, ArrayLike
 from optixstuff import FramePlan, Pointing
 from optixstuff.light import Pose
+from optixstuff.spectral import Transmission
 from packaging.version import Version
 from priorities import GridNoise, ReadOffsets
 
 from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
-from instrumentarium.nircam_observation import NIRCamHeader, _detector
 from instrumentarium.nircam_readout import (
     NIRCAM_FILTER_SHIFTS_PX,
     NIRCAM_READ_PATTERNS,
@@ -36,13 +41,27 @@ from instrumentarium.nircam_readout import (
 )
 
 __all__ = [
+    "NRCALONG_F444W_MASK335R_HEADER",
+    "NIRCamHeader",
     "SlopeNoise",
     "nircam_detector",
     "nircam_filter_pose",
     "nircam_pixel_basis",
+    "nircam_zero_point",
     "open_nircam_file",
     "read_nircam_frame",
 ]
+
+# NIRCam pixel pitch of the H2RG sensor chip assemblies, in micrometres.
+PIXEL_PITCH_UM = 18.0
+# STPSF 2.2.0 long-wavelength charge-diffusion width and plate scale, in arcseconds
+# (stpsf/constants.py, INSTRUMENT_DETECTOR_CHARGE_DIFFUSION_DEFAULT_PARAMETERS).
+STPSF_DIFFUSION_ARCSEC_LW = 0.018
+PLATE_SCALE_ARCSEC_LW = 0.063
+
+# The largest diffusion width that a fit may try, over the width of the header. It
+# sizes the margin of real light around the pixels.
+_DIFFUSION_ROOM = 1.5
 
 _LOSES_GROUPS = ("SATURATED", "JUMP_DET", "AD_FLOOR", "CHARGELOSS")
 
@@ -64,6 +83,79 @@ _SIDE_AGREES = 1e-3  # tol: geometry, relative, a side of a pixel
 _SHEAR_AGREES = 5e-4  # tol: geometry, cosine of the angle between the pixel axes
 _NO_SHEAR = 1e-6  # tol: algorithm, a matrix made of two scales and a rotation
 _ROLL_AGREES_DEG = 0.5  # tol: geometry, degrees, 0.7 pixel at 5 arcsec from the mask
+
+
+@dataclasses.dataclass(frozen=True)
+class NIRCamHeader:
+    """The calibration values one exposure header carries, with their sources.
+
+    Attributes:
+        photmjsr: Header ``PHOTMJSR``, MJy per steradian per data number per second.
+        pixar_sr: Header ``PIXAR_SR``, the nominal pixel solid angle in steradians.
+        gain_e_per_dn: Detector gain in electrons per data number.
+        ipc_alpha: Nearest-neighbour inter-pixel coupling fraction (CRDS ``ALPHA``).
+        ipc_beta: Diagonal-neighbour coupling fraction (CRDS ``BETA``).
+        diffusion_sigma_um: Charge-diffusion width in micrometres.
+        pixel_pitch_um: Physical pixel pitch in micrometres.
+        read_noise_e_rms: Read noise in electrons per read.
+        dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
+        bunit: Unit of the data, ``"MJy/sr"`` for a calibrated image.
+        provenance: ``(key, source)`` pairs naming where each value came from.
+    """
+
+    photmjsr: float
+    pixar_sr: float
+    gain_e_per_dn: float
+    ipc_alpha: float
+    ipc_beta: float
+    diffusion_sigma_um: float
+    pixel_pitch_um: float = PIXEL_PITCH_UM
+    read_noise_e_rms: float = 0.0
+    dark_current_e_per_pixel_s: float = 0.0
+    bunit: str = "MJy/sr"
+    provenance: tuple = ()
+
+    def coupling_kernel(self):
+        """The forward 3 by 3 coupling kernel, summing to one.
+
+        Returns:
+            Host array: ``alpha`` on the four edge neighbours, ``beta`` on the four
+            corner neighbours, the rest on the centre tap.
+        """
+        a, b = self.ipc_alpha, self.ipc_beta
+        return np.array([[b, a, b], [a, 1.0 - 4.0 * a - 4.0 * b, a], [b, a, b]])
+
+
+# Public header and reference-file values of filter F444W on detector NRCALONG, for the
+# subarray SUB320A335R behind the mask 335R and its Lyot stop. The reference files are
+# named by their CRDS id. PHOTMJSR was measured through that stop. The clear pupil has
+# another value, and with this one an optic without a stop makes a source too faint.
+NRCALONG_F444W_MASK335R_HEADER = NIRCamHeader(
+    photmjsr=2.486000061,
+    pixar_sr=9.20944023299612e-14,
+    gain_e_per_dn=1.82,
+    ipc_alpha=0.0062037,
+    ipc_beta=0.0003619,
+    diffusion_sigma_um=STPSF_DIFFUSION_ARCSEC_LW
+    / PLATE_SCALE_ARCSEC_LW
+    * PIXEL_PITCH_UM,
+    provenance=(
+        ("photmjsr", "jwst_nircam_photom_0168"),
+        ("pixar_sr", "exposure header PIXAR_SR"),
+        ("gain_e_per_dn", "jwst_nircam_gain_0097"),
+        ("ipc_alpha", "jwst_nircam_ipc_0028 ALPHA"),
+        ("ipc_beta", "jwst_nircam_ipc_0028 BETA"),
+        (
+            "diffusion_sigma_um",
+            "STPSF 2.2.0 long-wavelength default, 0.018 arcsec over the 0.063 arcsec "
+            "plate scale times the pitch; a placeholder STPSF fitted to preliminary "
+            "empirical PSFs, a heuristic prior and not a measured sensor constant",
+        ),
+        ("pixel_pitch_um", "NIRCam H2RG sensor chip assembly pitch"),
+        ("read_noise_e_rms", "not modelled: zero"),
+        ("dark_current_e_per_pixel_s", "not modelled: zero"),
+    ),
+)
 
 
 def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
@@ -154,18 +246,23 @@ def nircam_detector(
         mean = flat[support].mean()
         flat = np.where(support, flat, 1.0) / mean
         gain = gain * mean / _relative_area(basis, calibration)
-    hardware = _detector(
-        calibration,
-        rad2arcsec * np.sqrt(calibration.pixar_sr),
-        subarray.shape,
-        None,
+    width = calibration.diffusion_sigma_um
+    if max_diffusion_sigma_um is None:
+        max_diffusion_sigma_um = _DIFFUSION_ROOM * width
+    hardware = Hardware(
+        pixel_scale_arcsec=rad2arcsec * np.sqrt(calibration.pixar_sr),
+        shape=tuple(subarray.shape),
+        qe=1.0,
+        response=ChargeResponse(width, max_sigma_um=max_diffusion_sigma_um),
+        pixel_pitch_um=(calibration.pixel_pitch_um, calibration.pixel_pitch_um),
+        ipc=InterpixelCapacitance.from_kernel(calibration.coupling_kernel()),
         gain_e_per_dn=gain,
+        readout=CoaddedReadout(),
         read_noise_e_rms=0.0,
         dark_current_e_per_pixel_s=0.0,
         read_time_s=subarray.frame_time_s,
         flat=flat,
         flat_support=support,
-        **_diffusion_room(calibration, max_diffusion_sigma_um),
     )
     return IntegratingDetector(
         hardware,
@@ -177,12 +274,29 @@ def nircam_detector(
     )
 
 
-def _diffusion_room(calibration, max_sigma_um):
-    """Return the charge response of a detector that was given more room."""
-    if max_sigma_um is None:
-        return {}
-    width = calibration.diffusion_sigma_um
-    return {"response": ChargeResponse(width, max_sigma_um=max_sigma_um)}
+def nircam_zero_point(
+    calibration: NIRCamHeader,
+    detector: IntegratingDetector,
+    relative_response: Transmission,
+    *,
+    fraction_passed: ArrayLike | None,
+) -> ZeroPoint:
+    """Return the electrons per second of a source of 1 Jy, all pixels together.
+
+    Args:
+        calibration: PHOTMJSR and PIXAR_SR. PHOTMJSR may be newer than the one in a
+            frame, which only undoes what was done to that file.
+        detector: From ``nircam_frames.nircam_detector``. It holds the gain.
+        relative_response: Relative electrons per photon against wavelength.
+        fraction_passed: Share of the light that the pupil stop passed when PHOTMJSR was
+            measured, or None if PHOTMJSR is corrected for the stop.
+
+    Returns:
+        The gain of a ``coronagraphoto.observatory.Instrument``.
+    """
+    jy_per_dn = mjy_per_sr_to_jy(calibration.photmjsr, calibration.pixar_sr)
+    rate = detector.hardware.gain_e_per_dn / jy_per_dn
+    return ZeroPoint(rate, relative_response, fraction_passed)
 
 
 def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
