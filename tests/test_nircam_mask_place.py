@@ -249,7 +249,7 @@ def test_the_sky_is_darkest_where_the_mask_is():
         shape=(7, 6),
     )
     optic = _symmetric_optic(band, detector.grid.basis)
-    even = jnp.ones((1, *optic.cells(detector.grid).shape))
+    even = jnp.ones((1, *optic.lattice(detector.grid).grid.shape))
     sky = optic.apply(even, jnp.array([band.center_nm]), detector.grid).data
     darkest = np.unravel_index(np.argmin(sky), sky.shape)
     np.testing.assert_array_equal(darkest, (4, 3))
