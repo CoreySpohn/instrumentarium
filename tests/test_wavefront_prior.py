@@ -191,6 +191,21 @@ def test_si_mode_prior_terms(tmp_path):
         )
 
 
+def test_si_prior_coefficients_have_the_signs_of_their_noll_modes(tmp_path):
+    """A map of plus one Zernike mode gives a positive coefficient for that mode.
+
+    A plain QR factorization returns many columns with the opposite sign, so that
+    coefficients put on Noll modes by another code turn those modes over.
+    """
+    table = _si_table(tmp_path / "si.fits", np.full(len(SI_NOLL), 9.0))
+    dtype = jnp.asarray(1.0).dtype
+    prior, _ = build_si_mode_prior(AMP, table, diameter_samples=N, dtype=dtype)
+    modes = np.asarray(_zernike_modes(AMP, SI_NOLL, N), float)
+    on_disk = modes.reshape(len(SI_NOLL), -1)[:, np.asarray(prior.si_index)]
+    shares = on_disk @ np.asarray(prior.si_basis, float)
+    assert np.all(np.diag(shares) > 0)
+
+
 @pytest.mark.medium(reason="QR of 18 modes on the native 1023-sample STPSF disk")
 def test_si_prior_coma_on_stpsf_disk(tmp_path):
     """Fails if the SI prior uses the entrance support or a 1018-sample disk.

@@ -383,7 +383,11 @@ class SiModePrior(eqx.Module):
 
     Attributes:
         si_index: Flat indices of the exit-pupil disk.
-        si_basis: Orthonormal (over the disk) Zernike basis, ``(n_disk, n_modes)``.
+        si_basis: Orthonormal (over the disk) basis, ``(n_disk, n_modes)``. Column
+            ``j`` is the Gram-Schmidt remainder of Zernike mode ``j`` against the
+            modes before it, with a positive share of that mode. So a coefficient
+            has the sign of its Noll mode, and on a sampled disk it mixes a little
+            of the modes before.
         si_sigma: Prior sd of each orthonormal coefficient (meters times
             ``sqrt(n_disk)``: a mode of RMS ``s`` has coefficient ``s sqrt(n_disk)``).
         si_eps: Per-pixel sd on the disk of what the modes leave over (meters).
@@ -456,7 +460,10 @@ def build_si_mode_prior(
     grid, diameter = _disk(pupil_amplitude, diameter_samples)
     x, y = np.meshgrid(*grid.regular_axes())
     index = np.flatnonzero(np.hypot(x, y) <= diameter / 2)
-    q, _ = np.linalg.qr(modes.reshape(len(noll), -1)[:, index].T)
+    q, r = np.linalg.qr(modes.reshape(len(noll), -1)[:, index].T)
+    # The factorization leaves the sign of a column open, and LAPACK makes many
+    # of them negative.
+    q = q * np.sign(np.diag(r))
     sigma_nm = si_sigmas_nm(si_table, noll, floor_nm)
     prior = SiModePrior(
         si_index=jnp.asarray(index),
