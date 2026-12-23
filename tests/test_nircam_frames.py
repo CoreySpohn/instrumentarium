@@ -880,3 +880,26 @@ def test_the_read_noise_has_no_default():
     planes = one_file(flag_map())
     with pytest.raises(TypeError, match="noise_calibration"):
         read_nircam_frame(planes, HEADER, detector, CALIBRATION, SUBARRAY, **NAMES)
+
+
+def test_the_error_of_the_flat_enters_the_variance():
+    """Fails if VAR_FLAT of a file is dropped, or is divided by the integrations."""
+    planes, detector, part = one_file(flag_map()), detector_of(), 0.02
+    with_flat = planes | {"var_flat": (part * planes["sci"]) ** 2}
+    exposure, _ = read(planes, detector)
+    other, _ = read(with_flat, detector)
+    charge = light_on(detector)
+    plain, flat = (e.noise(detector, charge, e.plan) for e in (exposure, other))
+    window = tuple(
+        slice((o - i) // 2, (o - i) // 2 + i)
+        for o, i in zip(charge.shape, detector.grid.shape, strict=True)
+    )
+    used = np.isfinite(planes["sci"]).all(0) & (np.abs(planes["sci"]) > 0).any(0)
+    y, x = ORIGIN
+    used = used[y : y + WINDOW[0], x : x + WINDOW[1]]
+    assert used.sum() > used.size / 2
+    np.testing.assert_allclose(
+        np.asarray(flat.after - plain.after)[0][used],
+        np.asarray((part * charge) ** 2)[window][used],
+        rtol=1e-5,
+    )
