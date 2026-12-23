@@ -265,7 +265,10 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 - **The variances of the file are not the noise.** They belong to other weights than those of
   the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.
 - **Lines of pixels share offsets.** Each row, each column and the alternating columns have
-  their own in every group. VAR_RNOISE holds them too, so a measured calibration carries both
+  their own in every integration: a rate, which a slope takes up in full whatever the weights
+  of its groups. An offset drawn anew in every group would add to the variance of each pixel
+  whose weights are not even, which differences of flight integrations do not show.
+  VAR_RNOISE holds the offsets too, so a measured calibration carries both
   the offsets and the factor `rnoise_scale` on VAR_RNOISE, and `read_nircam_frame` has no
   default for it: the word `"file"` takes VAR_RNOISE as it is.
 - **A frame has a level of its own.** Each integration has its own offset of all pixels

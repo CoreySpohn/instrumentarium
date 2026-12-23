@@ -138,14 +138,14 @@ def draw_ramps(rng, repeats, light, *, offsets=None):
     groups = np.array(apply_kernel(jnp.asarray(groups), kernel))
     groups += rng.normal(size=groups.shape) * read_map()
     if offsets is not None:
-        # An offset is new in every group. This makes its slope as wide as asked.
-        in_a_group = GROUP_TIME_S * np.sqrt((N_GROUPS**3 - N_GROUPS) / 12)
+        # An offset is a rate that lasts an integration, new in the next one.
+        elapsed = GROUP_TIME_S * np.arange(N_GROUPS)[:, None, None]
         signs = 1 - 2 * (np.arange(SHAPE[1]) % 2)
         lines = (((SHAPE[0], 1), 1), ((1, SHAPE[1]), 1), ((1, 1), signs))
         lines += (((1, 1), 1),)
         for width, (size, pattern) in zip(offsets, lines, strict=False):
-            drawn = rng.normal(size=(repeats, N_INTS, N_GROUPS, *size))
-            groups += drawn * pattern * width * in_a_group
+            drawn = rng.normal(size=(repeats, N_INTS, 1, *size))
+            groups += drawn * pattern * width * elapsed
     return groups / GAIN
 
 
@@ -315,8 +315,11 @@ def test_scatter_of_sampled_ramps_is_the_noise():
         assert abs(np.mean(ratios) - 1) < z * error, cell
 
     mean = np.asarray(detector.read_out(charge, exposure.plan))
-    pulls = (data.mean(0) - mean).ravel() / np.sqrt(np.diag(covariance) / len(data))
-    check("mean", 1 + pulls * np.sqrt(2 / len(data)))
+    sigma = np.sqrt(np.diag(covariance))
+    pulls = (data.mean(0) - mean).ravel() / (sigma / np.sqrt(len(data)))
+    # The offsets are shared, so the pulls of the pixels are not independent.
+    together = np.sqrt(np.sum(covariance / np.outer(sigma, sigma))) / pulls.size
+    check("mean", 1 + pulls.mean() / together * np.sqrt(2 / len(data)))
     variance = data.var(0, ddof=1).ravel() / np.diag(covariance)
     lossy = damaged().ravel()
     assert lossy.sum() == 14
@@ -413,8 +416,9 @@ def test_covariance_of_coupled_slopes(version):
 def test_offsets_of_lines(light):
     """Fails if a variance, or a covariance with a whole faint pixel, is not exact.
 
-    By hand, each group of each integration has its own offsets, and a slope takes them
-    up with its weights on the groups. Two pixels that both lost groups are given the
+    By hand, each integration has its own offsets, rates that a slope takes up in full
+    whatever its weights on the groups, by the share that the integration has in the
+    slope of the pixel. Two pixels that both lost groups are given the
     covariance of whole ones, and share none if they have no integration in common.
     """
     detector, planes = detector_of(), one_file(flag_map())
@@ -430,8 +434,10 @@ def test_offsets_of_lines(light):
     shared = shared + alternating * signs * signs[:, None]
     shared = shared + (LEVEL_E_PER_S * TIME_S) ** 2
 
-    slopes = slopes_by_hand(WINDOW, ORIGIN, light * light_map()).reshape(y.size, -1)
-    overlap = slopes @ slopes.T * GROUP_TIME_S**2 * (N_GROUPS**3 - N_GROUPS) / 12
+    slopes = slopes_by_hand(WINDOW, ORIGIN, light * light_map())
+    elapsed = GROUP_TIME_S * np.arange(N_GROUPS)
+    shares = slopes.reshape(y.size, N_INTS, N_GROUPS) @ elapsed
+    overlap = shares @ shares.T
     whole = ~damaged().ravel() & (light == 0)
     exact = whole | whole[:, None] | np.eye(y.size, dtype=bool)
     expected = shared * np.where(exact, overlap, 1 / N_INTS)
