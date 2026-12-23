@@ -19,7 +19,6 @@ from instrumentarium import (
     RomanCompact,
     RomanFull,
     compile_train,
-    mask_plane_field,
 )
 from instrumentarium.roman import (
     dm_median_volts,
@@ -87,7 +86,8 @@ def _nircam(npup, detector_npix):
 def _nircam_mono(config, inputs, band):
     path, entrance = build_case(config.case, inputs)
     science, taps = path.propagate(entrance, taps=("inversion",))
-    return science.data, mask_plane_field(path, taps).data
+    mask = next(stage.op for stage in path.stages if stage.name == "focal_mask")
+    return science.data, mask.mask_plane(taps["inversion"]).data
 
 
 def _nircam_independent(config, inputs, band):

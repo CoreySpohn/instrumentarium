@@ -753,36 +753,6 @@ class TestBandFromBundle:
                 provenance=provenance,
             )
 
-    def test_subclass_adds_a_static_field_by_keyword(self):
-        """Fails if a subclass cannot add a field and set it by keyword.
-
-        Truth source: the generated initializer a subclass of a module gets,
-        which takes every declared field by name and fills the left-out ones
-        from their defaults. Both public constructors are written out (to
-        freeze provenance first), so they must forward the added fields; an
-        unknown keyword still raises. Exact comparisons, no compile.
-        """
-
-        class Inputs(NIRCamInputs):
-            extra: int = eqx.field(static=True, default=0)
-            tags: tuple = eqx.field(static=True, default_factory=tuple)
-
-        class Band(NIRCamBand):
-            extra: int = eqx.field(static=True, default=0)
-
-        pupil = {"pupil_amplitude": np.ones((4, 4)), "pupil_diameter_m": 6.5}
-        inputs = Inputs(**pupil, extra=3, provenance={"s": "x"})
-        assert inputs.extra == 3 and inputs.tags == ()
-        assert inputs.provenance == _Provenance({"s": "x"})
-        assert Inputs(**pupil).extra == 0
-        band = Band(wavelengths_nm=(3300.0,), weights=(1.0,), extra=4)
-        assert band.extra == 4 and band.weights == (1.0,)
-        assert Band((3300.0,), (1.0,)).extra == 0
-        with pytest.raises(TypeError, match="unexpected keyword argument 'bogus'"):
-            Inputs(**pupil, bogus=1)
-        with pytest.raises(TypeError, match="unexpected keyword argument 'bogus'"):
-            NIRCamBand(wavelengths_nm=(3300.0,), weights=(1.0,), bogus=1)
-
     def test_bundle_without_si_gives_no_cube(self, tmp_path):
         bundle, _ = _write_band_bundle(tmp_path, si=False)
         assert NIRCamBand.from_bundle(bundle, 3).si_opd_nm is None

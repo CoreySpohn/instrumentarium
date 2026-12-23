@@ -5,7 +5,6 @@ from instrumentarium.nircam import (
     NIRCamBand,
     NIRCamInputs,
     build_nircam,
-    mask_plane_field,
 )
 from instrumentarium.nircam_files import (
     WssWavefront,
@@ -70,7 +69,6 @@ __all__ = [
     "estimate_read_offsets",
     "lyot_outline",
     "map_agreement",
-    "mask_plane_field",
     "nircam_dither_offset",
     "nircam_instrument",
     "nircam_offset_detector",
