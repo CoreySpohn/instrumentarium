@@ -99,7 +99,13 @@ def _symmetric_optic(band, basis):
         lyot_amplitude=jnp.asarray((radius <= 0.42) * 1.0),
     )
     return nircam_optics(
-        inputs, band, basis, n_ote_modes=0, n_si_modes=0, mask_oversample=2
+        inputs,
+        band,
+        basis,
+        n_ote_modes=0,
+        n_si_modes=0,
+        mask_oversample=2,
+        si_tilt_reference_nm=3350.0,
     )
 
 
@@ -527,6 +533,7 @@ def test_the_older_reader_agrees_pixel_by_pixel():
         detector_shape=(24, 24),
         si_map=(SI_NM, _si_maps()),
         order=3,
+        si_tilt_reference_nm=3350.0,
     )
     optic = nircam_optics(
         _channel(),
@@ -535,6 +542,7 @@ def test_the_older_reader_agrees_pixel_by_pixel():
         si_map=(SI_NM, _si_maps()),
         response=Transmission(*RESPONSE),
         mask_oversample=2,
+        si_tilt_reference_nm=3350.0,
     )
     keyed, nodes = built.optics, built.quadrature.nodes_nm[0]
     margin = detector.margin_px

@@ -2,6 +2,7 @@
 
 import dataclasses
 import functools
+import inspect
 import math
 
 import equinox as eqx
@@ -79,6 +80,7 @@ def _optic(basis=SQUARE):
         si_map=(SI_NM, _si_maps()),
         response=Transmission(*RESPONSE),
         mask_oversample=2,
+        si_tilt_reference_nm=3350.0,
     )
 
 
@@ -133,6 +135,7 @@ def test_images_equal_the_keyed_model():
             detector_shape=(24, 24),
             si_map=(SI_NM, _si_maps()),
             order=order,
+            si_tilt_reference_nm=3350.0,
         )
         keyed = built.optics
         np.testing.assert_allclose(keyed.relay.wavelengths_nm, nodes, rtol=1e-12)
@@ -591,10 +594,9 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
     in the long one, in nm of Noll mode 3. That mode rises by four times its size over
     the telescope's circle of 6.603464 m. The mean of a flat response is the middle of
     the band, at 2050 and 4400 nm: -1620.3792 (2.05 - 2.1) nm, and 351.8354 - 112.9989
-    nm. The default reference is that of the long channel.
-    """
+    nm."""
     short = Band(1900.0, 2200.0), dict(si_tilt_reference_nm=2100.0), 81.01896
-    long = Band(3900.0, 4900.0), {}, 238.83650
+    long = Band(3900.0, 4900.0), dict(si_tilt_reference_nm=3350.0), 238.83650
     whole = _channel()
     camera = dataclasses.replace(whole, focal_mask=None, lyot_amplitude=None)
     maps = np.stack([_si_maps()[0]] * 2)
@@ -620,9 +622,9 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
         )
         np.testing.assert_array_equal(path(camera, band, **options), 0)
     for band, options in (
-        (short[0], {}),
+        (short[0], long[1]),
         (long[0], short[1]),
-        (Band(5000.0, 5200.0), {}),
+        (Band(5000.0, 5200.0), long[1]),
     ):
         with pytest.raises(ValueError, match="no curve of the wedge"):
             path(whole, band, **options)
@@ -645,7 +647,11 @@ def test_what_a_channel_has():
     ]
     bare = dict.fromkeys(("ote_opd_nm", "focal_mask", "lyot_amplitude", "si_support"))
     camera = nircam_optics(
-        dataclasses.replace(whole, **bare), BAND, SQUARE, n_si_modes=0
+        dataclasses.replace(whole, **bare),
+        BAND,
+        SQUARE,
+        n_si_modes=0,
+        si_tilt_reference_nm=3350.0,
     )
     assert [stage.name for stage in camera.path.stages] == ["inversion"]
     grid = PixelGrid.regular((41, 41), SCALE / 2, "arcsec")
@@ -654,7 +660,7 @@ def test_what_a_channel_has():
 
     surface = dict(si_map=(SI_NM, _si_maps()))
     with pytest.raises(ValueError, match="response"):
-        nircam_optics(whole, BAND, SQUARE, **surface)
+        nircam_optics(whole, BAND, SQUARE, **surface, si_tilt_reference_nm=3350.0)
     with pytest.raises(ValueError, match="not extended"):
         nircam_optics(
             whole, Band(2800.0, 3600.0), SQUARE, si_tilt_reference_nm=None, **surface
@@ -666,7 +672,14 @@ def test_what_a_channel_has():
         ([2500.0, 2900.0, 3700.0], [1.0, 0.0, 0.0]),
     ):
         with pytest.raises(ValueError, match="response"):
-            nircam_optics(whole, BAND, SQUARE, response=Transmission(*table), **surface)
+            nircam_optics(
+                whole,
+                BAND,
+                SQUARE,
+                response=Transmission(*table),
+                **surface,
+                si_tilt_reference_nm=3350.0,
+            )
     single = dataclasses.replace(
         whole, si_opd_nm=jnp.asarray(_si_maps()[0]), si_wavelength_nm=2100.0
     )
@@ -676,6 +689,17 @@ def test_what_a_channel_has():
     line = Band(2100.0 * (1 + 1e-15), 2100.0 * (1 + 1e-15))
     nircam_optics(single, line, SQUARE, si_tilt_reference_nm=None)
     with pytest.raises(ValueError, match="parity of the pointing"):
-        nircam_optics(whole, BAND, ((-SCALE, 0.0), (0.0, SCALE)))
-    other = nircam_optics(whole, BAND, SQUARE, n_si_modes=5, si_prefix="lw")
+        nircam_optics(
+            whole, BAND, ((-SCALE, 0.0), (0.0, SCALE)), si_tilt_reference_nm=3350.0
+        )
+    other = nircam_optics(
+        whole, BAND, SQUARE, n_si_modes=5, si_prefix="lw", si_tilt_reference_nm=3350.0
+    )
     assert other.path.stage("si_modes").basis.names == ("lw_z4", "lw_z5")
+
+
+def test_the_tilt_of_the_wedge_has_no_default():
+    """Fails if a table of the instrument is taken to hold the tilt without a word."""
+    for build in (nircam_optics, nircam_instrument):
+        parameter = inspect.signature(build).parameters["si_tilt_reference_nm"]
+        assert parameter.default is inspect.Parameter.empty

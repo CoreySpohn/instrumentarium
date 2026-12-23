@@ -789,7 +789,7 @@ def nircam_instrument(
     oversample=2,
     parity=-1,
     si_map=None,
-    si_tilt_reference_nm=3350.0,
+    si_tilt_reference_nm,
     n_ote_modes=11,
     n_si_modes=11,
     ote_drift=None,
@@ -830,7 +830,8 @@ def nircam_instrument(
         si_tilt_reference_nm: Reference wavelength of the STPSF coronagraphic
             wedge tilt in either SI input, 3350 nm in the long channel and 2100 nm
             in the short one. The same tilt correction at the
-            photon-response-weighted band mean is added to every node. Use None for
+            photon-response-weighted band mean is added to every node. It has no
+            default. Use None for
             a map already referenced to the band or measured without the wedge. It
             is not used without a focal mask.
         n_ote_modes: Noll modes of the OTE basis before piston, tip and tilt go.

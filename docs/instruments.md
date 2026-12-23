@@ -415,7 +415,12 @@ from optixstuff.light import Pose, Wavefront
 from optixstuff.spectral import Band
 
 optic = nircam_optics(
-    inputs, Band(3880.0, 4986.0), detector.grid.basis, si_map=si_map, response=response
+    inputs,
+    Band(3880.0, 4986.0),
+    detector.grid.basis,
+    si_map=si_map,
+    si_tilt_reference_nm=3350.0,  # or None for maps without the tilt
+    response=response,
 )
 star = optic.columns(
     [0.01, 0.0],  # the star on the mask, in arcsec
@@ -441,7 +446,8 @@ The substrate of the coronagraph is a wedge, which tilts the path of the instrum
 amount that depends on wavelength. The maps are referred to the mean of the band with the
 curve of STPSF for the long channel (reference 3350 nm, 2500 to 5000 nm, fitted up to
 4500 nm) or the short one (reference 2100 nm, 1700 to 2300 nm). A mean outside these is
-refused, and an optic without a mask gets no such tilt.
+refused, and an optic without a mask gets no such tilt. `si_tilt_reference_nm` has no default: a table whose
+mean tilt was taken out and one that still has it look alike, so the caller says which.
 
 The pixel basis needs a positive determinant. On which side of north the detector shows
 east is the parity of the pointing.
