@@ -44,7 +44,7 @@ _SENSING_V2V3 = {
     "NRCA1_FP6": (95.449438, -503.021867),
 }
 _ARCSEC_PER = {"degrees": 3600.0, "arcmin": 60.0, "arcsec": 1.0}
-_METERS_PER = {"m": 1.0, "um": 1e-6, "nm": 1e-9}
+_METERS_PER = {"m": 1.0, "meter": 1.0, "um": 1e-6, "micron": 1e-6, "nm": 1e-9}
 
 
 class WssWavefront(NamedTuple):
@@ -78,7 +78,8 @@ def read_wss_wavefront(
         wss: The HDU list of a wavefront file of MAST
             (``R<date>-NRCA3_FP1-<n>.fits``), for the date of the observation.
         camera_at_sensing: The HDU list of the camera's own error at the sensing
-            point, the target phase map that STPSF ships, in meters.
+            point, the target phase map that STPSF ships, in the unit of its
+            ``BUNIT``.
         field_table: The HDU list of ``field_dep_table_nircam.fits`` of STPSF, the
             dependence of the telescope on the field point.
         v2v3_arcsec: Field point of the observation: V2Ref and V3Ref of its aperture
@@ -91,16 +92,20 @@ def read_wss_wavefront(
 
     Raises:
         ValueError: The sensing point of the file is not one of the two that are
-            known, or the field table has a basis that is not read here.
+            known, the camera's map does not state a known unit, or the field table
+            has a basis that is not read here.
     """
     primary = wss[0].header
     aperture = str(primary["APERNAME"])
     if aperture not in _SENSING_V2V3:
         raise ValueError(f"unknown sensing point {aperture!r}")
+    unit = camera_at_sensing[0].header.get("BUNIT")
+    if unit not in _METERS_PER:
+        raise ValueError(f"the map of the camera's error has the unit {unit!r}")
     x = (np.arange(n_pupil) - (n_pupil - 1) / 2) * pixel_m
     xx, yy = np.meshgrid(x, x)
     measured = _sample(_filled(np.asarray(wss["RESULT_PHASE"].data)), x) * 1e-6
-    camera = _sample(np.asarray(camera_at_sensing[0].data), x)
+    camera = _sample(np.asarray(camera_at_sensing[0].data), x) * _METERS_PER[unit]
     field = _field_term_m(field_table, v2v3_arcsec, xx, yy) - _field_term_m(
         field_table, _SENSING_V2V3[aperture], xx, yy
     )
