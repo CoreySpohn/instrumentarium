@@ -81,6 +81,7 @@ HEADER = {
 }
 NAMES = dict(identity="roll 1", target="star", instrument="F444W")
 OFFSETS_E_PER_S = (0.10, 0.14, 0.06)
+LEVEL_E_PER_S = 0.25
 
 
 def flat_map():
@@ -141,7 +142,8 @@ def draw_ramps(rng, repeats, light, *, offsets=None):
         in_a_group = GROUP_TIME_S * np.sqrt((N_GROUPS**3 - N_GROUPS) / 12)
         signs = 1 - 2 * (np.arange(SHAPE[1]) % 2)
         lines = (((SHAPE[0], 1), 1), ((1, SHAPE[1]), 1), ((1, 1), signs))
-        for width, (size, pattern) in zip(offsets, lines, strict=True):
+        lines += (((1, 1), 1),)
+        for width, (size, pattern) in zip(offsets, lines, strict=False):
             drawn = rng.normal(size=(repeats, N_INTS, N_GROUPS, *size))
             groups += drawn * pattern * width * in_a_group
     return groups / GAIN
@@ -231,8 +233,10 @@ def one_file(flags, **options):
 def offsets_calibration():
     """The offsets as they are measured, in counts divided by the flat."""
     widths = np.array(OFFSETS_E_PER_S) / flat_map().mean()
+    level = LEVEL_E_PER_S / flat_map().mean()
+    known = (GAIN, SUBARRAY, "SHALLOW4", N_GROUPS)
     return ReadNoiseCalibration(
-        RateOffsets(*widths), 1, 0, 1, 1, GAIN, SUBARRAY, "SHALLOW4", N_GROUPS
+        RateOffsets(*widths), 1, 0, 1, 1, *known, level_rms=level
     )
 
 
@@ -268,7 +272,7 @@ def dense(noise):
     covariance += np.diag(np.ravel(noise.after))
     if noise.offsets is not None:
         o = noise.offsets
-        size = o.integrations * (ny + nx + 1)
+        size = o.integrations * o.count((ny, nx))
         lines = o.images(jnp.eye(size)[None], (ny, nx))[0].reshape(-1, size)
         covariance += np.asarray(lines @ lines.T)
     return covariance
@@ -287,7 +291,8 @@ def test_scatter_of_sampled_ramps_is_the_noise():
     options = dict(noise_calibration=offsets_calibration())
     data = []
     for _ in range(3):
-        groups = draw_ramps(rng, 200, light_map(), offsets=OFFSETS_E_PER_S)
+        widths = (*OFFSETS_E_PER_S, LEVEL_E_PER_S)
+        groups = draw_ramps(rng, 200, light_map(), offsets=widths)
         for planes in files(groups, flags):
             exposure, frame = read(planes, detector, **options)
             data.append(np.asarray(frame.data))
@@ -423,6 +428,7 @@ def test_offsets_of_lines(light):
     row, column, alternating = (np.array(OFFSETS_E_PER_S) * TIME_S) ** 2
     shared = row * (y == y[:, None]) + column * (x == x[:, None])
     shared = shared + alternating * signs * signs[:, None]
+    shared = shared + (LEVEL_E_PER_S * TIME_S) ** 2
 
     slopes = slopes_by_hand(WINDOW, ORIGIN, light * light_map()).reshape(y.size, -1)
     overlap = slopes @ slopes.T * GROUP_TIME_S**2 * (N_GROUPS**3 - N_GROUPS) / 12

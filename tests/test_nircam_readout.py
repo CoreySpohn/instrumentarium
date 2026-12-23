@@ -82,7 +82,10 @@ def test_subarray_and_group_timing():
 
 
 def _synthetic(pairs, rms=RMS, *, frame_rms=0, photmjsr=None):
-    """Draw in DN/s, optionally delivering SCI and both variances in MJy/sr units."""
+    """Draw in DN/s, optionally delivering SCI and both variances in MJy/sr units.
+
+    ``frame_rms`` is the width of a level that each integration has of its own.
+    """
     rng = np.random.default_rng(0)
     exposures = []
     n = 2 * pairs + 1
@@ -387,3 +390,23 @@ def test_every_read_pattern_is_estimated(pattern):
     settings = SETTINGS | {"read_pattern": pattern}
     cal, _ = estimate_read_offsets(_synthetic(2, (0, 0, 0)), **settings)
     assert cal.read_pattern == pattern
+
+
+@pytest.mark.parametrize("rows", [0.0, RMS[0]])
+def test_level_of_each_integration(rows):
+    """Fails if a level is taken for rows, or rows for a level, or one is lost.
+
+    The level has 64 pairs, so its variance errs by sqrt(2 / 64) and the offsets of the
+    lines, many more, by less. Four standard errors of the level, and no row width
+    may grow beyond that of the case without a level.
+    """
+    rms, level = (rows, *RMS[1:]), 0.4
+    cal, diag = estimate_read_offsets(_synthetic(16, rms, frame_rms=level), **SETTINGS)
+    found = (cal.level_rms / GAIN) ** 2
+    assert abs(found / level**2 - 1) < 4 * np.sqrt(2 / 64)
+    plain, _ = estimate_read_offsets(_synthetic(16, rms), **SETTINGS)
+    assert (plain.level_rms / GAIN) ** 2 < level**2 / 10
+    np.testing.assert_allclose(
+        cal.offsets.row_rms, plain.offsets.row_rms, rtol=0.02, atol=0.02 * GAIN
+    )
+    assert len(diag["level"]) == 64

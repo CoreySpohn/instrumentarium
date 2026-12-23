@@ -268,6 +268,11 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   their own in every group. VAR_RNOISE holds them too, so a measured calibration carries both
   the offsets and the factor `rnoise_scale` on VAR_RNOISE, and `read_nircam_frame` has no
   default for it: the word `"file"` takes VAR_RNOISE as it is.
+- **A frame has a level of its own.** Each integration has its own offset of all pixels
+  beyond rows and columns, and the calibration carries its width (`level_rms`), measured
+  from differences of integrations. What all integrations of a frame have in common, such as a
+  background, leaves no trace in a difference: it belongs to the model of the scene, or to a
+  free offset of the fit.
 - **Flags.** {data}`~instrumentarium.nircam_flags.NIRCAM_UNKNOWN_FLAGS` lists those that make a
   value unknown. The meaning of each is in the
   [documentation of the pipeline](https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html).

@@ -378,8 +378,9 @@ class SlopeNoise(eqx.Module):
             unbroken, because its charge still reaches its neighbors.
         read_variance_e2: Variance of the read noise of one group, (y, x).
         dark_e_per_s: Dark current that the pipeline subtracted.
-        offsets_e_per_s: Standard deviations of the offsets of a row, of a column and of
-            alternating columns, in the slope of one unbroken faint ramp. Or None.
+        offsets_e_per_s: Standard deviations of the offsets of a row, of a column, of
+            alternating columns and, if it was measured, of the whole frame, in the
+            slope of one unbroken faint ramp. Or None.
         group_time_s: Time from one group to the next.
         photon_factors: Photon variance of a slope times the group time, over the rate,
             by groups in the piece and by power of the weights, (n_groups + 1, 6).
@@ -459,7 +460,10 @@ class SlopeNoise(eqx.Module):
             # the even ones. What a pixel takes up beyond that is its own.
             own = spread[window] / self.read_factors[-1, 0]
             after = after + (own - shared) * jnp.sum(widths**2)
-            offsets = ReadOffsets(*(widths * jnp.sqrt(shared))[:, None])
+            scaled = (widths * jnp.sqrt(shared))[:, None]
+            offsets = ReadOffsets(
+                *scaled[:3], level=scaled[3] if len(scaled) > 3 else None
+            )
         return GridNoise(
             (charge * photon * groups)[None],
             after[None],
@@ -520,7 +524,8 @@ def read_nircam_frame(
         noise_calibration: What is known of the read noise, which has no default. A
             ``ReadNoiseCalibration`` of this subarray, read pattern and number of
             groups, from ``estimate_read_offsets``: its ``rnoise_scale`` multiplies
-            VAR_RNOISE, and its offsets of rows and columns enter the noise. Or the
+            VAR_RNOISE, and its offsets of rows and columns and its level of each
+            integration enter the noise. Or the
             word ``"file"``: VAR_RNOISE is taken as it is and nothing is shared
             between pixels of a line.
         read_noise_dn: Image of the reference file that the header names in R_READNO,
@@ -714,7 +719,10 @@ def _widths(calibration, header, subarray, flat_gain):
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:
         raise ValueError("offsets need rows along the last axis")
     # Measured in counts that were divided by the flat.
-    widths = jnp.stack([offsets.row_rms, offsets.column_rms, offsets.alternating_rms])
+    widths = [offsets.row_rms, offsets.column_rms, offsets.alternating_rms]
+    if calibration.level_rms is not None:
+        widths.append(as_float_leaf(calibration.level_rms))
+    widths = jnp.stack(widths)
     return widths * flat_gain / calibration.gain_e_per_dn
 
 
