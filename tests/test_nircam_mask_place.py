@@ -145,6 +145,7 @@ def _scene(*planets, sky=True):
         a_AU=jnp.array(10.0 * separation),
         W_rad=jnp.array(np.radians(angle)),
         local_zodi=AYOZodi() if sky else None,
+        dust_free=not sky,
         **still,
     )
 

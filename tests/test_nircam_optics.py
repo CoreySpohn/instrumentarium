@@ -545,6 +545,7 @@ def test_the_common_camera_reads_it():
         planet_mass_Msun=0.0,
         dist_pc=10.0,
         a_AU=jnp.array([5.0]),
+        dust_free=True,
         **still,
     )
     # One column of pixels in arcsec; it leans, because a pixel is no square.
