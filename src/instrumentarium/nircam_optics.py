@@ -116,7 +116,9 @@ def nircam_optics(
         band: Wavelengths that the optic accepts.
         basis_arcsec: The detector's pixel basis ``((a, b), (c, d))`` in arcsec, which
             maps steps in (column, row) to (x, y). Only the angle of its second column
-            from +y is used: the pupil, the maps and the mask are turned by it. Its
+            from +y is used: the pupil, the maps and the mask are turned by it. The V3
+            axis of the telescope is ``V3IdlYAngle`` of the SIAF from there, at most
+            0.4 degrees for the masks, which is left out. Its
             determinant is positive: on which side of north the detector shows east
             is the parity of the pointing.
         si_map: Path of the instrument as ``(wavelengths_nm, maps_nm)``, linear in

@@ -283,8 +283,12 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 ## Frames and the y inversion
 
 - On slanted pixels the maps are turned by the angle of the second pixel axis
-  from +y, not of the first: the SIAF gives the ideal y axis of an aperture along the
-  rows (V3IdlYAngle equals V3SciYAngle) and slants the columns.
+  from +y, not of the first: a fast transform needs the pupil along one of the two.
+  The telescope's V3 axis lies between them or beside them, `V3IdlYAngle` away from the
+  second, and this angle is left out. It turns the image about the star by 0.08 degrees
+  for MASK335R, 0.18 for MASK430R, 0.38 for MASKLWB, 0.02 for MASK210R and 0.04 for
+  MASKSWB: 0.03, 0.06 and 0.13 pixels at 20 pixels from the star for the first three.
+  Along the first axis it would be 0.20, 0.12, 0.78, 0.41 and 0.19 degrees.
 - The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,
   rows are y).
 - The `inversion` stage reflects the field in y, as STPSF does after the
