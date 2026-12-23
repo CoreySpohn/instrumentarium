@@ -32,7 +32,8 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.spectral import Band, Transmission
 from optixstuff.testing_optics import check_optics
-from physicaloptix.core import PlaneKind
+from physicaloptix import remainder_bound
+from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     BandLimitedRoundMask,
     ModeBasis,
@@ -1003,3 +1004,50 @@ def test_the_default_band_rule_holds_the_image():
             worst = np.abs(got - target)[ring].max() / target[ring].max()
             assert worst < 5e-4, (kind, worst)
         assert abs(band_image(shrunk, kind).sum() / target.sum() - 1) > 1e-3, kind
+
+
+@pytest.mark.medium(reason="a matrix of the camera's path at two wavelengths")
+@vv.seam("instrumentarium", "physicaloptix")
+@vv.case("linearization", "code-verification", basis="floating-point")
+def test_the_linearized_camera_bounds_its_remainder():
+    """Fails if the first-order field of the path has no bound, or one that is too low.
+
+    Drifts of the telescope from 1e-3 to 3 rad rms, in front of the mask: what the
+    first order leaves out stays under ``remainder_bound``, up to one rounding per mode
+    and two for the subtraction. The declared gain of the path is no lower than its
+    largest singular value, with four roundings for the norms.
+    """
+    optic = _optic()
+    modes, field = optic.modes, optic.entrance
+    rng = np.random.default_rng(381)
+    directions = rng.normal(size=(8, modes.n_modes))
+    directions /= np.linalg.norm(directions, axis=-1, keepdims=True)
+    for nm in (BAND.low_nm, BAND.high_nm):
+        path = optic.path.at_wavelength(nm)
+        lin = path.linearize(field, modes, wavelength_nm=nm)
+        assert lin.response.remainder.bounded
+
+        def forward(data, path=path):
+            return path.propagate(Field(data, field.grid, field.plane))[0].data
+
+        size = field.data.size
+        units = jnp.eye(size, dtype=field.data.dtype).reshape(size, *field.data.shape)
+        matrix = np.asarray(jax.jit(jax.vmap(forward))(units)).reshape(size, size)
+        gain = float(lin.response.remainder.path_gain)
+        roundoff = (4 + size) * np.finfo(float).eps
+        assert np.linalg.norm(matrix, 2) <= gain * (1 + roundoff)
+
+        for radians, direction in zip(
+            np.geomspace(1e-3, 3, 8), directions, strict=True
+        ):
+            command = jnp.asarray(radians * direction * nm / (2 * np.pi))
+            phase = 2 * np.pi / nm * jnp.tensordot(command, modes.B, 1)
+            tangent = jnp.tensordot(command, lin.response.G[0], 1)
+            left = forward(field.data * jnp.exp(1j * phase))
+            left = left - lin.response.e_nom[0] - tangent
+            floor = (modes.n_modes + 2) * np.finfo(float).eps
+            floor *= np.linalg.norm(lin.response.e_nom[0]) + np.linalg.norm(tangent)
+            # Norms in units of the light into the pupil.
+            area = float(jnp.sqrt(lin.response.grid.pixel_area / field.energy()))
+            bound = float(remainder_bound(lin, path, field, modes, command))
+            assert area * np.linalg.norm(left) <= bound + area * floor, (nm, radians)

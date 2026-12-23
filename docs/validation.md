@@ -40,6 +40,10 @@ before use.
   must each exceed the bound of their case, so the comparison can see the errors it
   is meant to catch.
 
+As built, the camera differs from STPSF by up to 0.2 percent of the total and 0.35
+percent of the peak of the leaked light, against 0.02 percent with the raster as the
+stop: the difference is that of the outline drawn from the stop raster.
+
 The bounds come from refinement studies and are not frozen; a band case with the
 OTE and SI wavefront errors is reserved and never compared here.
 
