@@ -28,7 +28,7 @@ from instrumentarium import nircam_dither_offset, nircam_response, read_wss_wave
 from instrumentarium.nircam_observation import nircam_zero_point
 
 DITHERS = ({"XOFFSET": 0.0, "YOFFSET": 0.0}, {"XOFFSET": 0.030, "YOFFSET": -0.020})
-DRAWS = 40
+DRAWS = 80
 STAR_JY = 10.0
 TOO_LARGE = 8.0
 EDGES_PIXELS = (0.0, 2.5, 4.0, 5.5, 12.0)
@@ -70,11 +70,11 @@ def _visit(calibration):
     """Build the law of two files, and return it with what the files are made from."""
     detector = ramps.detector_of(oversample=2)
     optic, response = _optic(detector)
-    rule = BandRule.from_band(optics.BAND, order=2)  # one node holds near the star only
+    rule = BandRule.from_band(optics.BAND)  # nodes for every pixel of the frame
     passed = reference_node_fractions(
         optic.path,
         optic.entrance,
-        rule.nodes_nm[:1],
+        BandRule.from_band(optics.BAND, order=1).nodes_nm,  # the band center
         through="si_support",
         without=("focal_mask",),
     )
@@ -185,7 +185,7 @@ def _chi_square(detector, exposures, law, drawn, calibration):
     return np.array(out)
 
 
-@pytest.mark.medium(reason="draws 80 files of ramps and fits them")
+@pytest.mark.medium(reason="draws 160 files of ramps and fits them")
 def test_a_visit_read_from_its_files_has_a_chi_square_of_one():
     """Fails if the files, read into a law, do not scatter as the law says.
 
