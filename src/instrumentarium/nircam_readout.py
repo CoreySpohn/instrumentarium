@@ -148,8 +148,10 @@ NIRCAM_READ_PATTERNS = {
     "DEEP2": (2, 18),
     "DEEP8": (8, 12),
 }
-"""NIRCam MULTIACCUM patterns as (NFRAMES, GROUPGAP): the table of the page *NIRCam
-Detector Readout Patterns* of the JWST documentation
+"""NIRCam MULTIACCUM patterns as (NFRAMES, GROUPGAP).
+
+This is the table of the page *NIRCam Detector Readout Patterns* of the JWST
+documentation
 (https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-detector-overview/nircam-detector-readout-patterns),
 without the patterns of the dispersed Hartmann sensor."""
 

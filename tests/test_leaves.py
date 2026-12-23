@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from instrumentarium import NIRCamBand, NIRCamInputs, RomanCompact, RomanFull
+from instrumentarium import NIRCamInputs, RomanCompact, RomanFull
 
 NPIX = 16
 
@@ -70,15 +70,6 @@ def _leaf_cases(cast):
                 "si_opd_nm",
                 "si_support",
             ],
-            "float",
-        ),
-        "nircam_band": (
-            NIRCamBand(
-                wavelengths_nm=(3300.0,),
-                weights=(1.0,),
-                si_opd_nm=cast(np.zeros((1, 4, 4))),
-            ),
-            ["si_opd_nm"],
             "float",
         ),
     }

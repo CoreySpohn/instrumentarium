@@ -10,15 +10,14 @@ simulation suite, built on [physicaloptix](https://github.com/CoreySpohn/physica
 
 ## What instrumentarium is
 
-Each model reproduces the plane sequence of one reference calculation, so it can
-be compared with that calculation plane by plane:
+Each model follows the plane sequence of one reference calculation, so it can
+be compared with that calculation:
 
-- **NIRCam.** `build_nircam` assembles an
-  `OpticalPath` for JWST NIRCam imaging and round-mask coronagraphy from an
-  exported prescription bundle, matched to STPSF, and returns the path and its
-  entrance field. For observations, `nircam_optics` builds the optic of a channel
-  over a band, `nircam_detector` and `nircam_zero_point` its detector and zero
-  point, and `read_nircam_frame` reads the files of the JWST pipeline.
+- **NIRCam.** `nircam_optics` builds the optic of one JWST NIRCam channel over a
+  band, for imaging and round-mask coronagraphy, from an exported prescription
+  bundle. It is compared with STPSF. `nircam_detector` and `nircam_zero_point`
+  give its detector and zero point, and `read_nircam_frame` reads the files of the
+  JWST pipeline.
 - **Roman Coronagraph.** `RomanCompact` is the compact train and `RomanFull`
   runs a PROPER-style full train compiled by `compile_train`, both matched to
   the Roman preflight PROPER prescription.
@@ -36,7 +35,7 @@ pip install instrumentarium
 
 ## Reference data
 
-The package ships no prescription data. The NIRCam builders read an exported
+The package ships no prescription data. The NIRCam camera reads an exported
 prescription bundle that you supply, and the Roman models take the masks, maps
 and DM data of the public preflight prescription as arrays. The STPSF benchmark
 in `tests/benchmark/` reads two directories named by

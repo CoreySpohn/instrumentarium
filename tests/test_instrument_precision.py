@@ -1,21 +1,14 @@
-"""Working-precision closure of public NIRCam and Roman propagation paths."""
+"""Working-precision closure of public Roman propagation paths."""
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from conftest import build_case, nircam_config
 from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError, complex_of, float_dtype
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
-from physicaloptix.elements import BandLimitedRoundMask
-from physicaloptix.sources import integrate_detector_pixels
-from test_band_oracle import nircam_band_image
 
 from instrumentarium import (
-    NIRCamBand,
-    NIRCamInputs,
     RomanCompact,
     RomanFull,
     compile_train,
@@ -27,73 +20,6 @@ from instrumentarium.roman import (
     volts_to_stroke,
 )
 from instrumentarium.roman_full import detector_image, noll_z6, source_tilt
-
-_CASES = {}
-
-
-class _CaseHandle(eqx.Module):
-    """A ``Case`` named by a static key, with its mask sampling as the dynamic leaves.
-
-    The scalars of the case are static; the sampling arrays follow the precision cast
-    of the other arguments, so the forward is not handed leaves of another width.
-    """
-
-    key: str = eqx.field(static=True)
-    sampling: object
-
-    @property
-    def case(self):
-        return _CASES[self.key]._replace(sampling=self.sampling)
-
-
-def _nircam(npup, detector_npix):
-    x = (np.arange(npup) - (npup - 1) / 2) / npup
-    xx, yy = np.meshgrid(x, x)
-    radius = np.hypot(xx, yy)
-    pupil = (radius <= 0.5) & (np.abs(xx) > 0.01)
-    opd = 80 * (xx**2 - yy**2) + 20 * yy
-    wavelengths = (4050.0, 4450.0, 4850.0)
-    config = nircam_config(
-        wavelengths[0],
-        0.062424185,
-        detector_npix,
-        2,
-        mask_oversample=2,
-        source_position_arcsec=(0.35, -0.2),
-        ote_opd=True,
-        focal_mask=True,
-        lyot_stop=True,
-        si_wfe=True,
-    )
-    inputs = NIRCamInputs(
-        pupil,
-        6.603464,
-        ote_opd_nm=opd,
-        focal_mask=BandLimitedRoundMask(3.2927866),
-        lyot_amplitude=radius < 0.42,
-        si_support=pupil.astype(float),
-        si_opd_nm=opd.T,
-        si_wavelength_nm=wavelengths[0],
-    )
-    band = NIRCamBand(
-        wavelengths, (1, 2, 1), np.stack([a * opd.T for a in (1, 1.1, 1.2)])
-    )
-    key = f"nircam-{npup}-{detector_npix}"
-    _CASES[key] = config
-    return _CaseHandle(key, config.sampling), inputs, band
-
-
-def _nircam_mono(config, inputs, band):
-    path, entrance = build_case(config.case, inputs)
-    science, taps = path.propagate(entrance, taps=("inversion",))
-    mask = next(stage.op for stage in path.stages if stage.name == "focal_mask")
-    return science.data, mask.mask_plane(taps["inversion"]).data
-
-
-def _nircam_independent(config, inputs, band):
-    return integrate_detector_pixels(
-        nircam_band_image(config.case, inputs, band), 2
-    ).data
 
 
 def _roman_compact(kind):
@@ -255,15 +181,6 @@ def _roman_phase(offset):
     ("forward", "make_inputs", "roundings"),
     [
         pytest.param(
-            _nircam_mono, lambda: _nircam(32, 9), 4 * 32, id="nircam-mono-mask-tap"
-        ),
-        pytest.param(
-            _nircam_independent,
-            lambda: _nircam(32, 9),
-            8 * 32,
-            id="nircam-band-detector",
-        ),
-        pytest.param(
             _compact_image, lambda: _roman_compact("spc"), 8 * 16, id="roman-spc"
         ),
         pytest.param(
@@ -288,9 +205,9 @@ def _roman_phase(offset):
 def test_instrument_forward_precision(forward, make_inputs, roundings):
     """Allow roundoff at the peak amplitude or intensity of each output plane.
 
-    Each 2D transform includes two one-dimensional sums. Budget four pupil
-    widths for the masked monochromatic field and eight for the band intensity
-    or compact model with its additional transforms.
+    Each 2D transform includes two one-dimensional sums. Budget eight pupil widths
+    for the compact model with its additional transforms. The NIRCam camera has no
+    case here: it reads in double precision only and refuses the rest.
     The DM calibration interpolates up to nine coupled actuators, then
     convolves and interpolates on a 24-sample grid with 16 cubic taps; allow
     128 roundings. The tilt and astigmatism evaluate at most 16 arithmetic and

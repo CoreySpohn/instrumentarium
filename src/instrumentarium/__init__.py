@@ -1,11 +1,6 @@
 """NIRCam and Roman Coronagraph optical-path models built on physicaloptix."""
 
-from instrumentarium.nircam import (
-    MaskSampling,
-    NIRCamBand,
-    NIRCamInputs,
-    build_nircam,
-)
+from instrumentarium.nircam import NIRCamInputs
 from instrumentarium.nircam_files import (
     WssWavefront,
     nircam_dither_offset,
@@ -50,8 +45,6 @@ __all__ = [
     "SUB320A335R",
     "AlignmentTerm",
     "LagModelRecord",
-    "MaskSampling",
-    "NIRCamBand",
     "NIRCamHeader",
     "NIRCamInputs",
     "NIRCamSubarray",
@@ -62,7 +55,6 @@ __all__ = [
     "SiModePrior",
     "WssWavefront",
     "WssWavefrontPrior",
-    "build_nircam",
     "build_si_mode_prior",
     "compile_train",
     "estimate_read_offsets",
