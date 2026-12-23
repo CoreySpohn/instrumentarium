@@ -28,7 +28,7 @@ from instrumentarium import nircam_dither_offset, nircam_response, read_wss_wave
 from instrumentarium.nircam_observation import nircam_zero_point
 
 DITHERS = ({"XOFFSET": 0.0, "YOFFSET": 0.0}, {"XOFFSET": 0.030, "YOFFSET": -0.020})
-DRAWS = 80
+DRAWS = 200
 STAR_JY = 10.0
 TOO_LARGE = 8.0
 EDGES_PIXELS = (0.0, 2.5, 4.0, 5.5, 12.0)
