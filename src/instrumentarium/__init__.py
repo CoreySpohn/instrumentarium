@@ -40,7 +40,6 @@ from instrumentarium.wavefront_prior import (
     SiModePrior,
     WssWavefrontPrior,
     build_si_mode_prior,
-    field_term_opd_nm,
     map_agreement,
     si_sigmas_nm,
 )
@@ -69,7 +68,6 @@ __all__ = [
     "build_si_mode_prior",
     "compile_train",
     "estimate_read_offsets",
-    "field_term_opd_nm",
     "lyot_outline",
     "map_agreement",
     "mask_plane_field",
