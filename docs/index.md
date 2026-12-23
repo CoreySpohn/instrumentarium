@@ -115,5 +115,6 @@ normalization and wavelength contracts, are a later addition.
 :hidden:
 
 instruments
+real_visit
 validation
 ```

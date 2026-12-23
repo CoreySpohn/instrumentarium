@@ -135,7 +135,7 @@ def _on_the_pixels(matrix, separation, angle_deg):
     return np.linalg.solve(matrix, ideal)
 
 
-def _scene(*planets, sky=True):
+def _scene(*planets, sky=True, star=1e4):
     table = [1800.0, 2500.0, 3700.0], [0.0, 90.0, 180.0]
     model = GridPhysicalModel(
         *map(jnp.array, table), jnp.full((len(planets), 3, 3), 1e-3), held="linear"
@@ -143,7 +143,7 @@ def _scene(*planets, sky=True):
     separation, angle = np.array(planets).T
     still = dict.fromkeys(("e", "i_rad", "w_rad", "M0_rad"), jnp.zeros(len(planets)))
     return Scene.from_classical(
-        FlatStar(1e4),
+        FlatStar(star),
         Planet(jnp.ones(len(planets)), model),
         star_mass_Msun=1.0,
         planet_mass_Msun=jnp.zeros(len(planets)),
