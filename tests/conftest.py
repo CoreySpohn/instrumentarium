@@ -177,8 +177,8 @@ def nircam_bundle_dir():
 
 @pytest.fixture(scope="session")
 def nircam_reference_dir():
-    """The STPSF references: ``<case>.fits`` and ``band/manifest.json``."""
-    return require_path(REFERENCE_ENV, marker="band/manifest.json")
+    """The STPSF references: ``<case>.fits`` and ``manifest.json``."""
+    return require_path(REFERENCE_ENV, marker="manifest.json")
 
 
 @pytest.fixture
