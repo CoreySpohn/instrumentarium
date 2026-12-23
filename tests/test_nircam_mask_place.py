@@ -135,7 +135,7 @@ def _on_the_pixels(matrix, separation, angle_deg):
     return np.linalg.solve(matrix, ideal)
 
 
-def _scene(*planets, sky=True, star=1e4):
+def _scene(*planets, sky=True, star=1e4, epoch=None):
     table = [1800.0, 2500.0, 3700.0], [0.0, 90.0, 180.0]
     model = GridPhysicalModel(
         *map(jnp.array, table), jnp.full((len(planets), 3, 3), 1e-3), held="linear"
@@ -151,6 +151,8 @@ def _scene(*planets, sky=True, star=1e4):
         a_AU=jnp.array(10.0 * separation),
         W_rad=jnp.array(np.radians(angle)),
         local_zodi=AYOZodi() if sky else None,
+        dust_free=not sky,
+        **({} if epoch is None else {"epoch": epoch}),
         **still,
     )
 

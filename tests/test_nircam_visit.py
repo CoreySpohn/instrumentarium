@@ -18,6 +18,7 @@ import test_nircam_frames as ramps
 import test_nircam_optics as optics
 from coronagraphoto import visit
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from hwoutils.epoch import Epoch
 from optixstuff.light import BandRule
 from physicaloptix.path import reference_node_fractions
 from test_nircam_files import _camera, _field_table, _wss
@@ -27,7 +28,7 @@ from instrumentarium import nircam_dither_offset, nircam_response, read_wss_wave
 from instrumentarium.nircam_observation import nircam_zero_point
 
 DITHERS = ({"XOFFSET": 0.0, "YOFFSET": 0.0}, {"XOFFSET": 0.030, "YOFFSET": -0.020})
-DRAWS = 40
+DRAWS = 80
 STAR_JY = 10.0
 TOO_LARGE = 8.0
 EDGES_PIXELS = (0.0, 2.5, 4.0, 5.5, 12.0)
@@ -69,11 +70,11 @@ def _visit(calibration):
     """Build the law of two files, and return it with what the files are made from."""
     detector = ramps.detector_of(oversample=2)
     optic, response = _optic(detector)
-    rule = BandRule.from_band(optics.BAND, order=1)
+    rule = BandRule.from_band(optics.BAND)  # nodes for every pixel of the frame
     passed = reference_node_fractions(
         optic.path,
         optic.entrance,
-        rule.nodes_nm[:1],
+        BandRule.from_band(optics.BAND, order=1).nodes_nm,  # the band center
         through="si_support",
         without=("focal_mask",),
     )
@@ -85,7 +86,8 @@ def _visit(calibration):
         {"array": detector},
         {"F444W": Instrument(optic, "array", rule, gain)},
     )
-    sky = {"star": _scene((0.2, 40.0), sky=False, star=STAR_JY)}
+    dated = Epoch(2460252.75, scale="tdb")  # the exposures start at dates
+    sky = {"star": _scene((0.2, 40.0), sky=False, star=STAR_JY, epoch=dated)}
     exposures = []
     for k, dither in enumerate(DITHERS):
         header = ramps.HEADER | dither | {"EXPSTART": 60252.25 + 0.01 * k}
@@ -183,7 +185,7 @@ def _chi_square(detector, exposures, law, drawn, calibration):
     return np.array(out)
 
 
-@pytest.mark.medium(reason="draws 80 files of ramps and fits them")
+@pytest.mark.medium(reason="draws 160 files of ramps and fits them")
 def test_a_visit_read_from_its_files_has_a_chi_square_of_one():
     """Fails if the files, read into a law, do not scatter as the law says.
 
