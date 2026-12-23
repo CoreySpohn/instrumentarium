@@ -111,6 +111,7 @@ def build(throughput=KINKED, *, order=7, field_lod=0.0, band=BAND, **extra):
         si_map=extra.pop("si_map", _si_map()),
         order=order,
         field_lod=field_lod,
+        si_tilt_reference_nm=extra.pop("si_tilt_reference_nm", 3350.0),
         **extra,
     )
 

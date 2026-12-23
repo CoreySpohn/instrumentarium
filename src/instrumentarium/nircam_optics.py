@@ -15,8 +15,9 @@ detector.
 Both move the image toward +x when they are positive in x, and so does a path that rises
 toward +x of the detector.
 
-**Frames.** All maps are sampled on the axes of the detector without their shear, which
-is the clock of ``AffineFraunhofer``. The relay reflects y once. The pupil amplitude and
+**Frames.** All maps are sampled on the axes of the detector without their shear,
+turned by the angle of the second pixel axis from +y. The relay reflects y once. The
+pupil amplitude and
 the telescope's path are given in front of that, with +x along V2 and +y along V3. The
 stop, the support and the instrument's path are given behind it, as the detector sees
 them. A live optic wants the named telescope modes as the detector sees them too, so
@@ -51,14 +52,18 @@ from physicaloptix.elements import (
 )
 from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
-from physicaloptix.transforms import AffineFraunhofer, FullBandFraunhofer
+from physicaloptix.transforms import FullBandFraunhofer
 
 from instrumentarium.nircam import (
     _WAVELENGTH_MATCH_RTOL,
     NIRCamInputs,
     _stpsf_disk_diameter,
 )
-from instrumentarium.nircam_observation import _si_wedge_correction_nm, lyot_outline
+from instrumentarium.nircam_observation import (
+    _pupil_clock,
+    _si_wedge_correction_nm,
+    lyot_outline,
+)
 
 __all__ = ["nircam_optics"]
 
@@ -71,7 +76,7 @@ def nircam_optics(
     basis_arcsec: Sequence[Sequence[float]],
     *,
     si_map: tuple[ArrayLike, ArrayLike] | None = None,
-    si_tilt_reference_nm: float | None = 3350.0,
+    si_tilt_reference_nm: float | None,
     response: Transmission | None = None,
     n_ote_modes: int = 11,
     n_si_modes: int = 11,
@@ -110,7 +115,8 @@ def nircam_optics(
             wavelength that it was measured at.
         band: Wavelengths that the optic accepts.
         basis_arcsec: The detector's pixel basis ``((a, b), (c, d))`` in arcsec, which
-            maps steps in (column, row) to (x, y). Only its rotation is used. Its
+            maps steps in (column, row) to (x, y). Only the angle of its second column
+            from +y is used: the pupil, the maps and the mask are turned by it. Its
             determinant is positive: on which side of north the detector shows east
             is the parity of the pointing.
         si_map: Path of the instrument as ``(wavelengths_nm, maps_nm)``, linear in
@@ -120,9 +126,10 @@ def nircam_optics(
             the maps of ``inputs`` too, and ``NIRCamInputs.from_bundle`` does it.
         si_tilt_reference_nm: Wavelength at which the wedge of the coronagraph leaves no
             tilt in the instrument's path as it is given: in the maps of STPSF 3350 nm
-            in the long channel, and 2100 nm in the short one, where the default is
-            refused. The tilt at the mean wavelength of ``response`` is what the
-            observatory takes out by pointing, so the maps are referred to that one.
+            in the long channel, and 2100 nm in the short one. It has no default,
+            because maps that still hold the tilt and maps without it look alike. The
+            tilt at the mean wavelength of ``response`` is what the observatory takes
+            out by pointing, so the maps are referred to that one.
             None for maps that already are, or for a path without the wedge. Without a
             focal mask there is no wedge, and this is not used.
         response: Relative number of electrons per photon over the whole band, for that
@@ -159,8 +166,7 @@ def nircam_optics(
     diameter_m, count = inputs.pupil_diameter_m, inputs.pupil_amplitude.shape[0]
     pupil = PixelGrid.pupil(count)
     amplitude = as_float_leaf(inputs.pupil_amplitude)
-    pixels = PixelGrid((1, 1), 0, 0, tuple(map(tuple, basis_arcsec)), "arcsec")
-    clock_rad = AffineFraunhofer(pupil, pixels, diameter_m).clock_rad
+    clock_rad = _pupil_clock(basis_arcsec)
 
     stages = []
     if inputs.ote_opd_nm is not None:

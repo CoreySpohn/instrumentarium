@@ -130,6 +130,7 @@ def rich_instrument(header=NRCALONG_F444W_MASK335R_HEADER):
         detector_shape=(24, 24),
         si_map=((2900.0, 3700.0), np.asarray(_si_cube())),
         order=3,
+        si_tilt_reference_nm=3350.0,
     )
 
 
@@ -185,6 +186,7 @@ def _plain(inputs, header, band, oversample, basis, throughput, detector_shape):
         detector_shape=detector_shape,
         order=3,
         oversample=oversample,
+        si_tilt_reference_nm=3350.0,
     )
 
 

@@ -99,7 +99,13 @@ def _symmetric_optic(band, basis):
         lyot_amplitude=jnp.asarray((radius <= 0.42) * 1.0),
     )
     return nircam_optics(
-        inputs, band, basis, n_ote_modes=0, n_si_modes=0, mask_oversample=2
+        inputs,
+        band,
+        basis,
+        n_ote_modes=0,
+        n_si_modes=0,
+        mask_oversample=2,
+        si_tilt_reference_nm=3350.0,
     )
 
 
@@ -129,7 +135,7 @@ def _on_the_pixels(matrix, separation, angle_deg):
     return np.linalg.solve(matrix, ideal)
 
 
-def _scene(*planets, sky=True):
+def _scene(*planets, sky=True, star=1e4):
     table = [1800.0, 2500.0, 3700.0], [0.0, 90.0, 180.0]
     model = GridPhysicalModel(
         *map(jnp.array, table), jnp.full((len(planets), 3, 3), 1e-3), held="linear"
@@ -137,7 +143,7 @@ def _scene(*planets, sky=True):
     separation, angle = np.array(planets).T
     still = dict.fromkeys(("e", "i_rad", "w_rad", "M0_rad"), jnp.zeros(len(planets)))
     return Scene.from_classical(
-        FlatStar(1e4),
+        FlatStar(star),
         Planet(jnp.ones(len(planets)), model),
         star_mass_Msun=1.0,
         planet_mass_Msun=jnp.zeros(len(planets)),
@@ -487,6 +493,31 @@ def test_the_diffusion_width_has_room():
     np.testing.assert_allclose(found, wanted, rtol=0, atol=1e-5)
 
 
+def test_the_caller_gives_the_room_for_diffusion():
+    """Fails if a fit cannot take the width beyond half more when it was asked to."""
+    header = NRCALONG_F444W_MASK335R_HEADER
+    window = dict(origin_yx=(161, 137), shape=(9, 9))
+    wide = 3 * header.diffusion_sigma_um
+    detector = nircam_detector(
+        header, SUB320A335R, max_diffusion_sigma_um=wide, **window
+    )
+    usual = nircam_detector(header, SUB320A335R, **window)
+    assert detector.margin_px > usual.margin_px
+    for camera, refused in ((detector, False), (usual, True)):
+        moved = eqx.tree_at(
+            lambda d: d.hardware.response.diffusion_sigma_um,
+            camera,
+            jnp.asarray(wide),
+        )
+        cells = moved.cells()
+        spot = Image(jnp.ones(cells.shape), 0, cells, (), "density", 4.0)
+        if refused:
+            with pytest.raises(Exception, match="max_sigma_um"):
+                eqx.filter_jit(moved.gather)(spot)
+        else:
+            assert np.isfinite(eqx.filter_jit(moved.gather)(spot).data).all()
+
+
 @pytest.mark.medium(reason="builds the older model of the observation and its images")
 @vv.seam("instrumentarium", "chargedup")
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
@@ -528,6 +559,7 @@ def test_the_older_reader_agrees_pixel_by_pixel():
         detector_shape=(24, 24),
         si_map=(SI_NM, _si_maps()),
         order=3,
+        si_tilt_reference_nm=3350.0,
     )
     optic = nircam_optics(
         _channel(),
@@ -536,6 +568,7 @@ def test_the_older_reader_agrees_pixel_by_pixel():
         si_map=(SI_NM, _si_maps()),
         response=Transmission(*RESPONSE),
         mask_oversample=2,
+        si_tilt_reference_nm=3350.0,
     )
     keyed, nodes = built.optics, built.quadrature.nodes_nm[0]
     margin = detector.margin_px
