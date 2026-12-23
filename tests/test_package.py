@@ -88,7 +88,6 @@ def test_public_names_are_the_instrument_exports():
         "build_si_mode_prior",
         "compile_train",
         "estimate_read_offsets",
-        "field_term_opd_nm",
         "lyot_outline",
         "map_agreement",
         "mask_plane_field",
