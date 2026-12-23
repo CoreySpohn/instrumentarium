@@ -70,7 +70,7 @@ def _visit(calibration):
     """Build the law of two files, and return it with what the files are made from."""
     detector = ramps.detector_of(oversample=2)
     optic, response = _optic(detector)
-    rule = BandRule.from_band(optics.BAND, order=1)
+    rule = BandRule.from_band(optics.BAND, order=2)  # one node holds near the star only
     passed = reference_node_fractions(
         optic.path,
         optic.entrance,
