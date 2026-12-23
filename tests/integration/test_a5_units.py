@@ -42,19 +42,19 @@ CELL_EAST = 0.12  # arcsec east of the star, 3 cells of 0.04 or 1 cell of 0.12
 
 
 def _star(jy):
-    """A tabulated star of flux densities ``jy`` (Jy) at knots 100 nm apart.
+    """A tabulated star of flux densities ``jy`` (Jy) at knots 1 nm apart.
 
-    The knots are dense and the table is cubic, so a flat-F_nu spectrum (photon flux
-    density proportional to 1/lambda) is reproduced to a few parts in 1e7. A two-knot
-    linear table would lie a few percent above the curve between its knots.
+    The table is linear between its knots, which lie close enough that a flat-F_nu
+    spectrum (photon flux density proportional to 1/lambda) is reproduced to
+    (1 nm / 2800 nm)^2 / 4, a few parts in 1e8.
     """
-    knots = jnp.arange(2800.0, 3801.0, 100.0)
+    knots = jnp.arange(2800.0, 3801.0, 1.0)
     values = jnp.asarray(jy, dtype=float) * jnp.ones((knots.size, 1))
     return Star(
         wavelengths_nm=knots,
         times_d=jnp.zeros(1),
         flux_density_jy=values,
-        interpolation_method="cubic",
+        held="linear",
     )
 
 
@@ -138,8 +138,8 @@ def test_the_absolute_scale_matches_the_primitives():
     responses and the node weights are unequal. The crop is 24 by 24 or 40 by 40
     pixels: the point spread function is 1.6 pixels wide, so the enclosed fraction is
     one on both and the two sums agree to the same tolerance (measured 3e-7 on both).
-    Tolerance basis: 1e-4, the spec value (the measured error is 3e-7, set by the cubic
-    table that stands for the flat-F_nu spectrum).
+    Tolerance basis: 1e-4, the spec value; the table that stands for the flat-F_nu
+    spectrum is right to a few parts in 1e8.
     Fails if: the gain is one (electron error 0.41), the quadrature weights are applied
     twice (0.057 on both) or the conversion carries a pixel solid angle 1 percent off
     (0.0099 on the data); the mutants below.
@@ -178,7 +178,7 @@ def _planet_scene():
         wavelengths_nm=jnp.array([2800.0, 3200.0, 3800.0]),
         times_d=jnp.zeros(1),
         flux_density_jy=jnp.array([[3.0], [1.0], [0.4]]),
-        interpolation_method="linear",
+        held="linear",
     )
     return kf.scene(
         separation_arcsec=CELL_EAST, pa_deg=90.0, star=star, colour=[0.6, 0.3, 0.1]

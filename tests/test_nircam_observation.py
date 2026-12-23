@@ -471,6 +471,7 @@ def _scene():
         jnp.array([2800.0, 3200.0, 3800.0]),
         jnp.array([0.0, 90.0, 180.0]),
         jnp.full((1, 3, 3), 1e-4),
+        held="linear",
     )
     zeros = jnp.zeros(1)
     return Scene.from_classical(

@@ -534,7 +534,9 @@ def test_the_common_camera_reads_it():
     )
     flux, contrast, plan = 1e4, 1e-3, FramePlan(100.0, 4)
     table = [2900.0, 3200.0, 3500.0, 3700.0], [0.0, 90.0, 180.0]
-    model = GridPhysicalModel(*map(jnp.array, table), jnp.full((1, 4, 3), contrast))
+    model = GridPhysicalModel(
+        *map(jnp.array, table), jnp.full((1, 4, 3), contrast), held="linear"
+    )
     still = dict.fromkeys(("e", "i_rad", "W_rad", "w_rad", "M0_rad"), 0.0)
     scene = Scene.from_classical(
         FlatStar(flux),
