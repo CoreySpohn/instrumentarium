@@ -18,6 +18,7 @@ import test_nircam_frames as ramps
 import test_nircam_optics as optics
 from coronagraphoto import visit
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from hwoutils.epoch import Epoch
 from optixstuff.light import BandRule
 from physicaloptix.path import reference_node_fractions
 from test_nircam_files import _camera, _field_table, _wss
@@ -85,7 +86,8 @@ def _visit(calibration):
         {"array": detector},
         {"F444W": Instrument(optic, "array", rule, gain)},
     )
-    sky = {"star": _scene((0.2, 40.0), sky=False, star=STAR_JY)}
+    dated = Epoch(2460252.75, scale="tdb")  # the exposures start at dates
+    sky = {"star": _scene((0.2, 40.0), sky=False, star=STAR_JY, epoch=dated)}
     exposures = []
     for k, dither in enumerate(DITHERS):
         header = ramps.HEADER | dither | {"EXPSTART": 60252.25 + 0.01 * k}
