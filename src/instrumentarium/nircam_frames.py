@@ -14,6 +14,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from chargedup.integration import IntegratingDetector
+from chargedup.response import ChargeResponse
 from coronagraphoto.exposure import Exposure, Frame
 from hwoutils.constants import rad2arcsec
 from hwoutils.leaves import as_float_leaf
@@ -96,6 +97,7 @@ def nircam_detector(
     origin_yx: tuple[int, int] = (0, 0),
     shape: tuple[int, int] | None = None,
     oversample: int = 1,
+    max_diffusion_sigma_um: float | None = None,
 ) -> IntegratingDetector:
     """Build the detector whose reading is the mean of a frame.
 
@@ -128,6 +130,10 @@ def nircam_detector(
         origin_yx: First row and column of a window in the subarray, from zero.
         shape: Shape of the window, or None for the whole subarray.
         oversample: Light samples per pixel side.
+        max_diffusion_sigma_um: The largest width of the charge diffusion that a fit
+            may try. It sets how much light around the window is computed, so a
+            larger one costs a larger array. None allows half more than the width
+            of the calibration.
 
     Returns:
         The detector. The instruments of all filters on this array name it.
@@ -157,6 +163,7 @@ def nircam_detector(
         read_time_s=subarray.frame_time_s,
         flat=flat,
         flat_support=support,
+        **_diffusion_room(calibration, max_diffusion_sigma_um),
     )
     return IntegratingDetector(
         hardware,
@@ -166,6 +173,14 @@ def nircam_detector(
         axis_xy=(crpix[0] - 1, crpix[1] - 1),
         basis_arcsec=basis,
     )
+
+
+def _diffusion_room(calibration, max_sigma_um):
+    """Return the charge response of a detector that was given more room."""
+    if max_sigma_um is None:
+        return {}
+    width = calibration.diffusion_sigma_um
+    return {"response": ChargeResponse(width, max_sigma_um=max_sigma_um)}
 
 
 def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
