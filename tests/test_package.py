@@ -26,12 +26,9 @@ SRC = Path(instrumentarium.__file__).parent
 
 # Each former physicaloptix.instruments export and moved name with its destination.
 DESTINATIONS = [
-    ("instrumentarium", "NIRCamBand"),
-    ("instrumentarium", "MaskSampling"),
     ("instrumentarium", "NIRCamInputs"),
     ("instrumentarium", "RomanCompact"),
     ("instrumentarium", "RomanFull"),
-    ("instrumentarium", "build_nircam"),
     ("instrumentarium", "compile_train"),
     ("physicaloptix.elements", "BandLimitedRoundMask"),
     ("physicaloptix.elements", "CoordinateInversion"),
@@ -50,7 +47,6 @@ DESTINATIONS = [
     ("physicaloptix.proper", "run_ops"),
     ("physicaloptix.proper.ops", "shift_center"),
     ("physicaloptix.proper.beam", "Op"),
-    ("instrumentarium.nircam", "build_nircam"),
     ("instrumentarium.roman", "dm_surface"),
     ("instrumentarium.roman_full", "RomanFull"),
 ]
@@ -69,8 +65,6 @@ def test_public_names_are_the_instrument_exports():
         "SUB320A335R",
         "AlignmentTerm",
         "LagModelRecord",
-        "MaskSampling",
-        "NIRCamBand",
         "NIRCamHeader",
         "NIRCamInputs",
         "NIRCamSubarray",
@@ -81,7 +75,6 @@ def test_public_names_are_the_instrument_exports():
         "SiModePrior",
         "WssWavefront",
         "WssWavefrontPrior",
-        "build_nircam",
         "build_si_mode_prior",
         "compile_train",
         "estimate_read_offsets",

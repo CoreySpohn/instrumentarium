@@ -146,9 +146,7 @@ def main():
         "stpsf": stpsf.__version__,
         "poppy": poppy.__version__,
         "data": STPSF_VERSION,
-        "pixelscale_arcsec": float(
-            instrument(stpsf, "a-pupil", CENTER).pixelscale
-        ),
+        "pixelscale_arcsec": float(instrument(stpsf, "a-pupil", CENTER).pixelscale),
         "cases": cases,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")

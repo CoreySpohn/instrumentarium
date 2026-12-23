@@ -1,72 +1,59 @@
-# Instrument builders
+# Instrument models
 
-`instrumentarium` holds narrow builders that assemble a physicaloptix
-{class}`~physicaloptix.OpticalPath` for one real instrument from an exported
-optical prescription. There is no generic instrument registry: each builder
-reproduces the plane sequence of one reference calculation, so the two codes
-can be compared plane by plane. There are two: JWST NIRCam imaging and
-round-mask coronagraphy, built to match STPSF, and the compact Roman
-Coronagraph train, built to match the Roman preflight PROPER compact
-prescription.
+`instrumentarium` holds narrow models of one real instrument each, built from an
+exported optical prescription. There is no generic instrument registry: each model
+follows the plane sequence of one reference calculation, so the two codes can be
+compared. There are two: JWST NIRCam imaging and round-mask coronagraphy, compared
+with STPSF, and the Roman Coronagraph trains, built to match the Roman preflight
+PROPER prescription.
 
-## The NIRCam path
+## The NIRCam camera
 
-{func}`~instrumentarium.build_nircam` takes a
-{class}`~instrumentarium.NIRCamInputs` (the prescription arrays), the wavelength,
-the detector pixel scale and the sampling (`detector_npix`, `oversample`,
-`source_position_arcsec` and a {class}`~instrumentarium.MaskSampling`), and returns
-the path and its entrance-plane source field.
+{func}`~instrumentarium.nircam_optics.nircam_optics` takes a
+{class}`~instrumentarium.NIRCamInputs` (the prescription arrays), the band and the
+pixel axes of the detector, and returns the optic of the channel
+({ref}`nircam-live-optic`). The stages of its path, each there if the inputs or
+`si_map` have its array:
 
-| Stage | Plane | What it applies | When |
-|-------|-------|-----------------|------|
-| `entrance_pupil` | pupil | pupil amplitude transmission | always |
-| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask | the OTE OPD is present |
-| `inversion` | pupil | reflection in y (`CoordinateInversion`) | always |
-| `focal_mask` | pupil to pupil | pupil, focal-plane mask, Lyot-plane pupil | the focal mask is present |
-| `lyot_stop` | pupil | Lyot-stop amplitude transmission | the Lyot stop is present |
-| `si_wfe` | pupil | instrument (SI) support times its OPD phasor, after the Lyot stop | the SI OPD is present |
-| `science_focal` | focal | MFT to `detector_npix * oversample` samples per side | always |
+| Stage | Plane | What it applies |
+|-------|-------|-----------------|
+| `ote_opd` | pupil | fixed telescope (OTE) OPD, before the mask |
+| `inversion` | pupil | reflection in y (`CoordinateInversion`) |
+| `focal_mask` | pupil to pupil | focal-plane mask, sampled again at every wavelength |
+| `lyot_stop` | pupil | Lyot stop, as an outline that can be moved |
+| `si_support` | pupil | support of the instrument (SI) surface |
+| `si_opd` | pupil | instrument (SI) OPD, after the Lyot stop |
+| `si_modes` | pupil | changes of that OPD, as named modes |
 
-The presence of an array in the inputs is the stage toggle: a stage is applied when
-the inputs carry its array and skipped when they do not. To drop a stage, build the
-inputs without its array (`dataclasses.replace(inputs, focal_mask=None)`).
+The presence of an array in the inputs is the stage toggle. To drop a stage, build
+the inputs without its array (`dataclasses.replace(inputs, focal_mask=None)`).
 
 The OTE OPD acts before the focal mask and the SI wavefront error after the
 Lyot stop. They are separate optics: folding them into one entrance screen
 changes the coronagraphic image, because the occulter redistributes only the
-light that reaches the mask plane with the OTE error. Every stage can be
-tapped by name in `OpticalPath.propagate`, and the `mask_plane` method of the
-`focal_mask` stage forms the field just after the mask from the `inversion`
-tap.
+light that reaches the mask plane with the OTE error.
 
 Requires a user-supplied NIRCam prescription bundle.
 
 ```python notest
-import json
-from pathlib import Path
-
 import jax
-from dataclasses import replace
 
 jax.config.update("jax_enable_x64", True)
 
-from instrumentarium import NIRCamInputs, build_nircam
-from physicaloptix.sources import integrate_detector_pixels
+import jax.numpy as jnp
+from instrumentarium import NIRCamInputs
+from instrumentarium.nircam_optics import nircam_optics
+from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band
 
-bundle = Path("path/to/bundle")
-resolved = json.loads((bundle / "manifest.json").read_text())["configuration"]
-inputs = NIRCamInputs.from_bundle(bundle)
-path, field = build_nircam(
-    inputs,
-    resolved["wavelength_nm"],
-    resolved["pixelscale_arcsec"],
-    detector_npix=resolved["fov_pixels"],
-    oversample=resolved["detector_oversample"],
-    source_position_arcsec=(1.0, 0.5),
+inputs = NIRCamInputs.from_bundle("path/to/bundle")
+square_pixels = ((0.062424185, 0.0), (0.0, 0.062424185))
+# The wavelength of the bundle's instrument path has to lie in the band.
+optic = nircam_optics(
+    inputs, Band(3000.0, 3700.0), square_pixels, si_tilt_reference_nm=None
 )
-out, _ = path.propagate(field)
-energy = replace(out.intensity().integrated(), quantity="stellar_flux_fraction")
-pixels = integrate_detector_pixels(energy, resolved["detector_oversample"])
+grid = PixelGrid.regular((64, 64), 0.0312, "arcsec")
+images = optic.columns(jnp.array([1.0, 0.5]), None, jnp.array([3350.0]), grid)
 ```
 
 ## NIRCam frames and their noise
@@ -335,11 +322,10 @@ conjugation-invariant and are used as given.
 
 ## Normalization
 
-The source field is scaled so the field just after the entrance pupil carries
-unit energy, the normalization STPSF applies with `normalize='first'`. No
-later renormalization happens, so `out.intensity().integrated().data` is the
-fraction of entrance-pupil energy per output sample, and finite-field, mask
-and Lyot losses are kept.
+The light of a source into the entrance pupil is one, the normalization STPSF
+applies with `normalize='first'`. No later renormalization happens, so an image of
+`columns` is the share of that light per arcsec$^2$, and finite-field, mask and Lyot
+losses are kept.
 
 ## The focal-plane mask
 
@@ -350,25 +336,11 @@ of $J_1$, followed by rectangular override regions (the ND squares, the opaque
 holder edge and the glass edge). It is evaluated analytically at each
 wavelength.
 
-The mask stage ({class}`physicaloptix.elements.FocalPlaneMask`, generic and
-re-exported by the NIRCam module) carries the pupil field $E$ to a mask-plane window with the MFT
-pair $F$ / $B$ and returns $E + B[(M - 1) F E]$ to the Lyot plane (a Babinet
-form). The NIRCam masks are not compactly supported (the holder and glass
-edges run across any window), so the default window is the pupil raster's full
-Nyquist band, on which $B F$ is the identity and the result equals the direct
-propagation $B[M F E]$. Narrower windows (`mask_extent_lod`) are for
-convergence studies only.
-
-On the full band the window is the complete conjugate grid of the pupil raster,
-so $F$ and $B$ are zero-padded FFTs of `npup * mask_oversample` samples with
-exact phase ramps for the half-sample centering
-({class}`physicaloptix.transforms.FullBandFraunhofer`). The FFT form reproduces
-the dense MFT to roundoff and avoids its `(npup * mask_oversample, npup)` kernel
-matrices, which dominate time and memory at large `npup`. The
-{class}`~instrumentarium.MaskSampling` `mask_transform` field selects it: `"auto"` (default)
-uses the FFT on the full band and the MFT on a narrower window, `"mft"` forces the MFT,
-and `"fft"` raises where it does not apply (a narrower window, or a non-integer
-`mask_oversample`).
+The `focal_mask` stage ({class}`physicaloptix.elements.AngularMask`) samples the
+mask `mask_oversample` times per $\lambda/D$ over the whole band of the pupil
+samples, with the $\lambda/D$ of each wavelength. The NIRCam masks are not
+compactly supported (the holder and glass edges run across any window), so no
+narrower window is offered.
 
 ## The prescription bundle
 
@@ -376,11 +348,11 @@ and `"fft"` raises where it does not apply (a narrower window, or a non-integer
 
 | File | Content |
 |------|---------|
-| `manifest.json` | bundle name, each file's name and SHA-256, the analytic focal-mask record, and the band node sets |
+| `manifest.json` | bundle name, each file's name and SHA-256, and the analytic focal-mask record |
 | `pupil_amplitude.fits` | pupil amplitude transmission (required) |
 | `ote_opd.fits` | OTE OPD in meters, entrance frame |
 | `lyot_stop.fits` | Lyot-stop amplitude transmission, exit frame |
-| `si_wfe_opd.fits` | SI OPD in meters, exit frame, at header `WAVELEN`; extension `SUPPORT` holds its amplitude support; extensions `OPD_<FILTER>_N<n>` hold per-node cubes |
+| `si_wfe_opd.fits` | SI OPD in meters, exit frame, at header `WAVELEN`; extension `SUPPORT` holds its amplitude support |
 | `focal_mask.fits` | the mask as STPSF sampled it, checked against the analytic record |
 
 Pupil-grid files carry `BUNIT`, `PIXSCALE` in m/pix, `NPIX`, the optical axis
@@ -399,11 +371,6 @@ the instrument bends: give those wavelengths, such as the knots of
 {func}`~instrumentarium.nircam_response` and of the maps of `si_map`, as
 `breaks_nm` of `BandRule.from_band`.
 
-{class}`~instrumentarium.NIRCamBand` holds wavelength nodes, their relative photon
-weights and, optionally, an SI OPD per node (the SI wavefront error depends on
-wavelength). `NIRCamBand.from_bundle(path, nlambda)` reads one node set of a
-bundle, to compare with STPSF at the same wavelengths.
-
 ## Detector pixels
 
 {func}`~physicaloptix.sources.integrate_detector_pixels` integrates an
@@ -415,6 +382,7 @@ energies, whereas {func}`physicaloptix.ifs.pixel_integrate` returns the window
 mean of an intensity: on aligned windows the first is `oversample**2` times
 the second.
 
+(nircam-live-optic)=
 ## NIRCam as a live optic
 
 {func}`~instrumentarium.nircam_optics.nircam_optics` puts the same prescription into a

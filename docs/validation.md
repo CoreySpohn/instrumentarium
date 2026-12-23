@@ -4,52 +4,51 @@ The models here are checked at two levels. The synthetic suite needs no data and
 runs everywhere: closed-form statements of the prescription's transforms,
 property tests of the DM map and voltage conversion, working-precision closure
 of the public propagation paths, and the construction-time rules of the
-containers. The benchmark compares the NIRCam builder against STPSF references
+containers. The benchmark compares the NIRCam camera with STPSF references
 and needs external data. The propagation core they share is validated in
 physicaloptix.
 
 ## The NIRCam benchmark
 
-`tests/benchmark/test_nircam_stpsf.py` compares the
-[NIRCam builder](instruments.md) against STPSF 2.2.0 references for the same
-optical prescription. instrumentarium reads only the exported prescription
-bundle (pupil, OTE OPD, round-mask parameters, Lyot stop, SI wavefront error,
-band nodes and weights) and never calls STPSF; STPSF supplies the reference
-images. Two products are compared: the ideal optical `OVERSAMP` image and the
-matched `DET_SAMP` image (pixel-integrated once by a 4 x 4 block sum in both
-codes), each normalized once to unit entrance-pupil energy. Every reference
-array is checked against the SHA-256 recorded in its manifest before use.
+`tests/benchmark/test_nircam_stpsf.py` compares
+[the camera](instruments.md) (`nircam_optics`) with STPSF 2.2.0 references for the
+same optical prescription. instrumentarium reads the exported prescription bundle
+(pupil, OTE OPD, round-mask parameters, Lyot stop, SI wavefront error) and never
+calls STPSF. `tests/benchmark/make_stpsf_references.py` writes the references, from
+the bundle and STPSF's public data, and says how to run it. Two products are
+compared: the ideal optical `OVERSAMP` image and the matched `DET_SAMP` image (a
+4 x 4 block sum in both codes), each normalized once to unit entrance-pupil energy.
+Every reference array is checked against the SHA-256 recorded in its manifest
+before use.
 
 - **No-mask cases** (unocculted pupil, with and without the fixed OTE OPD, on
-  axis, off axis and at two small pointing offsets). The two codes share the
-  pupil raster, the output samples and the finite sums, so they must agree to
-  a floating-point floor of $10^{-12}$ of the unocculted peak $U$. This is a
-  transcription identity on a shared grid, not evidence about independent
-  discretizations.
-- **MASK335R cases** at 3350 nm (with and without the OTE OPD and the SI
-  wavefront error) and through the F335M band at 9 wavelength nodes. The two
-  codes differ only in how they sample the focal-plane mask; each bound is the
-  physicaloptix mask-pitch envelope plus the reference code's own mask-plane
-  sampling envelope, both measured by refining the setting. These checks are
-  regression gates whose containment holds approximately by construction (the
-  residual is the difference the bound was built from), not independent
-  evidence of agreement. Cases without their own refinement take the bound of
-  the refined case with the same leakage source (coverage by analogy).
+  axis, off axis and at two small pointing offsets, and through the F335M band).
+  The two codes share the pupil raster, the output samples and the finite sums, so
+  they must agree to a floating-point floor of $10^{-12}$ of the unocculted peak
+  $U$.
+- **MASK335R cases** at 3350 nm (with and without the OTE OPD and the SI wavefront
+  error) and through the F335M band at 9 wavelength nodes. The two codes sample the
+  focal-plane mask differently, and the camera takes the Lyot stop as the outline
+  of its raster. Each case is compared twice: with the raster as the stop, where the
+  bound is that of the mask sampling of each side (measured by refining it), and as
+  built, where the bound adds the measured effect of the outline. These checks are
+  regression gates whose containment holds by construction, not independent
+  evidence of agreement. Cases without their own refinement take the bound of the
+  refined case with the same leakage source.
 - **Negative controls.** The entrance pupil flipped top to bottom, the source
-  displaced by half an `OVERSAMP` sample and the mask attenuation applied
-  twice must each exceed the bound of their case, so the comparison can see
-  the errors it is meant to catch.
+  displaced by half an `OVERSAMP` sample and the mask attenuation applied twice
+  must each exceed the bound of their case, so the comparison can see the errors it
+  is meant to catch.
 
-The bounds are proposed from refinement studies and are not frozen; a band
-case with the OTE and SI wavefront errors is reserved and never compared
-here.
+The bounds come from refinement studies and are not frozen; a band case with the
+OTE and SI wavefront errors is reserved and never compared here.
 
 Environment variables:
 
 | Variable | Meaning |
 |----------|---------|
 | `INSTRUMENTARIUM_NIRCAM_BUNDLE` | Directory of the exported prescription bundle (contains `manifest.json`; format on the [instruments](instruments.md) page) |
-| `INSTRUMENTARIUM_NIRCAM_REFERENCE` | Directory of the STPSF references: one `<case>.fits` per monochromatic case (extensions `OVERSAMP`, `DET_SAMP`) and `band/manifest.json` with the band references |
+| `INSTRUMENTARIUM_NIRCAM_REFERENCE` | Directory of the STPSF references: `manifest.json` and one `<case>.fits` per case (extensions `OVERSAMP`, `DET_SAMP`), as `tests/benchmark/make_stpsf_references.py` writes them |
 | `INSTRUMENTARIUM_REQUIRE_REFERENCES` | `1` makes an absent bundle or reference a failure (not a skip) and makes a run in which no benchmark case executed a failure |
 
 Whenever benchmark cases are collected, the terminal summary reports how many

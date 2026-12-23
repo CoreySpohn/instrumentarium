@@ -12,20 +12,33 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.linalg
-from conftest import build_case, nircam_config
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.observation import expected
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from hwoutils.planck import planck_photon_radiance
 from hwoutils.testing import ulps
-from nircam_prescription import DIAMETER_M, NPUP, SCALE, _inputs, _lyot, _si_cube
+from nircam_prescription import (
+    CORE_SIGMA,
+    DIAMETER_M,
+    NPUP,
+    SCALE,
+    _inputs,
+    _lyot,
+    _si_cube,
+)
+from nircam_sum import image_per_arcsec2
 from optixstuff import FramePlan, Outline, Pointing, Segment
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.spectral import Band, Transmission
 from optixstuff.testing_optics import check_optics
 from physicaloptix.core import PlaneKind
-from physicaloptix.elements import ModeBasis, SampledOptic, SampledPhaseScreen
+from physicaloptix.elements import (
+    BandLimitedRoundMask,
+    ModeBasis,
+    SampledOptic,
+    SampledPhaseScreen,
+)
 from physicaloptix.elements.stop_renderer import outline_coverage
 from physicaloptix.path import reference_node_fractions
 from physicaloptix.sources import PointSource
@@ -37,6 +50,7 @@ from instrumentarium import (
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
 )
+from instrumentarium.nircam import mask_region
 from instrumentarium.nircam_frames import nircam_detector, nircam_zero_point
 from instrumentarium.nircam_optics import lyot_outline, nircam_optics
 from instrumentarium.nircam_readout import NIRCAM_MASK_BASIS_ARCSEC
@@ -106,18 +120,24 @@ def _images(optic, places, nodes, grid, wavefront=None, pose=None):
     return read(optic, places, jnp.asarray(nodes), wavefront, pose)
 
 
-@pytest.mark.medium(reason="builds the reference path at three wavelengths")
 @vv.case("airy-fraunhofer", "code-verification", basis="floating-point")
-def test_images_equal_one_path_per_wavelength():
-    """Fails if a frame, a sign, the stop or the color of a surface changes.
+def test_images_equal_one_sum_per_wavelength():
+    """Fails if a frame, a sign, the mask, the stop or the color of a surface changes.
 
-    ``build_nircam`` builds a path at one wavelength, with the mask and the lambda/D
-    scale of that wavelength, and is the path that is compared with STPSF. The star,
-    two planets and both wavefronts agree at three wavelengths to 256 ULPs of each
-    peak, and so does the light that the stop passes. The stop is the raster in both,
-    and the maps are taken without the tilt of the wedge.
+    ``nircam_sum`` writes the relay out as Fourier sums at one wavelength, with the
+    mask and the lambda/D scale of that wavelength. The mask is off the axis of the
+    pupil and has a square above it. The star, two planets and both wavefronts agree at
+    three wavelengths to 256 ULPs of each peak, and so does the light that the stop
+    passes. The stop is the raster, and the maps are taken without the tilt of the
+    wedge.
     """
-    channel = _channel()
+    center, box = (0.07, -0.05), (0.1, 0.5, 0.2, None, 0.3)
+    mask = BandLimitedRoundMask(
+        sigma_per_arcsec=CORE_SIGMA,
+        center_arcsec=center,
+        regions=(mask_region(*box),),
+    )
+    channel = dataclasses.replace(_channel(), focal_mask=mask)
     optic = nircam_optics(
         channel,
         BAND,
@@ -141,37 +161,25 @@ def test_images_equal_one_path_per_wavelength():
     nodes = (3000.0, 3300.0, 3600.0)
     images = _images(moved, AT, nodes, grid, Wavefront(optic.modes.names, ote))
     assert not np.any(images.status)
+    columns = _si_maps().reshape(len(SI_NM), -1).T
     for k, nm in enumerate(nodes):
-        surface = (
-            sum(w * m for w, m in zip(np.eye(3)[k], _si_maps(), strict=True))
-            if nm in SI_NM
-            else np.stack(
-                [np.interp(nm, SI_NM, column) for column in _si_maps().reshape(3, -1).T]
-            ).reshape(NPUP, NPUP)
-        )
-        inputs = dataclasses.replace(
-            channel,
-            ote_opd_nm=channel.ote_opd_nm + jnp.asarray(ote_nm),
-            si_opd_nm=jnp.asarray(surface + si_nm),
-            si_wavelength_nm=nm,
-        )
+        surface = np.stack([np.interp(nm, SI_NM, column) for column in columns])
         for image, place in zip(images.data, np.asarray(AT), strict=True):
-            case = nircam_config(
+            target = image_per_arcsec2(
+                np.asarray(channel.pupil_amplitude),
+                DIAMETER_M,
                 nm,
-                SCALE,
-                21,
-                2,
-                source_position_arcsec=tuple(map(float, place)),
+                place,
+                SCALE / 2,
+                42,
+                ote_opd_nm=np.asarray(channel.ote_opd_nm) + ote_nm,
+                mask_sigma_per_arcsec=CORE_SIGMA,
+                mask_center_arcsec=center,
+                mask_regions=(box,),
                 mask_oversample=2,
-                ote_opd=True,
-                focal_mask=True,
-                lyot_stop=True,
-                si_wfe=True,
-            )
-            path, field = build_case(case, inputs)
-            out, _ = path.propagate(field)
-            target = np.asarray(out.intensity().integrated().data) / grid.cell_area(
-                "grid"
+                lyot=np.asarray(channel.lyot_amplitude),
+                support=np.asarray(channel.si_support),
+                si_opd_nm=surface.reshape(NPUP, NPUP) + si_nm,
             )
             atol = float(ulps(256, target.max()))
             np.testing.assert_allclose(image[k], target, rtol=0, atol=atol)
