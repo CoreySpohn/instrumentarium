@@ -32,8 +32,9 @@ def _wss(function, aperture="NRCA3_FP1"):
     )
 
 
-def _camera(function):
-    return fits.HDUList([fits.PrimaryHDU(_map(512, function))])
+def _camera(function, unit="micron"):
+    header = fits.Header({} if unit is None else dict(BUNIT=unit))
+    return fits.HDUList([fits.PrimaryHDU(_map(512, function), header)])
 
 
 def _field_table(defocus):
@@ -82,7 +83,7 @@ def test_the_wavefront_of_a_date():
         return 0.05 * x + 0.02 * y + 1.0
 
     def camera(x, y):
-        return 3e-8 * x
+        return 0.03 * x
 
     defocus = (40.0, 70.0)
     out = _read(_wss(telescope), _camera(camera), _field_table(defocus))
@@ -95,12 +96,14 @@ def test_the_wavefront_of_a_date():
         for sign, a, b in zip((1, -1), SCIENCE, SENSING, strict=True)
     )
     moved = (defocus[0] * step_x + defocus[1] * step_y) * np.sqrt(3) * (2 * rho**2 - 1)
-    path_nm = -1e9 * (telescope(xx, yy) * 1e-6 - camera(xx, yy)) - moved
+    path_nm = -1e3 * (telescope(xx, yy) - camera(xx, yy)) - moved
     inside = rho < 0.95
     np.testing.assert_allclose(out.opd_nm[inside], path_nm[inside], atol=0.05)
     assert (out.date_obs, out.aperture) == ("2030-01-02T03:04:05", "NRCA3_FP1")
     with pytest.raises(ValueError, match="sensing point"):
         _read(_wss(telescope, "NRCB1_FP1"), _camera(camera), _field_table(defocus))
+    with pytest.raises(ValueError, match="unit None"):
+        _read(_wss(telescope), _camera(camera, None), _field_table(defocus))
 
 
 def test_the_response_is_the_line_through_the_product_of_the_tables():
