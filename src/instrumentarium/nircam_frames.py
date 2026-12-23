@@ -479,9 +479,10 @@ class SlopeNoise(eqx.Module):
             # One set of offsets stands for the average of those of all integrations.
             shared = 1 / len(self.pieces)
             widths = self.offsets_e_per_s * time_s
-            # Any weights that give a slope overlap with the even ones by the square of
-            # the even ones. What a pixel takes up beyond that is its own.
-            own = detector.recorded(spread) / self.read_factors[-1, 0]
+            # An offset is a rate that lasts an integration, so any weights on its
+            # groups take it up alike. A pixel that lost integrations averages fewer
+            # of them than the whole frame does.
+            own = detector.recorded(jnp.sum(planes**2, axis=0))
             after = after + (own - shared) * jnp.sum(widths**2)
             scaled = (widths * jnp.sqrt(shared))[:, None]
             offsets = ReadOffsets(
