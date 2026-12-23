@@ -37,6 +37,7 @@ from instrumentarium import (
 from instrumentarium.nircam_frames import nircam_detector
 from instrumentarium.nircam_observation import nircam_zero_point
 from instrumentarium.nircam_optics import nircam_optics
+from instrumentarium.nircam_readout import NIRCAM_MASK_BASIS_ARCSEC
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
 
@@ -703,3 +704,30 @@ def test_the_tilt_of_the_wedge_has_no_default():
     for build in (nircam_optics, nircam_instrument):
         parameter = inspect.signature(build).parameters["si_tilt_reference_nm"]
         assert parameter.default is inspect.Parameter.empty
+
+
+@pytest.mark.parametrize("aperture", sorted(NIRCAM_MASK_BASIS_ARCSEC))
+def test_the_pupil_is_turned_like_the_rows_of_slanted_pixels(aperture):
+    """Fails if the pupil follows the first axis of the published pixels.
+
+    The SIAF gives the ideal y axis of each aperture along the second pixel axis, so
+    pixels in that frame have no turn at all, and a rolled frame has the roll.
+    """
+    basis = np.asarray(NIRCAM_MASK_BASIS_ARCSEC[aperture])
+    fine = basis * SCALE / 2 / basis[1, 1]  # the same shape, sampled finely enough
+    assert basis[0, 1] == 0 and basis[1, 0] != 0
+    for roll in (0.0, 0.3):
+        c, s = np.cos(roll), np.sin(roll)
+        turned = np.array([[c, -s], [s, c]]) @ fine
+        optic = nircam_optics(
+            _channel(),
+            BAND,
+            turned,
+            si_map=(SI_NM, _si_maps()),
+            si_tilt_reference_nm=None,
+            mask_oversample=2,
+        )
+        np.testing.assert_allclose(optic.clock_rad, roll, rtol=0, atol=1e-12)
+        seen = PixelGrid((5, 5), 2.0, 2.0, tuple(map(tuple, turned.tolist())), "arcsec")
+        image = optic.columns(jnp.zeros(2), None, [BAND.low_nm], seen)
+        assert np.isfinite(image.data).all()

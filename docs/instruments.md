@@ -279,6 +279,9 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 
 ## Frames and the y inversion
 
+- On slanted pixels the maps are turned by the angle of the second pixel axis
+  from +y, not of the first: the SIAF gives the ideal y axis of an aperture along the
+  rows (V3IdlYAngle equals V3SciYAngle) and slants the columns.
 - The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,
   rows are y).
 - The `inversion` stage reflects the field in y, as STPSF does after the
