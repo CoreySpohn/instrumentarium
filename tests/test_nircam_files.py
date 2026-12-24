@@ -12,18 +12,17 @@ from instrumentarium.nircam_files import (
     read_wss_wavefront,
 )
 
-# The files of 2022-07-28 and 30: 256 cells over 6.559 m, lit from column 9 to column
-# 245, and so with their middle in cell 127. The camera's map has it in side / 2.
-CELL_M = 6.559348 / 256
+WIDTH_M = 6.603464
+# The files of 2022-07-28 and 30 are lit from column 9 to column 245 of 256, and so have
+# their middle in cell 127. The camera's map has it in side / 2.
 LIT_COLUMNS = slice(9, 246)
-FIELD_DIAMETER_M = 6.603464
 SENSING = (69.555354, -515.813010)  # NRCA3_FP1
 SCIENCE = (107.370063, -405.069029)  # NRCA5_MASK335R
 N, PIXEL_M = 64, 6.6 / 64
 
 
 def _map(side, function, middle):
-    x = (np.arange(side) - middle) * CELL_M * 256 / side
+    x = (np.arange(side) - middle) * WIDTH_M / side
     return function(*np.meshgrid(x, x))
 
 
@@ -94,7 +93,7 @@ def test_the_wavefront_of_a_date():
     out = _read(_wss(telescope), _camera(camera), _field_table(defocus))
     x = (np.arange(N) - (N - 1) / 2) * PIXEL_M
     xx, yy = np.meshgrid(x, x)
-    rho = np.hypot(xx, yy) / (FIELD_DIAMETER_M / 2)
+    rho = np.hypot(xx, yy) / (WIDTH_M / 2)
     # The angles of the two points in the range of the table, v3 turned over.
     step_x, step_y = (
         sign * (a - b) / 600

@@ -34,16 +34,13 @@ __all__ = [
     "read_wss_wavefront",
 ]
 
-# The unit disk of the terms that depend on the field, the circle around the primary
-# mirror (JWST_CIRCUMSCRIBED_DIAMETER of STPSF).
-_FIELD_DIAMETER_M = 6.603464
-# The width of the square that the maps of the telescope team cover. The header of the
-# STPSF pupil calls it the flattened diameter, and a cell of 256 is then 25.62 mm. That
-# of the two sensing maps of 2022-07-28 and 30 was measured too, on the STPSF pupil: the
-# 22 pieces between gaps and spiders give 25.60 +- 0.02 mm along the columns and
-# 25.55 +- 0.03 along the rows, and all lit cells together 25.63 and 25.58. The circle
-# above would give 25.79 mm.
-_MAP_WIDTH_M = 6.559348
+# The width of the square that the maps cover, the circle around the primary mirror
+# (JWST_CIRCUMSCRIBED_DIAMETER of STPSF). Two measurements of it differ by 0.7 percent,
+# 22 mm at the edge of the mirror. The segments of the sensing maps lie on those of the
+# STPSF pupil if the square is 6.55 m wide. Eight frames of a star behind MASK335R want
+# 6.60 m, by 1,500 in log density, and so does a mirror of segments of 1.32 m. So it may
+# be that pupil that is drawn too small.
+_MAP_WIDTH_M = 6.603464
 # (V2, V3) in arcsec of the field points that sense the wavefront, V2Ref and V3Ref of
 # the SIAF (PRDOPSSOC-072).
 _SENSING_V2V3 = {
@@ -221,7 +218,7 @@ def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
     )
     data = table[2].data
     n_field = int(header["NCOEFFIE"])
-    rho = np.hypot(xx_m, yy_m) / (_FIELD_DIAMETER_M / 2)
+    rho = np.hypot(xx_m, yy_m) / (_MAP_WIDTH_M / 2)
     theta = np.arctan2(yy_m, xx_m)
     total = np.zeros_like(rho)
     for z in range(3, int(header["NCOEFWF"])):
