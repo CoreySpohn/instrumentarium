@@ -35,11 +35,7 @@ __all__ = [
 ]
 
 # The width of the square that the maps cover, the circle around the primary mirror
-# (JWST_CIRCUMSCRIBED_DIAMETER of STPSF). Two measurements of it differ by 0.7 percent,
-# 22 mm at the edge of the mirror. The segments of the sensing maps lie on those of the
-# STPSF pupil if the square is 6.55 m wide. Eight frames of a star behind MASK335R want
-# 6.60 m, by 1,500 in log density, and so does a mirror of segments of 1.32 m. So it may
-# be that pupil that is drawn too small.
+# (JWST_CIRCUMSCRIBED_DIAMETER of STPSF).
 _MAP_WIDTH_M = 6.603464
 # (V2, V3) in arcsec of the field points that sense the wavefront, V2Ref and V3Ref of
 # the SIAF (PRDOPSSOC-072).
