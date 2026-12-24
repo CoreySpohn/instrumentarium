@@ -99,7 +99,7 @@ def test_masks_on_matching_fft_grid():
     y, x = np.indices((n, n))
     field = (x + 1j * y) / n
     spot = (x == 3) & (y == 5)
-    hlc = np.where(spot, 0.2j, 1.0)
+    hlc = np.where(spot, 0.2j, 0.8 + 0.1j)
     spc = np.where(x < y, 1.0, 0.5)
     arrays = {"field": field, "hlc": hlc, "spot": spot, "spc": spc}
     model = RomanFull(arrays, plan.program, n, LAM, diameter, dx)

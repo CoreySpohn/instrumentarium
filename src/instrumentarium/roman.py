@@ -152,8 +152,8 @@ def dm_surface(
     )
     fine = fftconvolve(fine, influence, mode="same")
 
-    xdim = min(int(np.round(np.sqrt(2) * nx_grid * dx_inf / grid_dx_m)), grid_npix)
-    ydim = min(int(np.round(np.sqrt(2) * ny_grid * dx_inf / grid_dx_m)), grid_npix)
+    # The actuator center may be traced and arbitrarily far off axis.
+    xdim = ydim = grid_npix
     grid_dx_m = like(grid_dx_m, strokes)
     pitch_m = like(pitch_m, strokes)
     dx_inf = like(dx_inf, strokes)
@@ -172,11 +172,10 @@ def dm_surface(
     # projections of the unit square's edges through the rotation (x, y rows)
     m00, m01 = cb * cg, -cb * sg
     m10, m11 = ca * sg + sa * sb * cg, ca * cg - sa * sb * sg
-    dx_dxs, dy_dxs = m00, m01
-    dx_dys, dy_dys = m10, m11
-    det = dx_dxs * dy_dys
-    xs = (x / dx_dxs - y * dx_dys / det) / (1 - dy_dxs * dx_dys / det)
-    ys = (y / dy_dys - x * dy_dxs / det) / (1 - dx_dys * dy_dxs / det)
+    # The prescription acts on row vectors: +x rotates toward -y.
+    det = m00 * m11 - m01 * m10
+    xs = (m11 * x - m10 * y) / det
+    ys = (m00 * y - m01 * x) / det
     xdm = (xs + xc * pitch_m) / dx_inf + off
     ydm = (ys + yc * pitch_m) / dx_inf + off
     xdm, ydm = jnp.broadcast_arrays(xdm, ydm)
@@ -184,16 +183,14 @@ def dm_surface(
         fine, [ydm, xdm], order=3, mode="constant", cval=jnp.zeros((), dtype=fine.dtype)
     )
 
-    y0, x0 = grid_npix // 2 - ydim // 2, grid_npix // 2 - xdim // 2
-    out = jnp.zeros((grid_npix, grid_npix), dtype=strokes.dtype)
-    return out.at[y0 : y0 + ydim, x0 : x0 + xdim].set(values)
+    return values
 
 
 def _check_increasing(name, values):
     if not is_concrete(values):
         return
     v = np.asarray(values)
-    if v.ndim != 1 or not v.size or not np.all(np.diff(v) > 0):
+    if v.ndim != 1 or not v.size or not np.all(v[1:] > v[:-1]):
         raise ValueError(f"{name} must be a strictly increasing 1-D array")
 
 
@@ -641,9 +638,7 @@ class RomanCompact(eqx.Module):
         hlc = self.kind == "hlc"
         if hlc:
             clear = fpm[0, 0]
-            field = Field(field.data * clear, field.grid, field.plane)
-            region = jnp.real(fpm) != jnp.real(clear)
-            fpm = jnp.where(region, fpm - 1.0, jnp.zeros((), dtype=fpm.dtype))
+            fpm = fpm - clear
 
         forward = Fraunhofer(field.grid, focal, on_undersampled="record")
         at_mask = forward.forward(field)
@@ -651,7 +646,7 @@ class RomanCompact(eqx.Module):
         masked = Field(at_mask.data * fpm[::-1, ::-1], focal, PlaneKind.FOCAL)
         if hlc:
             correction = forward.backward(masked)
-            return Field(field.data + correction.data, field.grid, field.plane)
+            return Field(clear * field.data + correction.data, field.grid, field.plane)
 
         grid = self._pupil_grid(int(self.pupil_diam_pix))
         return Fraunhofer(grid, focal, on_undersampled="record").backward(masked)

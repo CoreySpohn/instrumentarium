@@ -224,13 +224,13 @@ def test_hlc_patterned_complex_mask_matches_the_prescription_babinet_form():
     clear = 0.95 * np.exp(0.1j)
     fpm = np.full((m, m), clear, dtype=complex)
     spot = (np.hypot(x - 1, y + 2) < 6) | ((x > 4) & (np.abs(y) < 2))
+    fpm[1, 1] = clear + 0.05j
     fpm[spot] = 0.2 * np.exp(0.7j + 0.05j * x[spot])
     model = _clear_model(kind="hlc", fpm=fpm, fpm_sampling_lod=dout, n_big=N_SMALL)
     stages = model.propagate(825.0, 0.4, -0.3, output_dim=65)
-    field = np.asarray(stages["back_to_dm1"]) * clear
+    field = np.asarray(stages["back_to_dm1"])
     at_mask = _mft2(field, dout, D_PIX, m, +1)
-    region = np.real(fpm) != np.real(clear)
-    corrected = field + _mft2(at_mask * region * (fpm - 1.0), dout, D_PIX, N_SMALL, -1)
+    corrected = clear * field + _mft2(at_mask * (fpm - clear), dout, D_PIX, N_SMALL, -1)
     np.testing.assert_allclose(
         stages["fpm"],
         at_mask,
@@ -526,6 +526,24 @@ def test_dm_z_tilt_is_a_left_handed_rotation_about_the_axis():
     cx, cy = _centroid_xy(_dm(_poke(3, 7), tilt_deg=(0.0, 0.0, 90.0)))
     assert cx == pytest.approx(-5.0, abs=0.05)
     assert cy == pytest.approx(-35.0, abs=0.05)
+
+
+def test_rotated_rectangular_mirror_keeps_its_last_actuator():
+    """A quarter turn puts the last column 34 samples above the optical axis."""
+    strokes = np.zeros((3, 35))
+    strokes[1, 34] = 1.0
+    surface = dm_surface(
+        strokes,
+        np.ones((1, 1)),
+        influence_dx_m=1.0,
+        influence_pitch_m=1.0,
+        pitch_m=1.0,
+        center_act=(0, 1),
+        grid_npix=72,
+        grid_dx_m=1.0,
+        tilt_deg=(0.0, 0.0, 90.0),
+    )
+    assert surface[2, 36] == pytest.approx(1.0, abs=float(ulps(64, 1.0)))
 
 
 def test_dm_is_jittable_and_differentiable_in_the_strokes_and_tilts():

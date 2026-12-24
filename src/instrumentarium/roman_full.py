@@ -126,7 +126,7 @@ def compile_train(steps, *, lam_m, n, beam_diameter_m, pupil_diam_pix):
             beam, ops, _ = plan_propagate(beam, dz, to_plane=bool(to_plane))
             base = str(name).strip() or "unnamed"
             key, k = base, 1
-            while key in taps:
+            while key == "end" or key in taps:
                 k += 1
                 key = f"{base}#{k}"
             taps.append(key)
@@ -240,8 +240,8 @@ class RomanFull(eqx.Module):
         _, fpm_key, mask_key, sampling = ins
         fpm = self.arrays[fpm_key]
         incident = pupil * fpm[0, 0]
-        wf = mft2(incident, sampling, self.pupil_diam_pix, fpm.shape[0], -1)
-        wf = wf * (self.arrays[mask_key] * (fpm - 1))
+        wf = mft2(pupil, sampling, self.pupil_diam_pix, fpm.shape[0], -1)
+        wf = wf * (self.arrays[mask_key] * (fpm - fpm[0, 0]))
         return incident + mft2(wf, sampling, self.pupil_diam_pix, self.n, +1)
 
     def _spc_fpm(self, pupil, ins):
@@ -284,7 +284,7 @@ def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):
     """Detector-frame image field from the last-plane field.
 
     Applies the prescription's phase term for a pupil not at the lens front focus
-    (``defocus_c`` in meters), the CGI detector orientation (left-right flip, three
+    (``defocus_c`` in inverse meters), the CGI orientation (left-right flip, three
     quarter turns, a one-pixel roll), and either a crop to ``output_dim`` or a
     damped-sinc zoom by ``mag`` that conserves amplitude.
 
@@ -292,7 +292,7 @@ def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):
         field: Centered field at the last plane.
         dx_m: Its sample spacing.
         lam_m: Wavelength.
-        defocus_c: Coefficient of the residual quadratic phase.
+        defocus_c: Inverse radius of curvature [1/m], zero at focus.
         output_dim: Output size.
         mag: Zoom factor (input spacing over output spacing), or ``None`` to crop.
 
