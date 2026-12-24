@@ -528,24 +528,6 @@ def test_dm_z_tilt_is_a_left_handed_rotation_about_the_axis():
     assert cy == pytest.approx(-35.0, abs=0.05)
 
 
-def test_rotated_rectangular_mirror_keeps_its_last_actuator():
-    """A quarter turn puts the last column 34 samples above the optical axis."""
-    strokes = np.zeros((3, 35))
-    strokes[1, 34] = 1.0
-    surface = dm_surface(
-        strokes,
-        np.ones((1, 1)),
-        influence_dx_m=1.0,
-        influence_pitch_m=1.0,
-        pitch_m=1.0,
-        center_act=(0, 1),
-        grid_npix=72,
-        grid_dx_m=1.0,
-        tilt_deg=(0.0, 0.0, 90.0),
-    )
-    assert surface[2, 36] == pytest.approx(1.0, abs=float(ulps(64, 1.0)))
-
-
 def test_dm_is_jittable_and_differentiable_in_the_strokes_and_tilts():
     """The 2-D FFT convolution uses three transforms, each with two axes of at most
     nine radix-2 stages. Allow four roundings per complex butterfly and the

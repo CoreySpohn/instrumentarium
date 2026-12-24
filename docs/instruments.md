@@ -505,7 +505,8 @@ real mask directly between a forward and a backward matrix Fourier transform,
 returning onto a grid `pupil_diam_pix` samples wide. A hybrid-Lyot design
 (`kind="hlc"`) applies its complex mask in Babinet form: the field times the
 mask's clear transmission, plus the backward transform of the forward field
-times the mask minus one over the patterned region.
+times the mask minus that transmission. The prescription subtracts one instead,
+which is the same for its masks, whose clear transmission is one.
 
 ### Conventions
 

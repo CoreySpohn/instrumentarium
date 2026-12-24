@@ -152,8 +152,8 @@ def dm_surface(
     )
     fine = fftconvolve(fine, influence, mode="same")
 
-    # The actuator center may be traced and arbitrarily far off axis.
-    xdim = ydim = grid_npix
+    xdim = min(int(np.round(np.sqrt(2) * nx_grid * dx_inf / grid_dx_m)), grid_npix)
+    ydim = min(int(np.round(np.sqrt(2) * ny_grid * dx_inf / grid_dx_m)), grid_npix)
     grid_dx_m = like(grid_dx_m, strokes)
     pitch_m = like(pitch_m, strokes)
     dx_inf = like(dx_inf, strokes)
@@ -172,10 +172,11 @@ def dm_surface(
     # projections of the unit square's edges through the rotation (x, y rows)
     m00, m01 = cb * cg, -cb * sg
     m10, m11 = ca * sg + sa * sb * cg, ca * cg - sa * sb * sg
-    # The prescription acts on row vectors: +x rotates toward -y.
-    det = m00 * m11 - m01 * m10
-    xs = (m11 * x - m10 * y) / det
-    ys = (m00 * y - m01 * x) / det
+    dx_dxs, dy_dxs = m00, m01
+    dx_dys, dy_dys = m10, m11
+    det = dx_dxs * dy_dys
+    xs = (x / dx_dxs - y * dx_dys / det) / (1 - dy_dxs * dx_dys / det)
+    ys = (y / dy_dys - x * dy_dxs / det) / (1 - dx_dys * dy_dxs / det)
     xdm = (xs + xc * pitch_m) / dx_inf + off
     ydm = (ys + yc * pitch_m) / dx_inf + off
     xdm, ydm = jnp.broadcast_arrays(xdm, ydm)
@@ -183,7 +184,9 @@ def dm_surface(
         fine, [ydm, xdm], order=3, mode="constant", cval=jnp.zeros((), dtype=fine.dtype)
     )
 
-    return values
+    y0, x0 = grid_npix // 2 - ydim // 2, grid_npix // 2 - xdim // 2
+    out = jnp.zeros((grid_npix, grid_npix), dtype=strokes.dtype)
+    return out.at[y0 : y0 + ydim, x0 : x0 + xdim].set(values)
 
 
 def _check_increasing(name, values):
