@@ -192,6 +192,7 @@ def nircam_detector(
     shape: tuple[int, int] | None = None,
     oversample: int = 1,
     max_diffusion_sigma_um: float | None = None,
+    full_well_e: ArrayLike | None = None,
 ) -> IntegratingDetector:
     """Build the detector whose reading is the mean of a frame.
 
@@ -228,6 +229,10 @@ def nircam_detector(
             may try. It sets how much light around the window is computed, so a
             larger one costs a larger array. None allows half more than the width
             of the calibration.
+        full_well_e: For simulated frames, the electrons that a pixel holds in one
+            ramp, such as ``NIRCAM_FULL_WELL_E["long"]``: a pixel that fills up
+            before the last read is then unknown. Leave it None for frames of the
+            pipeline, which leaves out the full groups of a ramp and keeps the rest.
 
     Returns:
         The detector. The instruments of all filters on this array name it.
@@ -263,6 +268,7 @@ def nircam_detector(
         read_time_s=subarray.frame_time_s,
         flat=flat,
         flat_support=support,
+        full_well_e=full_well_e,
     )
     return IntegratingDetector(
         hardware,
@@ -682,6 +688,11 @@ def read_nircam_frame(
     calibration_of_noise, scale = _read_noise_choice(noise_calibration)
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
+    if detector.hardware.full_well_e is not None:
+        raise ValueError(
+            "the pipeline has left out the groups of a ramp that were full, and a "
+            "detector with full_well_e would drop the whole pixel: build it without"
+        )
     if int(header["VPARITY"]) != -1:
         raise ValueError("the camera needs an image with north up and east left")
     if pointing_offset_mas is None:

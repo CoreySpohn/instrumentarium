@@ -38,7 +38,7 @@ from instrumentarium.nircam_frames import (
     open_nircam_file,
     read_nircam_frame,
 )
-from instrumentarium.nircam_readout import ReadOffsetRms
+from instrumentarium.nircam_readout import NIRCAM_FULL_WELL_E, ReadOffsetRms
 
 DECISIONS = {
     cell: register(f"slope scatter {cell}", tails=2, level=1e-4 / len(SLOPE_CELLS))
@@ -841,6 +841,8 @@ def test_factors_of_an_unbroken_ramp(pattern):
 def test_refusals():
     """Fails if a frame that does not fit its header or detector gives numbers."""
     detector, bare = detector_of(), detector_of(flat=None)
+    # It would throw away the pixels whose full groups the pipeline left out.
+    fills = detector_of(full_well_e=NIRCAM_FULL_WELL_E["long"])
     planes = one_file(flag_map())
     offsets = offsets_calibration()
     fewer = dataclasses.replace(offsets, n_groups=5)
@@ -855,6 +857,7 @@ def test_refusals():
     cases = [
         ("TGROUP is", planes, detector, {"TGROUP": 9.0}, {}),
         ("one group", planes, detector, {"NGROUPS": 1}, {}),
+        ("build it without", planes, fills, {}, {}),
         ("rateints or calints", averaged, detector, {}, {}),
         ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),

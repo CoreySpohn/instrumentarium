@@ -8,6 +8,7 @@ from chargedup import RampReadout
 
 __all__ = [
     "NIRCAM_FILTER_SHIFTS_PX",
+    "NIRCAM_FULL_WELL_E",
     "NIRCAM_MASK_BASIS_ARCSEC",
     "NIRCAM_MASK_CRPIX",
     "NIRCAM_READ_PATTERNS",
@@ -74,6 +75,15 @@ one. The table ``filter_shifts_jarron`` of spaceKLIP
 (https://github.com/spacetelescope/spaceKLIP), which adds it to the reference position
 of the SIAF in ``update_nircam_centers``. It is the only source, and nothing confirms
 its sign or its values. ``nircam_frames.nircam_filter_pose`` makes a pose of it."""
+
+
+NIRCAM_FULL_WELL_E = {"short": 105_750.0, "long": 83_300.0}
+"""Electrons that a pixel holds in one ramp, by channel: the "well capacity
+(saturation level with superbias subtracted)" in Table 1 of the page *NIRCam Detector
+Performance* of the JWST documentation
+(https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-detector-overview/nircam-detector-performance),
+which gives +-2,264 and +-1,200 electrons with them. The page does not say where the
+record stops being linear, which is earlier."""
 
 
 @dataclass(frozen=True)

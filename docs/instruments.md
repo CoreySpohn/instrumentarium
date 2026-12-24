@@ -236,6 +236,14 @@ the same in all integrations of a pixel, so one integration that kept its groups
 pieces of the others. That needs a file with one plane per integration (`rateints` or
 `calints`). A file that holds their average is refused.
 
+**A pixel that fills up** loses the groups after that to the pipeline, and keeps the slope of
+those before it. So the detector of a file has no `full_well_e`, which would throw the whole
+pixel away, and `read_nircam_frame` refuses one that has. Simulated frames have nothing that
+leaves groups out. Give their detector `full_well_e=NIRCAM_FULL_WELL_E["long"]` of
+`nircam_readout`, 83,300 electrons in the long channel and 105,750 in the short one
+([detector performance](https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-instrumentation/nircam-detector-overview/nircam-detector-performance)),
+and a pixel that a ramp fills is unknown.
+
 A pixel that lost groups in every integration, such as one that saturates, needs
 `read_noise_dn`: the read noise reference file that the header names in R_READNO. Without it
 its pieces are a guess, and the pixel is marked `SUSPECT`. So is one whose two variances fit
