@@ -37,11 +37,12 @@ __all__ = [
 # The unit disk of the terms that depend on the field, the circle around the primary
 # mirror (JWST_CIRCUMSCRIBED_DIAMETER of STPSF).
 _FIELD_DIAMETER_M = 6.603464
-# The width of the square that the maps of the telescope team cover, in the unit of the
-# STPSF pupil: the header of that pupil calls it the flattened diameter. It is measured
-# too. The 22 pieces between the gaps and the spiders of the two sensing maps of
-# 2022-07-28 and 30 lie on those of the STPSF pupil if a cell is 25.61 +- 0.01 mm wide,
-# and this width over 256 is 25.62 mm. That of the circle above would be 25.79 mm.
+# The width of the square that the maps of the telescope team cover. The header of the
+# STPSF pupil calls it the flattened diameter, and a cell of 256 is then 25.62 mm. That
+# of the two sensing maps of 2022-07-28 and 30 was measured too, on the STPSF pupil: the
+# 22 pieces between gaps and spiders give 25.60 +- 0.02 mm along the columns and
+# 25.55 +- 0.03 along the rows, and all lit cells together 25.63 and 25.58. The circle
+# above would give 25.79 mm.
 _MAP_WIDTH_M = 6.559348
 # (V2, V3) in arcsec of the field points that sense the wavefront, V2Ref and V3Ref of
 # the SIAF (PRDOPSSOC-072).
@@ -57,8 +58,8 @@ def _measured_middle(side):
     """Return the row and column of ``RESULT_PHASE`` on the axis of the telescope.
 
     It is cell 127 of 256, counted from 0, and not the middle of the array. The lit
-    cells of both maps are the same left to right about 127.0, and they lie on the STPSF
-    pupil if its middle is at 127.03 +- 0.03 on both axes. A file that was mirrored has
+    cells of both maps are the same left to right about 127.0, and lie best on the STPSF
+    pupil with its middle at row 127.06 and column 127.01. A file that was mirrored has
     it at cell 128.
     """
     return side / 2 - 1
