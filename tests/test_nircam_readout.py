@@ -219,6 +219,22 @@ def test_uneven_noise_and_unequal_column_counts():
     assert _median_variance(50 + 50 / 3, 100) == pytest.approx(np.pi * 1.5**2 / 200)
 
 
+def test_white_noise_alone_has_no_level():
+    """The mean of the estimate is zero if the noise of the pixels is taken off once.
+
+    The noise puts pi / (2 * 192) = 8.2e-3 into the mean of 12 x 16 pixels. That
+    law is for long lines, and 2e-3 of it is left here.
+    """
+    noise = np.random.default_rng(0).normal(size=(3000, 12, 16))
+    rows = np.median(noise, axis=2)
+    columns = np.median(noise - rows[..., None], axis=1)
+    errors = [np.full(n, _median_variance(m, m)) for n, m in ((12, 16), (16, 12))]
+    levels = [
+        _line_variances(r, c, *errors)[1][3] for r, c in zip(rows, columns, strict=True)
+    ]
+    assert abs(np.mean(levels)) < 4e-3
+
+
 def test_missing_lines_preserve_parity():
     """Fails if source pixels enter medians or an empty column shifts parity."""
     exposure = _synthetic(1)[0]

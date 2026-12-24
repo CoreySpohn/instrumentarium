@@ -257,13 +257,6 @@ def nircam_response(
             do not go from edge to edge of the band.
     """
     knots = np.asarray(knots_nm, dtype=np.float64)
-    if (
-        knots.ndim != 1
-        or knots.size < 2
-        or not np.isfinite(knots).all()
-        or not np.all(np.diff(knots) > 0)
-    ):
-        raise ValueError("knots must be finite and increasing")
     if not tables:
         raise ValueError("a response needs a table")
     if (knots[0], knots[-1]) != (band.low_nm, band.high_nm):
@@ -271,12 +264,7 @@ def nircam_response(
     read = {}
     for name, (wavelengths, values) in tables.items():
         w, v = (np.asarray(a, dtype=np.float64) for a in (wavelengths, values))
-        if (
-            not np.isfinite(w).all()
-            or np.any(np.diff(w) <= 0)
-            or w[0] > knots[0]
-            or w[-1] < knots[-1]
-        ):
+        if not np.all(np.diff(w) > 0) or w[0] > knots[0] or w[-1] < knots[-1]:
             raise ValueError(f"{name} has to increase and cover {knots[[0, -1]]} nm")
         read[name] = (w, v)
     grid = np.unique(np.concatenate([w for w, _ in read.values()] + [knots]))

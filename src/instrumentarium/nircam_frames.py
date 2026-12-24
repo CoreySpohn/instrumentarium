@@ -248,8 +248,6 @@ def nircam_detector(
     if flat is not None:
         flat = np.asarray(flat, dtype=np.float64)
         support = np.isfinite(flat) & (flat > 0)
-        if not support.any():
-            raise ValueError("flat needs at least one finite positive sample")
         mean = flat[support].mean()
         flat = np.where(support, flat, 1.0) / mean
         gain = gain * mean / _relative_area(basis, calibration)

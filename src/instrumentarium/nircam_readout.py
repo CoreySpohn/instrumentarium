@@ -334,10 +334,11 @@ def _line_variances(rows, columns, row_error, column_error):
     )
     # The row medians hold what the whole frame shares: the level, the mean of the
     # column offsets and the mean of the row offsets and of their noise. The square of
-    # their mean, without what the last two put there, is that of the level.
+    # their mean, without what the last two put there, is that of the level. The noise
+    # of the columns is that of the same pixels and does not count again.
     common = rows[row_use].mean() + sum(means) / 2
     spread = rows[row_use].var(ddof=1) / row_use.sum()
-    spread += amplitude_error
+    spread += sum(col_var / g.sum() for g in groups) / 4
     level = common**2 - spread
     alternating = amplitude**2 - amplitude_error
     return (amplitude, common), (row_var, col_var, alternating, level)
