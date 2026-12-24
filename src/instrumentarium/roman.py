@@ -578,9 +578,9 @@ class RomanCompact(eqx.Module):
     def _dm(self, field, surface_m, wl, wfe_m=None):
         data = field.data
         if surface_m is not None:
-            data = data * opd_phasor(2 * m2nm * surface_m, wl)
+            data = data * opd_phasor(2 * m2nm * surface_m, like(wl, data))
         if wfe_m is not None:
-            data = data * opd_phasor(m2nm * wfe_m, wl)
+            data = data * opd_phasor(m2nm * wfe_m, like(wl, data))
         return Field(data=data, grid=field.grid, plane=field.plane)
 
     @staticmethod

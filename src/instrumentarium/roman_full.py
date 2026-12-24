@@ -204,7 +204,7 @@ class RomanFull(eqx.Module):
                 a = a * shift_center(self.arrays[ins[1]])
             elif kind == "wavefront":
                 opd = shift_center(like(self.arrays[ins[1]], a))
-                a = a * opd_phasor(m2nm * opd, m2nm * self.lam_m)
+                a = a * opd_phasor(m2nm * opd, like(m2nm * self.lam_m, a))
             elif kind == "normalize":
                 a = a / jnp.sqrt(jnp.sum(jnp.abs(a) ** 2))
             elif kind == "dm":
@@ -235,7 +235,7 @@ class RomanFull(eqx.Module):
             flip_lr=g["flip_lr"],
         )
         opd_nm = 2 * m2nm * shift_center(surface)
-        return a * opd_phasor(opd_nm, m2nm * self.lam_m)
+        return a * opd_phasor(opd_nm, like(m2nm * self.lam_m, a))
 
     def _hlc_fpm(self, pupil, ins):
         """Apply the Babinet correction between centered pupil fields."""
