@@ -64,13 +64,15 @@ def _measured_middle(side):
     return side / 2 - 1
 
 
-def _camera_middle(side):
-    """Return the row and column of the target phase map on the axis of the telescope.
+def _camera_middle(side, aperture):
+    """Return the row and column of a target phase map on the axis of the telescope.
 
-    It is pixel 512 of 1024: the map was made from one of 256 with a pixel at every
-    fourth, and there its disk is the same on all sides about cell 128, to 0.01 of one.
+    The two files were made from 256 cells in two ways. In that of NRCA3_FP1 every
+    fourth pixel is a cell, and its disk is the same on all sides about pixel 512 of
+    1024, to 0.04 of one. That of NRCA1_FP6 has the first and last cells at the ends,
+    and its disk lies about 511.5, the middle of the array.
     """
-    return side / 2
+    return side / 2 if aperture == "NRCA3_FP1" else (side - 1) / 2
 
 
 class WssWavefront(NamedTuple):
@@ -119,13 +121,17 @@ def read_wss_wavefront(
     Raises:
         ValueError: The sensing point of the file is not one of the two that are
             known, the lit cells of the map lie elsewhere than in the files that are
-            known, as in one that was mirrored, the camera's map does not state a known
-            unit, or the field table has a basis that is not read here.
+            known, as in one that was mirrored, the camera's map is that of another
+            point or does not state a known unit, or the field table has a basis that is
+            not read here.
     """
     primary = wss[0].header
     aperture = str(primary["APERNAME"])
     if aperture not in _SENSING_V2V3:
         raise ValueError(f"unknown sensing point {aperture!r}")
+    seen_at = camera_at_sensing[0].header.get("APERNAME", aperture)
+    if seen_at != aperture:
+        raise ValueError(f"the camera's error is that at {seen_at}, not at {aperture}")
     unit = camera_at_sensing[0].header.get("BUNIT")
     if unit not in _METERS_PER:
         raise ValueError(f"the map of the camera's error has the unit {unit!r}")
@@ -136,7 +142,9 @@ def read_wss_wavefront(
     middle = _measured_middle(len(result))
     _require_place(result != 0, middle)
     measured = _sample(_filled(result), x, middle) * 1e-6
-    camera = _sample(camera, x, _camera_middle(len(camera))) * _METERS_PER[unit]
+    camera = (
+        _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
+    )
     field = _field_term_m(field_table, v2v3_arcsec, xx, yy) - _field_term_m(
         field_table, _SENSING_V2V3[aperture], xx, yy
     )

@@ -109,6 +109,10 @@ def test_the_wavefront_of_a_date():
         _read(_wss(telescope, "NRCB1_FP1"), _camera(camera), _field_table(defocus))
     with pytest.raises(ValueError, match="unit None"):
         _read(_wss(telescope), _camera(camera, None), _field_table(defocus))
+    other = _camera(camera)
+    other[0].header["APERNAME"] = "NRCA1_FP6"
+    with pytest.raises(ValueError, match="not at NRCA3_FP1"):
+        _read(_wss(telescope), other, _field_table(defocus))
     mirrored = _wss(telescope)
     mirrored["RESULT_PHASE"].data = mirrored["RESULT_PHASE"].data[:, ::-1]
     with pytest.raises(ValueError, match="10 to 246"):
