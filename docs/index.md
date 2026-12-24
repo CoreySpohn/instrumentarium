@@ -17,10 +17,7 @@ share.
 The example builds a NIRCam optic and a Roman compact model from small
 synthetic arrays; a real run reads the prescription bundle with
 `NIRCamInputs.from_bundle` and the Roman arrays from the public prescription.
-Both models propagate natively. The last lines wrap a complete entrance-to-Lyot
-path with {meth}`physicaloptix.PathCoronagraph.from_path` and install it in an
-optixstuff `Observatory`: with no declared pupil identifier the pupil match is
-reported as unverified.
+Both models propagate natively.
 
 ```python
 import jax
@@ -31,13 +28,9 @@ import jax.numpy as jnp
 import numpy as np
 from instrumentarium import NIRCamInputs, RomanCompact
 from instrumentarium.nircam_optics import nircam_optics
-from optixstuff import IdealDetector, Instrument, Observatory, SimplePupil, Telescope
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band
-from physicaloptix import PathCoronagraph
-from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import BandLimitedRoundMask, SampledOptic
-from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.elements import BandLimitedRoundMask
 
 # A NIRCam optic from synthetic arrays (the real prescription is a bundle).
 npup = 32
@@ -81,35 +74,10 @@ roman = RomanCompact(
 )
 stages = roman.propagate(825.0, 0.0, 0.0, output_dim=33)
 print(sorted(stages))
-
-pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=np.pi * 9.0)
-grid = PixelGrid.pupil(16)
-stop = SampledOptic(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
-field = Field(jnp.ones(grid.shape, dtype=complex), grid, PlaneKind.PUPIL)
-coronagraph = PathCoronagraph.from_path(
-    OpticalPath((Stage("stop", stop),)),
-    field,
-    pupil=pupil,
-    reference_wavelength_nm=600.0,
-    max_separation_lod=2.5,
-    pixel_scale_lod=0.25,
-)
-observatory = Observatory(
-    Telescope(pupil),
-    (
-        Instrument(
-            "imager",
-            coronagraph=coronagraph,
-            detector=IdealDetector(pixel_scale_arcsec=0.01, shape=(8, 8)),
-        ),
-    ),
-)
-print(observatory.select("imager").pupil_match)
 ```
 
-`PathCoronagraph.from_path` needs a core path that ends in the Lyot pupil plane, and
-the NIRCam and Roman models are not of that kind. A camera of optixstuff reads the
-NIRCam optic directly, as described on the [instruments](instruments.md) page.
+A camera of optixstuff reads the NIRCam optic directly, as described on the
+[instruments](instruments.md) page.
 
 ```{toctree}
 :maxdepth: 1

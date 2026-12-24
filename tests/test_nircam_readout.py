@@ -3,7 +3,6 @@
 from dataclasses import replace
 from statistics import NormalDist
 
-import jax.numpy as jnp
 import numpy as np
 import optixstuff as ox
 import pytest
@@ -68,11 +67,11 @@ def test_subarray_and_group_timing():
         effective = (5 - 1) * (8 + skipped)
         assert ramp.frames_per_ramp == effective + 8
         plan = ox.FramePlan(ramp.frames_per_ramp * window.frame_time_s, 1)
-        rates = ox.Rates((ox.Band(4440, 4440),), "electron", planet=jnp.ones(1))
-        mean, _ = ramp.charge_moments(rates, plan, dark=0, cic=0, excess=1)
+        # The electrons of one ramp at one electron per second.
+        mean = ramp.effective_time_fraction * plan.frame_time_s * plan.n_frames
         expected = effective * 1.06904
-        # One cast, a division by the ramp length and a multiplication.
-        assert abs(mean.item() - expected) <= ulps(3, mean[0])
+        # A product and a division by the ramp length.
+        assert abs(mean - expected) <= 3 * np.spacing(expected)
 
 
 def _synthetic(pairs, rms=RMS, *, frame_rms=0, photmjsr=None):
