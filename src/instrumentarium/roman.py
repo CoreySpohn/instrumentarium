@@ -25,12 +25,21 @@ Conventions:
       180 degrees; for odd mask arrays this is exact.
 """
 
+from functools import partial
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import two_pi
-from hwoutils.leaves import as_float_leaf, canonical, is_concrete
+from hwoutils.constants import m2nm, nm2m, two_pi
+from hwoutils.interpolation import interp_linear
+from hwoutils.leaves import (
+    as_float_leaf,
+    as_leaf,
+    canonical,
+    optional,
+    require_increasing,
+)
 from hwoutils.map_coordinates import map_coordinates
 from hwoutils.precision import like, precision_of
 from jax.scipy.signal import fftconvolve
@@ -38,7 +47,7 @@ from jaxtyping import Array
 from optixstuff.grids import Frame, PixelGrid
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.core.grid import grid_axis
-from physicaloptix.elements import array_leaf, optional_float_leaf, optional_leaf
+from physicaloptix.phasors import opd_phasor
 from physicaloptix.proper import proper_trim
 from physicaloptix.transforms import Fraunhofer, Fresnel
 
@@ -189,77 +198,6 @@ def dm_surface(
     return out.at[y0 : y0 + ydim, x0 : x0 + xdim].set(values)
 
 
-def _check_increasing(name, values):
-    if not is_concrete(values):
-        return
-    v = np.asarray(values)
-    if v.ndim != 1 or not v.size or not np.all(v[1:] > v[:-1]):
-        raise ValueError(f"{name} must be a strictly increasing 1-D array")
-
-
-def _voltage_array(values, ref):
-    """Keep a host coordinate on the host, or a traced coordinate on device."""
-    if any(isinstance(x, jax.Array) for x in jax.tree.leaves(values)):
-        return like(values, ref)
-    return np.asarray(values)
-
-
-def _search_voltage(values, ref, *, upper):
-    """Round a host search key outward and retain its residual for interpolation."""
-    if isinstance(values, jax.Array):
-        return values, values, jnp.zeros_like(values)
-    rounded = values.astype(ref.dtype)
-    direction = np.inf if upper else -np.inf
-    adjust = values > rounded if upper else values < rounded
-    keys = np.nextafter(
-        rounded, ref.dtype.type(direction), out=rounded.copy(), where=adjust
-    )
-    residual = np.subtract(
-        values, rounded, out=np.zeros_like(rounded), where=np.isfinite(values)
-    )
-    return like(keys, ref), like(rounded, ref), like(residual, ref)
-
-
-def _interpolate_calibration(volts, ref, nodes, table):
-    """Interpolate stroke or coupling channels with local voltage differences."""
-    if len(nodes) == 1:
-        return table[0]
-
-    q, axis = _voltage_array(volts, ref), _voltage_array(nodes, ref)
-    if isinstance(q, np.ndarray) and isinstance(axis, np.ndarray):
-        left = np.clip(np.searchsorted(axis, q, side="right") - 1, 0, len(nodes) - 2)
-        fraction = like((q - axis[left]) / np.diff(axis)[left], ref)
-        below, above = q < axis[0], q > axis[-1]
-    else:
-        # At most one side is host data. Rounding its knots upward (or its
-        # queries downward) preserves the interval chosen by a device query.
-        query_key, q_high, q_tail = _search_voltage(q, ref, upper=False)
-        axis_key, axis_high, axis_tail = _search_voltage(axis, ref, upper=True)
-        left = jnp.clip(
-            jnp.searchsorted(axis_key, query_key, side="right") - 1, 0, len(nodes) - 2
-        )
-        offset = (q_high - axis_high[left]) + (q_tail - axis_tail[left])
-        width = np.diff(axis) if isinstance(axis, np.ndarray) else jnp.diff(axis)
-        fraction = offset / like(width, ref)[left]
-        below = (q_high - axis_high[0]) + (q_tail - axis_tail[0]) < 0
-        above = (q_high - axis_high[-1]) + (q_tail - axis_tail[-1]) > 0
-    y, x = jnp.indices(ref.shape, dtype=jnp.int32)
-    shape = ref.shape + (1,) * (table.ndim - 3)
-    # A strict clamp returns the tabulated endpoint. At the knot itself the
-    # one-sided interpolation slope remains available to differentiation.
-    fraction = jnp.where(below | above, 0, fraction).reshape(shape)
-    lower, upper = table[left, y, x], table[left + 1, y, x]
-    delta = upper - lower
-    interpolated = jnp.where(
-        fraction <= 0.5, lower + fraction * delta, upper + (fraction - 1) * delta
-    )
-    return jnp.where(
-        below.reshape(shape),
-        lower,
-        jnp.where(above.reshape(shape), upper, interpolated),
-    )
-
-
 def volts_to_stroke(volts, *, stroke_volts, stroke_table_m, coupling_volts, coupling):
     """Actuator strokes of a voltage-driven DM from its per-actuator calibration.
 
@@ -299,10 +237,10 @@ def volts_to_stroke(volts, *, stroke_volts, stroke_table_m, coupling_volts, coup
         raise ValueError(f"stroke_table_m must have shape {(n_v, ny, nx)}")
     if coupling.shape != (n_c, ny, nx, 3, 3):
         raise ValueError(f"coupling must have shape {(n_c, ny, nx, 3, 3)}")
-    _check_increasing("stroke_volts", stroke_volts)
-    _check_increasing("coupling_volts", coupling_volts)
-    stroke = _interpolate_calibration(volts, v, stroke_volts, stroke_table_m)
-    c = _interpolate_calibration(volts, v, coupling_volts, coupling)
+    require_increasing("stroke_volts", stroke_volts)
+    require_increasing("coupling_volts", coupling_volts)
+    read = partial(interp_linear, volts, axis=0, tail="clamp", pointwise=True)
+    stroke, c = read(stroke_volts, stroke_table_m), read(coupling_volts, coupling)
     c = c.at[:, :, 1, 1].set(1.0)
     padded = jnp.zeros((ny + 2, nx + 2), dtype=v.dtype)
     for j in range(3):
@@ -417,11 +355,33 @@ def dm_median_volts(volts, *, volt_quantum, live):
     return _live_median(quantized, live)
 
 
-def _roman_tilt(n, pupil_diam_pix, px, py):
-    """Separable column and row tilts about the integer pupil origin."""
-    u = (jnp.arange(n, dtype=px.dtype) - n // 2) / pupil_diam_pix
-    col = jnp.exp(1j * two_pi * px * u)
-    row = jnp.exp(1j * two_pi * py * u)
+def source_tilt(n, pupil_diam_pix, source_x_lod, source_y_lod, lam0_m, lam_m):
+    """Entrance tilt for a source offset in lambda0/D.
+
+    As in the prescription, ``source_x_lod`` tilts rows and ``source_y_lod``
+    columns; the detector orientation of :func:`detector_image` puts ``x`` on
+    output columns. Offsets may be traced.
+
+    Args:
+        n: Pupil grid size in samples.
+        pupil_diam_pix: Pupil diameter in samples.
+        source_x_lod: Source offset along x in lambda0/D, where lambda0 is the design
+            wavelength.
+        source_y_lod: Source offset along y in lambda0/D.
+        lam0_m: Design wavelength in meters that defines the offset unit.
+        lam_m: Wavelength in meters of the field being tilted.
+
+    Returns:
+        Complex tilt phasor of shape (n, n) to multiply into the entrance field.
+    """
+    geometry = (source_x_lod, source_y_lod, lam0_m, lam_m, pupil_diam_pix)
+    pupil_diam_pix = like(pupil_diam_pix, geometry)
+    lam0_m, lam_m = like(lam0_m, pupil_diam_pix), like(lam_m, pupil_diam_pix)
+    u = (jnp.arange(n, dtype=pupil_diam_pix.dtype) - n // 2) / pupil_diam_pix
+    col, row = (
+        jnp.exp(1j * two_pi * (like(lod, u) * lam0_m / lam_m) * u)
+        for lod in (source_y_lod, source_x_lod)
+    )
     return row[:, None] * col[None, :]
 
 
@@ -456,10 +416,10 @@ class RomanCompact(eqx.Module):
             conventions as dm1_wfe_m.
     """
 
-    pupil: Array = eqx.field(converter=array_leaf)
-    lyot: Array = eqx.field(converter=array_leaf)
-    pupil_mask: Array | None = eqx.field(converter=optional_leaf)
-    fpm: Array | None = eqx.field(converter=optional_leaf)
+    pupil: Array = eqx.field(converter=as_leaf)
+    lyot: Array = eqx.field(converter=as_leaf)
+    pupil_mask: Array | None = eqx.field(converter=optional(as_leaf))
+    fpm: Array | None = eqx.field(converter=optional(as_leaf))
     kind: str = eqx.field(static=True)
     n_small: int = eqx.field(static=True)
     n_big: int = eqx.field(static=True)
@@ -470,10 +430,14 @@ class RomanCompact(eqx.Module):
     primary_diameter_m: float = eqx.field(converter=float, static=True, default=2.4)
     beam_diameter_m: float = eqx.field(converter=float, static=True, default=0.0463)
     dm_separation_m: float = eqx.field(converter=float, static=True, default=1.0)
-    dm1_surface_m: Array | None = eqx.field(default=None, converter=optional_float_leaf)
-    dm2_surface_m: Array | None = eqx.field(default=None, converter=optional_float_leaf)
-    dm1_wfe_m: Array | None = eqx.field(default=None, converter=optional_float_leaf)
-    dm2_wfe_m: Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    dm1_surface_m: Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf)
+    )
+    dm2_surface_m: Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf)
+    )
+    dm1_wfe_m: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    dm2_wfe_m: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
 
     def __check_init__(self):
         """Validate grid shapes and the mask kind."""
@@ -553,10 +517,13 @@ class RomanCompact(eqx.Module):
             grid=field.grid,
             plane=field.plane,
         )
-        scale = self.lam0_nm / wl
-        px = like(source_y_lod, field.data) * scale
-        py = like(source_x_lod, field.data) * scale
-        tilt = _roman_tilt(self.n_small, self.pupil_diam_pix, px, py)
+        tilt = source_tilt(
+            self.n_small,
+            self.pupil_diam_pix,
+            *(like(lod, field.data) for lod in (source_x_lod, source_y_lod)),
+            self.lam0_nm * nm2m,
+            wl * nm2m,
+        )
         field = Field(field.data * tilt, field.grid, field.plane)
         stages["entrance"] = field.data * dx
         field = self._dm(field, self.dm1_surface_m, wl, self.dm1_wfe_m)
@@ -611,11 +578,9 @@ class RomanCompact(eqx.Module):
     def _dm(self, field, surface_m, wl, wfe_m=None):
         data = field.data
         if surface_m is not None:
-            data = data * jnp.exp(
-                2j * jnp.pi * 2.0 * jnp.asarray(surface_m) / (wl * 1e-9)
-            )
+            data = data * opd_phasor(2 * m2nm * surface_m, wl)
         if wfe_m is not None:
-            data = data * jnp.exp(2j * jnp.pi * jnp.asarray(wfe_m) / (wl * 1e-9))
+            data = data * opd_phasor(m2nm * wfe_m, wl)
         return Field(data=data, grid=field.grid, plane=field.plane)
 
     @staticmethod
