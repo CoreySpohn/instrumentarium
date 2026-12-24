@@ -524,7 +524,8 @@ def test_the_common_camera_reads_it():
     times the calibrated area and the share of light that the optic puts on the charge
     grid, summed over samples of half a pixel. What diffuses over the edge of the grid
     is a share of 1e-4. A pose of one pixel moves the star by one column, and a pointing
-    of one pixel makes another image of it.
+    of one pixel makes another image of it. The star is drawn as one point: one of 5 mas
+    is refused, and so is a fit of the diameter.
     """
     detector = nircam_detector(
         NRCALONG_F444W_MASK335R_HEADER,
@@ -560,7 +561,7 @@ def test_the_common_camera_reads_it():
     # One column of pixels in arcsec; it leans, because a pixel is no square.
     column = np.array(detector.grid.basis)[:, 0]
 
-    def look(offset=(0.0, 0.0), shift=(0.0, 0.0)):
+    def look(offset=(0.0, 0.0), shift=(0.0, 0.0), scene=scene):
         instrument = Instrument(optic, "long wave", rule, gain, Pose(list(shift)))
         observatory = Observatory(
             Telescope(25.4), {"long wave": detector}, {"F335M": instrument}
@@ -591,6 +592,17 @@ def test_the_common_camera_reads_it():
         shifted[:, 1:], star[:, :-1], rtol=0, atol=1e-8 * star.max()
     )
     assert np.abs(pointed - shifted).max() > star.max()
+
+    def leak(diameter_arcsec):
+        star = FlatStar(flux, diameter_arcsec)
+        wide = eqx.tree_at(lambda s: s.star, scene, star)
+        return look(scene=wide).data[0].sum()
+
+    np.testing.assert_allclose(leak(1e-3), star.sum(), rtol=1e-12)
+    with pytest.raises(RuntimeError, match="up to 1 mas"):
+        leak(5e-3)
+    with pytest.raises(ValueError, match="as one point"):
+        jax.grad(leak)(1e-3)
 
 
 @vv.seam("instrumentarium", "coronagraphoto")
