@@ -498,6 +498,7 @@ class NIRCamInputs(eqx.Module):
             # STPSF focal masks place the axis on the integer center sample.
             center_y, center_x = get_center(data.shape) if pupil else (npix / 2,) * 2
             checks = {
+                "NPIX": (header.get("NPIX"), npix),
                 "CONTENT": (header.get("CONTENT"), content),
                 "BUNIT": (header.get("BUNIT"), bunit),
                 "PIXUNIT": (header.get("PIXUNIT"), "m/pix" if pupil else "arcsec/pix"),
@@ -675,9 +676,9 @@ def _read_focal_mask(read, entry):
         "focal_mask", content="amplitude_transmission", bunit="", pupil=False
     )
     for card, value in (("SIGMA", mask.sigma_per_arcsec), ("J1ZERO2", mask.clip)):
-        if card in header and float(header[card]) != value:
+        if card not in header or float(header[card]) != value:
             raise ValueError(
-                f"focal_mask header {card} = {header[card]} does not match the "
+                f"focal_mask header {card} = {header.get(card)} does not match the "
                 f"analytic record {value}"
             )
     step = float(header["PIXSCALE"])

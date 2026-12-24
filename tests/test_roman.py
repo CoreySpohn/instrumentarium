@@ -224,13 +224,13 @@ def test_hlc_patterned_complex_mask_matches_the_prescription_babinet_form():
     clear = 0.95 * np.exp(0.1j)
     fpm = np.full((m, m), clear, dtype=complex)
     spot = (np.hypot(x - 1, y + 2) < 6) | ((x > 4) & (np.abs(y) < 2))
+    fpm[1, 1] = clear + 0.05j
     fpm[spot] = 0.2 * np.exp(0.7j + 0.05j * x[spot])
     model = _clear_model(kind="hlc", fpm=fpm, fpm_sampling_lod=dout, n_big=N_SMALL)
     stages = model.propagate(825.0, 0.4, -0.3, output_dim=65)
-    field = np.asarray(stages["back_to_dm1"]) * clear
+    field = np.asarray(stages["back_to_dm1"])
     at_mask = _mft2(field, dout, D_PIX, m, +1)
-    region = np.real(fpm) != np.real(clear)
-    corrected = field + _mft2(at_mask * region * (fpm - 1.0), dout, D_PIX, N_SMALL, -1)
+    corrected = clear * field + _mft2(at_mask * (fpm - clear), dout, D_PIX, N_SMALL, -1)
     np.testing.assert_allclose(
         stages["fpm"],
         at_mask,

@@ -747,6 +747,9 @@ def read_nircam_frame(
     words = np.where(whole, 0, GROUPS_LEFT_OUT) | np.where(doubtful, SUSPECT, 0)
     words = np.where(recorded, words, REJECTED)
     flat_error = _flat_error(planes, good)
+    if flat_error is not None:
+        words = np.where(np.isfinite(flat_error), words, REJECTED)
+        flat_error = np.nan_to_num(flat_error)
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
     noise = SlopeNoise(
         pieces=jnp.asarray(_cut(pieces, detector)),
@@ -850,7 +853,8 @@ def _flat_error(planes, good):
     ratio = np.sqrt(np.where(known, var_flat, 0.0)) / np.abs(
         np.where(known, slope, 1.0)
     )
-    return np.sum(ratio, axis=0) / np.maximum(known.sum(axis=0), 1)
+    count = known.sum(axis=0)
+    return np.where(count > 0, ratio.sum(axis=0) / np.maximum(count, 1), np.nan)
 
 
 def _flat_gain(detector, calibration):
@@ -860,7 +864,7 @@ def _flat_gain(detector, calibration):
 
 
 def _has_any(dq, names):
-    mask = sum(1 << NIRCAM_FLAGS[name] for name in names)
+    mask = sum(1 << bit for bit in {NIRCAM_FLAGS[name] for name in names})
     return (dq.astype(np.int64) & mask) != 0
 
 

@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from physicaloptix.elements.modes import zernike_basis
@@ -295,6 +295,7 @@ class LagModelRecord(eqx.Module):
                 raise ValueError("tau_days is only valid in lag mode")
             return self.bracket_nm2
         tau = self.tau_days if tau_days is None else tau_days
+        require_range("tau_days", tau, 0.0)
         return jnp.maximum(self.a_b + self.c_b * tau - self.r_b, 0.0)
 
     def fourier_gain_nm(self, tau_days=None):
@@ -311,7 +312,7 @@ class LagModelRecord(eqx.Module):
             ValueError: An explicit lag was supplied in bracket mode.
         """
         power = self.random_power_nm2(tau_days)
-        positive = power > 0
+        positive = ~(power <= 0)
         safe = jnp.where(positive, power, 1.0)
         return jnp.where(positive, jnp.sqrt(safe), 0.0)
 

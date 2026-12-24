@@ -132,6 +132,11 @@ def test_the_response_is_the_line_through_the_product_of_the_tables():
     np.testing.assert_allclose(
         response(at), 0.4 * (0.9 - 1e-4 * (at - 3000)), rtol=2e-3
     )
+    falling, _ = nircam_response(
+        {"filter": ([3000.0, 3350.0, 3700.0], [1.0, 0.0, 0.0])}, band, [3000.0, 3700.0]
+    )
+    # The free endpoint minimizes (x-1)^2 + (x/2)^2.
+    np.testing.assert_allclose(falling.transmission, [0.8, 0.0])
     with pytest.raises(ValueError, match="cover"):
         nircam_response({"short": (w[w > 3100], w[w > 3100])}, band, [3000.0, 3700.0])
     with pytest.raises(ValueError, match="edges"):

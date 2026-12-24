@@ -17,6 +17,7 @@ from instrumentarium import (
     estimate_read_offsets,
     ramp_readout,
 )
+from instrumentarium.nircam_readout import _line_variances, _median_variance
 
 DECISIONS = {
     cell: register(f"readout {cell}", tails=2, level=1e-4 / len(READOUT_CELLS))
@@ -209,6 +210,31 @@ def test_exposure_units():
             )
 
 
+def test_uneven_noise_and_unequal_column_counts():
+    """A pure alternating pattern has no common level, even with a column missing."""
+    zero = np.zeros(3)
+    (_, level), _ = _line_variances(zero, np.array([2.0, -2.0, 2.0]), zero, zero)
+    assert level == 0
+    # Equal groups with widths one and three have harmonic mean width 1.5.
+    assert _median_variance(50 + 50 / 3, 100) == pytest.approx(np.pi * 1.5**2 / 200)
+
+
+def test_white_noise_alone_has_no_level():
+    """The mean of the estimate is zero if the noise of the pixels is taken off once.
+
+    The noise puts pi / (2 * 192) = 8.2e-3 into the mean of 12 x 16 pixels. That
+    law is for long lines, and 2e-3 of it is left here.
+    """
+    noise = np.random.default_rng(0).normal(size=(3000, 12, 16))
+    rows = np.median(noise, axis=2)
+    columns = np.median(noise - rows[..., None], axis=1)
+    errors = [np.full(n, _median_variance(m, m)) for n, m in ((12, 16), (16, 12))]
+    levels = [
+        _line_variances(r, c, *errors)[1][3] for r, c in zip(rows, columns, strict=True)
+    ]
+    assert abs(np.mean(levels)) < 4e-3
+
+
 def test_missing_lines_preserve_parity():
     """Fails if source pixels enter medians or an empty column shifts parity."""
     exposure = _synthetic(1)[0]
@@ -219,7 +245,9 @@ def test_missing_lines_preserve_parity():
     _, diag = estimate_read_offsets([exposure], **SETTINGS)
     # A jump across the source disk must leave both offset medians unchanged.
     exposure["sci"][0, EXCLUDE] = 1e6
-    _, changed = estimate_read_offsets([exposure], **SETTINGS)
+    only_background, changed = estimate_read_offsets([exposure], **SETTINGS)
+    assert np.isnan(only_background.rnoise_scale)
+    assert np.isnan(only_background.poisson_scale)
     for name in diag:
         np.testing.assert_array_equal(diag[name], changed[name])
     assert diag["row_counts"][0, row] == diag["column_counts"][0, 0] == 0
