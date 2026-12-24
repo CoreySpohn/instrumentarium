@@ -36,14 +36,13 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import arcsec2mas, m2nm
+from hwoutils.leaves import as_float_leaf, as_leaf, optional
+from hwoutils.provenance import file_sha256
 from hwoutils.radial import get_center
 from jaxtyping import Array
 from physicaloptix.elements import (
     BandLimitedRoundMask,
     MaskRegion,
-    array_leaf,
-    optional_float_leaf,
-    optional_leaf,
 )
 
 STPSF_PHASOR = "exp(+i*2*pi*OPD/lambda)"
@@ -128,7 +127,7 @@ class _Bundle:
             raise FileNotFoundError(
                 f"bundle file {entry['file']} listed in {self.manifest_path} is missing"
             )
-        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        digest = file_sha256(file_path)
         if digest != entry.get("sha256"):
             raise ValueError(
                 f"{entry['file']}: sha256 {digest} does not match the "
@@ -351,13 +350,15 @@ class NIRCamInputs(eqx.Module):
         provenance: Where the arrays came from (file names, checksums).
     """
 
-    pupil_amplitude: Array = eqx.field(converter=array_leaf)
+    pupil_amplitude: Array = eqx.field(converter=as_leaf)
     pupil_diameter_m: float = eqx.field(static=True)
-    ote_opd_nm: Array | None = eqx.field(default=None, converter=optional_float_leaf)
+    ote_opd_nm: Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf)
+    )
     focal_mask: eqx.Module | None = None
-    lyot_amplitude: Array | None = eqx.field(default=None, converter=optional_leaf)
-    si_opd_nm: Array | None = eqx.field(default=None, converter=optional_float_leaf)
-    si_support: Array | None = eqx.field(default=None, converter=optional_leaf)
+    lyot_amplitude: Array | None = eqx.field(default=None, converter=optional(as_leaf))
+    si_opd_nm: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    si_support: Array | None = eqx.field(default=None, converter=optional(as_leaf))
     si_wavelength_nm: float | None = eqx.field(static=True, default=None)
     provenance: Mapping = eqx.field(
         static=True, default_factory=dict, converter=_Provenance

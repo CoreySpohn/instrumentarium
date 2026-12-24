@@ -20,6 +20,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 import numpy as np
+from hwoutils.constants import arcmin2arcsec, deg2arcsec, nm2m, um2m
+from hwoutils.conversions import arcsec_to_mas
 from hwoutils.map_coordinates import map_coordinates
 from numpy.typing import ArrayLike
 from optixstuff.spectral import Band, Transmission
@@ -44,8 +46,8 @@ _SENSING_V2V3 = {
     "NRCA3_FP1": (69.555354, -515.813010),
     "NRCA1_FP6": (95.449438, -503.021867),
 }
-_ARCSEC_PER = {"degrees": 3600.0, "arcmin": 60.0, "arcsec": 1.0}
-_METERS_PER = {"m": 1.0, "meter": 1.0, "um": 1e-6, "micron": 1e-6, "nm": 1e-9}
+_ARCSEC_PER = {"degrees": deg2arcsec, "arcmin": arcmin2arcsec, "arcsec": 1.0}
+_METERS_PER = {"m": 1.0, "meter": 1.0, "um": um2m, "micron": um2m, "nm": nm2m}
 
 
 def _measured_middle(side):
@@ -136,7 +138,7 @@ def read_wss_wavefront(
     camera = np.asarray(camera_at_sensing[0].data)
     middle = _measured_middle(len(result))
     _require_place(result != 0, middle)
-    measured = _sample(_filled(result), x, middle) * 1e-6
+    measured = _sample(_filled(result), x, middle) * um2m
     camera = (
         _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
     )
@@ -205,7 +207,9 @@ def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
     for value, axis, edge in zip(v2v3_arcsec, ("2", "3"), "XY", strict=True):
         angle = header[f"V{axis}SIGN"] * (value - header[f"V{axis}ORIGIN"] * unit)
         # The range of the table is in arcmin whatever the unit of its origin is.
-        low, high = (header[f"{end}{edge}FIE"] * 60.0 for end in ("MIN", "MAX"))
+        low, high = (
+            header[f"{end}{edge}FIE"] * arcmin2arcsec for end in ("MIN", "MAX")
+        )
         if not low <= angle <= high:
             raise ValueError(f"field angle {angle} outside [{low}, {high}] arcsec")
         place.append((2 * angle - low - high) / (high - low))
@@ -293,4 +297,5 @@ def nircam_dither_offset(header: Mapping[str, Any]) -> tuple[float, float]:
     Returns:
         (x, y) in mas.
     """
-    return 1e3 * float(header["XOFFSET"]), 1e3 * float(header["YOFFSET"])
+    x, y = (arcsec_to_mas(float(header[f"{axis}OFFSET"])) for axis in "XY")
+    return x, y

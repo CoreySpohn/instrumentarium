@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import m2nm
-from hwoutils.leaves import as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, optional, require_range
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from physicaloptix.elements.modes import zernike_basis
@@ -205,10 +205,6 @@ class WssWavefrontPrior(eqx.Module):
         return jnp.where(self.support, self.opd_nm, 0)
 
 
-def _optional_float(x):
-    return None if x is None else as_float_leaf(x)
-
-
 class LagModelRecord(eqx.Module):
     """WSS drift power of one epoch, per radial band.
 
@@ -235,11 +231,13 @@ class LagModelRecord(eqx.Module):
     epoch: str = eqx.field(static=True)
     band_edges: Array = eqx.field(converter=as_float_leaf)
     tau_days: float = eqx.field(static=True)
-    a_b: Array | None = eqx.field(default=None, converter=_optional_float)
-    c_b: Array | None = eqx.field(default=None, converter=_optional_float)
-    r_b: Array | None = eqx.field(default=None, converter=_optional_float)
+    a_b: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    c_b: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    r_b: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     mode: Literal["lag", "bracket"] = eqx.field(static=True, default="lag")
-    bracket_nm2: Array | None = eqx.field(default=None, converter=_optional_float)
+    bracket_nm2: Array | None = eqx.field(
+        default=None, converter=optional(as_float_leaf)
+    )
     arm: str = eqx.field(static=True, default="")
     pairs: tuple[tuple[str, str, float], ...] = eqx.field(
         static=True, default=(), converter=lambda p: tuple(tuple(q) for q in p)
@@ -267,12 +265,6 @@ class LagModelRecord(eqx.Module):
                 raise ValueError(f"mode 'bracket' needs bracket_nm2 with shape ({n},)")
             if not bool(jnp.all(self.bracket_nm2 >= 0)):
                 raise ValueError("bracket_nm2 must be non-negative")
-
-    @property
-    def band_centres(self):
-        """Geometric band centres in cycles per pupil (arithmetic for a zero edge)."""
-        lo, hi = self.band_edges[:-1], self.band_edges[1:]
-        return jnp.where(lo > 0, jnp.sqrt(lo * hi), 0.5 * hi)
 
     def random_power_nm2(self, tau_days=None):
         """Random error power per band, nm^2.

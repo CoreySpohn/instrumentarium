@@ -284,7 +284,6 @@ def test_lag_record_gain_and_roundtrip(tmp_path):
     power = np.asarray(rec.random_power_nm2())
     assert np.allclose(power, [30 + 5 - 15, 20 + 2 - 10, 0.0])
     assert np.allclose(np.asarray(rec.fourier_gain_nm(1.0)), np.sqrt([25.0, 14.0, 0.0]))
-    assert np.allclose(np.asarray(rec.band_centres), [1.0, np.sqrt(8.0), np.sqrt(32.0)])
     rec.to_json(tmp_path / "lag.json")
     back = LagModelRecord.from_json(tmp_path / "lag.json")
     assert back.epoch == rec.epoch and back.pairs == rec.pairs and back.tau_days == 0.5
