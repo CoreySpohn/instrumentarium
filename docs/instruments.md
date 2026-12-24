@@ -457,7 +457,8 @@ values of an exposure header. [A whole visit](real_visit.md) puts them together.
 | Piece | Built from |
 |-------|------------|
 | optic | {func}`~instrumentarium.nircam_optics.nircam_optics`: the prescription over a band, with the wavefronts as named modes |
-| stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy |
+| stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy; its place and the offset of its edge can be free in a fit |
+| mirror outline | optional: the segments, gaps and struts of a pupil raster as straight edges ({func}`~instrumentarium.mirror_outline`), with an offset each for gaps, struts and rim that a fit can free |
 | wavefront modes | Noll Zernike modes made tilt free under the entrance amplitude (telescope) and under the stop and SI support (instrument) |
 | detector | {func}`~instrumentarium.nircam_detector`: pixel box, charge diffusion, inter-pixel coupling from the header `ALPHA` and `BETA`, gain |
 | zero point | {func}`~instrumentarium.nircam_zero_point`: `PHOTMJSR`, `PIXAR_SR` and the gain of the header, on the infinite aperture |
