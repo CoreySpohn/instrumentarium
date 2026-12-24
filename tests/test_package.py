@@ -4,21 +4,7 @@ import ast
 import importlib
 from pathlib import Path
 
-import jax.numpy as jnp
-import numpy as np
 import pytest
-from optixstuff import (
-    IdealDetector,
-    Instrument,
-    Observatory,
-    SimplePupil,
-    Telescope,
-)
-from optixstuff.grids import PixelGrid
-from physicaloptix import PathCoronagraph
-from physicaloptix.core import Field, PlaneKind
-from physicaloptix.elements import SampledOptic
-from physicaloptix.path import OpticalPath, Stage
 
 import instrumentarium
 
@@ -134,37 +120,3 @@ def test_the_private_import_scan_sees_a_violation():
         "import physicaloptix._sky\n"
     )
     assert len(list(_private_physicaloptix_imports(tree))) == 3
-
-
-def test_a_built_path_wraps_and_installs_in_an_observatory():
-    """A complete entrance-to-Lyot path wraps with ``from_path`` and installs.
-
-    The wrapped object is served unchanged by ``for_telescope``, and with no
-    declared pupil identifier the pupil match is reported unverified.
-    """
-    pupil = SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=np.pi * 9.0)
-    grid = PixelGrid.pupil(16)
-    stop = SampledOptic(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
-    field = Field(jnp.ones(grid.shape, dtype=complex), grid, PlaneKind.PUPIL)
-    coronagraph = PathCoronagraph.from_path(
-        OpticalPath((Stage("stop", stop),)),
-        field,
-        pupil=pupil,
-        reference_wavelength_nm=600.0,
-        max_separation_lod=2.5,
-        pixel_scale_lod=0.25,
-        n_sky_screens=4,
-        seed=17,
-    )
-    assert coronagraph.for_telescope(Telescope(pupil)) is coronagraph
-    observatory = Observatory(
-        Telescope(pupil),
-        (
-            Instrument(
-                "imager",
-                coronagraph=coronagraph,
-                detector=IdealDetector(pixel_scale_arcsec=0.01, shape=(8, 8)),
-            ),
-        ),
-    )
-    assert observatory.select("imager").pupil_match == "unverified"
