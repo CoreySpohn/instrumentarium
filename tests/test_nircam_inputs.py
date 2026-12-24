@@ -4,9 +4,13 @@ The bundles are synthetic. The pupil, the stop and the surfaces are asymmetric i
 and y, so a flip, a transpose or a change of sign in the reader changes an array.
 """
 
+import dataclasses
 import hashlib
 import json
+import os
 import re
+import subprocess
+import sys
 from collections import UserDict
 from decimal import Decimal
 
@@ -17,11 +21,16 @@ import numpy as np
 import pytest
 import scipy.special
 from astropy.io import fits
+from hwoutils.files import difference, load, save
 from hwoutils.numerics import eps
 from hwoutils.testing import ulps
+from nircam_prescription import SCALE, _inputs
+from optixstuff.grids import PixelGrid
+from optixstuff.spectral import Band
 
 from instrumentarium import NIRCamInputs
 from instrumentarium.nircam import _Provenance, mask_region
+from instrumentarium.nircam_optics import nircam_optics
 
 NM_TO_M = 1e-9
 DIAMETER_M = 6.5
@@ -299,7 +308,46 @@ def _write_bundle(directory, amp, opd_m, *, opd_bunit="m", pupil_cards=()):
     return directory
 
 
+_IMAGE_OF_A_FILE = """
+import sys
+from hwoutils.files import load, save
+from instrumentarium.nircam_optics import nircam_optics
+inputs, band, basis, grid = load(sys.argv[1])
+optic = nircam_optics(inputs, band, basis, si_tilt_reference_nm=None, mask_oversample=2)
+save(sys.argv[2], (inputs, optic.columns([0.1, -0.05], None, [3300.0], grid)))
+"""
+
+
 class TestFromBundle:
+    @pytest.mark.medium(reason="starts a second interpreter")
+    def test_a_file_holds_the_inputs(self, tmp_path):
+        """Fails if the inputs cannot be written, or another process differs.
+
+        The other process has to read equal inputs, with the record of the bundle they
+        came from, and make the same image from them.
+        """
+        opd_m = _asymmetric_opd_nm(NPUP) * NM_TO_M
+        bundle = _write_bundle(tmp_path, _asymmetric_pupil(NPUP), opd_m)
+        read = NIRCamInputs.from_bundle(bundle)
+        inputs = dataclasses.replace(_inputs(), provenance=read.provenance)
+        band, basis = Band(3000.0, 3600.0), ((SCALE, 0.0), (0.0, SCALE))
+        grid = PixelGrid.regular((12, 14), SCALE / 2, "arcsec")
+        save(tmp_path / "inputs.fit", (inputs, band, basis, grid))
+        x64 = str(int(jax.config.jax_enable_x64))
+        subprocess.run(
+            [sys.executable, "-c", _IMAGE_OF_A_FILE, "inputs.fit", "image.fit"],
+            cwd=tmp_path,
+            env=os.environ | {"JAX_ENABLE_X64": x64},
+            check=True,
+        )
+        other, image = load(tmp_path / "image.fit")
+        assert difference(inputs, other) is None
+        optic = nircam_optics(
+            inputs, band, basis, si_tilt_reference_nm=None, mask_oversample=2
+        )
+        here = optic.columns([0.1, -0.05], None, [3300.0], grid)
+        assert difference(image, here) is None
+
     def test_reads_arrays_diameter_and_provenance(self, tmp_path):
         """Fails if a valid optional FITS card stops the bundle from loading.
 

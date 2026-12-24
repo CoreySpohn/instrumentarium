@@ -27,6 +27,8 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import NamedTuple
 
@@ -164,6 +166,7 @@ class _Bundle:
         return _BundleFile(entry, digest, header, data, extra)
 
 
+@dataclass(frozen=True, init=False, eq=False, repr=False)
 class _Provenance:
     """A read-only, hashable record of where an input came from.
 
@@ -190,11 +193,16 @@ class _Provenance:
         _path: Where this record sits, for the refusal messages; set by the
             enclosing record.
 
+    Attributes:
+        pairs: The frozen ``(key, value)`` pairs in key order.
+
     Raises:
         TypeError: If a key is not a ``str`` or a value is of a type the
             record does not hold; the message names the key.
         ValueError: If a float is NaN or infinite; the message names the key.
     """
+
+    pairs: tuple
 
     def __init__(self, items=(), *, _path="provenance"):
         data = dict(items)
@@ -204,20 +212,25 @@ class _Provenance:
                     f"{_path} has the key {key!r} of type {type(key).__name__}; "
                     "provenance keys are strings"
                 )
-        self._items = tuple(
-            (k, _freeze(data[k], f"{_path}[{k!r}]")) for k in sorted(data)
-        )
-        self._lookup = dict(self._items)
-        self._key = tuple((k, _canonical(v)) for k, v in self._items)
+        pairs = tuple((k, _freeze(data[k], f"{_path}[{k!r}]")) for k in sorted(data))
+        object.__setattr__(self, "pairs", pairs)
+
+    @cached_property
+    def _lookup(self):
+        return dict(self.pairs)
+
+    @cached_property
+    def _key(self):
+        return tuple((k, _canonical(v)) for k, v in self.pairs)
 
     def __getitem__(self, key):
         return self._lookup[key]
 
     def __iter__(self):
-        return (k for k, _ in self._items)
+        return (k for k, _ in self.pairs)
 
     def __len__(self):
-        return len(self._items)
+        return len(self.pairs)
 
     def __contains__(self, key):
         return key in self._lookup
@@ -252,7 +265,7 @@ class _Provenance:
             A new ``dict`` whose nested records are ``dict`` and whose tuples
             are ``list``, ready for ``json.dumps``.
         """
-        return {k: _thaw(v) for k, v in self._items}
+        return {k: _thaw(v) for k, v in self.pairs}
 
 
 _SCALAR_TYPES = (str, bool, int, type(None))
