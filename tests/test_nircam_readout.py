@@ -236,21 +236,23 @@ def test_white_noise_alone_has_no_level():
     assert abs(np.mean(levels)) < 4e-3
 
 
-def test_the_scatter_of_columns_beside_noise():
-    """Fails if the pixels that set the offset of a row pull their columns toward zero.
+@pytest.mark.parametrize(
+    ("shape", "scatter", "most"), [((128, 16), 0.03, 1.4e-4), ((24, 12), 0.0, 4e-4)]
+)
+def test_the_scatter_of_columns_beside_noise(shape, scatter, most):
+    """Fails if the noise of the pixels takes from the scatter of the columns, or adds.
 
-    Without other offsets a column varies by 0.02 beside pixels of 0.2. One pair of
-    64 x 80 pixels finds the variance to 2.8e-4, so 300 pairs find it to 1.6e-5. Taken
-    from the residuals of the rows themselves it was 1.6e-4 too low.
+    The mean of 300 pairs with pixels of 0.2 may err by four of its standard errors. In
+    the first window columns less rows that their own pixels set are 3.3e-4 too low. In
+    the second one two sets of columns that are centered as one are 4.9e-4 off.
     """
-    rng = np.random.default_rng(1)
-    shape, error = (64, 80), np.full(64, 0.04 * _median_variance(80, 80))
-    found = []
+    rng, (ny, nx) = np.random.default_rng(1), shape
+    error, found = np.full(ny, 0.04 * _median_variance(nx, nx)), []
     for _ in range(300):
-        pair = 0.2 * rng.normal(size=shape) + 0.02 * rng.normal(size=shape[1])
+        pair = 0.2 * rng.normal(size=shape) + scatter * rng.normal(size=nx)
         lines = _offsets(pair, np.ones(shape, bool))
         found.append(_line_variances(*lines, error)[1][1])
-    assert abs(np.mean(found) - 4e-4) < 6.4e-5
+    assert abs(np.mean(found) - scatter**2) < most
 
 
 def test_missing_lines_preserve_parity():

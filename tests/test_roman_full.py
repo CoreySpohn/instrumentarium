@@ -11,6 +11,7 @@ from hwoutils.testing import ulps
 from jax.test_util import check_grads
 
 from instrumentarium import roman_full
+from instrumentarium.roman import dm_surface
 from instrumentarium.roman_full import (
     POLARIZATION_PAIRS,
     RomanFull,
@@ -225,6 +226,21 @@ def test_dm_height_jacobian_matches_finite_differences():
         )
 
     h0 = jnp.asarray(np.random.default_rng(0).normal(0.0, 5e-9, (8, 8)))
+    # A mirror that stands back by s delays the light by 2 s.
+    only = compile_train(
+        [("dm", "dm1", geometry)],
+        lam_m=LAM,
+        n=N,
+        beam_diameter_m=D,
+        pupil_diam_pix=DPIX,
+    )
+    behind = RomanFull(
+        {"dm1": h0, "dm1_influence": influence}, only.program, N, LAM, DPIX, D / DPIX
+    )()["end"]
+    surface = dm_surface(
+        h0, influence, grid_npix=N, grid_dx_m=D / DPIX, **dict(geometry)
+    )
+    np.testing.assert_allclose(behind, np.exp(4j * np.pi * surface / LAM), rtol=1e-13)
     v = jnp.zeros((8, 8)).at[3, 4].set(1.0)
     _, jvp = jax.jvp(loss, (h0,), (v,))
     eps = 1e-11
