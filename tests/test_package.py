@@ -66,6 +66,7 @@ def test_public_names_are_the_instrument_exports():
         "estimate_read_offsets",
         "lyot_outline",
         "map_agreement",
+        "mirror_outline",
         "nircam_detector",
         "nircam_dither_offset",
         "nircam_filter_pose",
