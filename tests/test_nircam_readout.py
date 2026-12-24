@@ -17,7 +17,11 @@ from instrumentarium import (
     estimate_read_offsets,
     ramp_readout,
 )
-from instrumentarium.nircam_readout import _line_variances, _median_variance
+from instrumentarium.nircam_readout import (
+    _line_variances,
+    _median_variance,
+    _offsets,
+)
 
 DECISIONS = {
     cell: register(f"readout {cell}", tails=2, level=1e-4 / len(READOUT_CELLS))
@@ -213,7 +217,8 @@ def test_exposure_units():
 def test_uneven_noise_and_unequal_column_counts():
     """A pure alternating pattern has no common level, even with a column missing."""
     zero = np.zeros(3)
-    (_, level), _ = _line_variances(zero, np.array([2.0, -2.0, 2.0]), zero, zero)
+    halves = np.stack([2.0 * (-1.0) ** np.arange(7)] * 2)
+    (_, level), _ = _line_variances(zero, halves, zero)
     assert level == 0
     # Equal groups with widths one and three have harmonic mean width 1.5.
     assert _median_variance(50 + 50 / 3, 100) == pytest.approx(np.pi * 1.5**2 / 200)
@@ -226,13 +231,26 @@ def test_white_noise_alone_has_no_level():
     law is for long lines, and 2e-3 of it is left here.
     """
     noise = np.random.default_rng(0).normal(size=(3000, 12, 16))
-    rows = np.median(noise, axis=2)
-    columns = np.median(noise - rows[..., None], axis=1)
-    errors = [np.full(n, _median_variance(m, m)) for n, m in ((12, 16), (16, 12))]
-    levels = [
-        _line_variances(r, c, *errors)[1][3] for r, c in zip(rows, columns, strict=True)
-    ]
+    use, error = np.ones((12, 16), bool), np.full(12, _median_variance(16, 16))
+    levels = [_line_variances(*_offsets(d, use), error)[1][3] for d in noise]
     assert abs(np.mean(levels)) < 4e-3
+
+
+def test_the_scatter_of_columns_beside_noise():
+    """Fails if the pixels that set the offset of a row pull their columns toward zero.
+
+    Without other offsets a column varies by 0.02 beside pixels of 0.2. One pair of
+    64 x 80 pixels finds the variance to 2.8e-4, so 300 pairs find it to 1.6e-5. Taken
+    from the residuals of the rows themselves it was 1.6e-4 too low.
+    """
+    rng = np.random.default_rng(1)
+    shape, error = (64, 80), np.full(64, 0.04 * _median_variance(80, 80))
+    found = []
+    for _ in range(300):
+        pair = 0.2 * rng.normal(size=shape) + 0.02 * rng.normal(size=shape[1])
+        lines = _offsets(pair, np.ones(shape, bool))
+        found.append(_line_variances(*lines, error)[1][1])
+    assert abs(np.mean(found) - 4e-4) < 6.4e-5
 
 
 def test_missing_lines_preserve_parity():
@@ -254,8 +272,9 @@ def test_missing_lines_preserve_parity():
     assert np.isnan(diag["row"][0, row]) and np.isnan(diag["column"][0, 0])
     columns = diag["column"][0]
     # Exact contrast using original column numbers after masking column zero.
-    expected = (columns[2::2].mean() - columns[1::2].mean()) / 2
-    assert diag["alternating"][0] == expected
+    even, odd = ([columns[i::4].mean() for i in at] for at in ((4, 2), (1, 3)))
+    expected = (sum(even) - sum(odd)) / 4
+    np.testing.assert_allclose(diag["alternating"][0], expected, rtol=1e-13)
 
 
 @pytest.mark.slow(
