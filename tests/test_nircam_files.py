@@ -82,7 +82,7 @@ def _read(wss, camera, table, v2v3=SCIENCE):
 
 
 def test_the_wavefront_of_a_date():
-    """Fails if a sign, a unit, a term or the place of a map is wrong, by half a cell."""
+    """Fails if a sign, a unit or a term is wrong, or a map is half a cell off."""
 
     def telescope(x, y):
         return 0.05 * x + 0.02 * y + 1.0

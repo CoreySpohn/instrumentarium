@@ -106,7 +106,8 @@ def nircam_optics(
     ``ote_opd``     the telescope's calibrated path
     ``inversion``   the reflection in y
     ``focal_mask``  the mask, sampled again at every wavelength
-    ``lyot_stop``   the stop as an outline; ``placement.shift_m`` moves it
+    ``lyot_stop``   the stop as an outline; its ``placement`` shifts, turns,
+                    stretches and shears it
     ``si_support``  the support of the instrument's surface
     ``si_opd``      the instrument's measured path
     ``si_modes``    changes of it, as named modes ``si_z4``, ``si_z5``, ...
