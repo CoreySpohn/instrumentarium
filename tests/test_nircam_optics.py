@@ -15,6 +15,7 @@ import scipy.linalg
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.observation import expected
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from hwoutils.conversions import jy_to_photons_per_nm_per_m2
 from hwoutils.planck import planck_photon_radiance
 from hwoutils.testing import ulps
 from nircam_prescription import (
@@ -32,7 +33,7 @@ from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.spectral import Band, Transmission
 from optixstuff.testing_optics import check_optics
-from physicaloptix import remainder_bound
+from physicaloptix import remainder_bound, zernike_basis
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     BandLimitedRoundMask,
@@ -523,7 +524,8 @@ def test_the_common_camera_reads_it():
     times the calibrated area and the share of light that the optic puts on the charge
     grid, summed over samples of half a pixel. What diffuses over the edge of the grid
     is a share of 1e-4. A pose of one pixel moves the star by one column, and a pointing
-    of one pixel makes another image of it.
+    of one pixel makes another image of it. The star is drawn as one point: one of 5 mas
+    is refused, and so is a fit of the diameter.
     """
     detector = nircam_detector(
         NRCALONG_F444W_MASK335R_HEADER,
@@ -533,16 +535,12 @@ def test_the_common_camera_reads_it():
         oversample=2,
     )
     optic, rule = _optic(detector.grid.basis), BandRule.from_band(BAND, order=2)
-    passed = reference_node_fractions(
-        optic.path,
-        optic.entrance,
-        rule.nodes_nm[:1],
-        through="si_support",
-        without=("focal_mask",),
-    )
     curve = Transmission([BAND.low_nm, BAND.high_nm], [0.7, 0.4])
     gain = nircam_zero_point(
-        NRCALONG_F444W_MASK335R_HEADER, detector, curve, fraction_passed=passed[0]
+        NRCALONG_F444W_MASK335R_HEADER,
+        detector,
+        curve,
+        stop_at_calibration=optic.path.stage("lyot_stop").placement,
     )
     flux, contrast, plan = 1e4, 1e-3, FramePlan(100.0, 4)
     table = [2900.0, 3200.0, 3500.0, 3700.0], [0.0, 90.0, 180.0]
@@ -563,7 +561,7 @@ def test_the_common_camera_reads_it():
     # One column of pixels in arcsec; it leans, because a pixel is no square.
     column = np.array(detector.grid.basis)[:, 0]
 
-    def look(offset=(0.0, 0.0), shift=(0.0, 0.0)):
+    def look(offset=(0.0, 0.0), shift=(0.0, 0.0), scene=scene):
         instrument = Instrument(optic, "long wave", rule, gain, Pose(list(shift)))
         observatory = Observatory(
             Telescope(25.4), {"long wave": detector}, {"F335M": instrument}
@@ -584,7 +582,7 @@ def test_the_common_camera_reads_it():
     fine = charge.grid.refined(2)
     light = _images(optic, north[None], rule.nodes_nm, fine).data[0]
     share = light.sum(axis=(1, 2)) * fine.cell_area("grid")
-    per_node = share * gain.electrons_per_photon_m2(rule) * rule.weights_nm
+    per_node = share * gain.electrons_per_photon_m2(rule, optic) * rule.weights_nm
     electrons = float(per_node.sum()) * flux * contrast * plan.live_time_s
     np.testing.assert_allclose(planet.sum(), electrons, rtol=5e-4)
 
@@ -594,6 +592,77 @@ def test_the_common_camera_reads_it():
         shifted[:, 1:], star[:, :-1], rtol=0, atol=1e-8 * star.max()
     )
     assert np.abs(pointed - shifted).max() > star.max()
+
+    def leak(diameter_arcsec):
+        star = FlatStar(flux, diameter_arcsec)
+        wide = eqx.tree_at(lambda s: s.star, scene, star)
+        return look(scene=wide).data[0].sum()
+
+    np.testing.assert_allclose(leak(1e-3), star.sum(), rtol=1e-12)
+    with pytest.raises(RuntimeError, match="up to 1 mas"):
+        leak(5e-3)
+    with pytest.raises(ValueError, match="as one point"):
+        jax.grad(leak)(1e-3)
+
+
+@vv.seam("instrumentarium", "coronagraphoto")
+@vv.case("image-radiometry", "code-verification", basis="exact-algebra")
+def test_the_standard_star_saw_the_same_mirror():
+    """Fails if a mirror that a fit makes uneven changes the calibrated rate.
+
+    A source of 1 Jy beside the mask gives PHOTMJSR's electrons behind the stop where it
+    is drawn, however uneven the mirror is. The light is summed by hand in the pupil. A
+    stop that a fit has moved passes another share of it, and that is in the count. The
+    share as a fixed number would make this mirror 8 percent fainter.
+    """
+    detector = nircam_detector(
+        NRCALONG_F444W_MASK335R_HEADER, SUB320A335R, shape=(25, 25), oversample=2
+    )
+    even, rule = _optic(detector.grid.basis), BandRule.from_band(BAND, order=2)
+    maps = zernike_basis(even.entrance.grid, 6).B[1:]
+    tilts = ModeBasis(
+        maps, jnp.zeros(5), kind="amplitude", names=tuple(f"a{j}" for j in range(5))
+    )
+    even = dataclasses.replace(even, amplitude_modes=tilts)
+
+    def stop(optic):
+        return optic.path.stage("lyot_stop")
+
+    curve = Transmission([BAND.low_nm, BAND.high_nm], [0.7, 0.4])
+    header = NRCALONG_F444W_MASK335R_HEADER
+    gain = nircam_zero_point(
+        header, detector, curve, stop_at_calibration=stop(even).placement
+    )
+    pupil = np.asarray(even.entrance.data).real ** 2
+    support = np.asarray(_channel().si_support)
+
+    def counted(optic, gain):
+        """Electrons per second behind the stop, from the pupil itself."""
+        camera = Instrument(optic, "array", rule, gain)
+        jansky = camera.passband(detector).moments(
+            functools.partial(jy_to_photons_per_nm_per_m2, 1.0)
+        )
+        each = jansky * camera.response(Telescope(25.4), detector)
+        field = 1 + np.tensordot(optic.amplitude_modes.coeffs, maps, axes=1)
+        behind = np.asarray(stop(optic).prepare().transmission) * support * field
+        share = np.sum(pupil[::-1] * behind**2) / pupil.sum()
+        return float(rule.weights_nm @ each) * share
+
+    rate = float(gain.electrons_per_s_per_jy)
+    values = jnp.array([0.04, -0.03, 0.05, 0.02, -0.04])
+    uneven = eqx.tree_at(lambda o: o.amplitude_modes.coeffs, even, values)
+    for optic in (even, uneven):
+        np.testing.assert_allclose(counted(optic, gain), rate, rtol=1e-11)
+    fixed = dataclasses.replace(
+        gain, stop_at_calibration=even.passed_share(stop(even).placement)
+    )
+    np.testing.assert_allclose(counted(even, fixed), rate, rtol=1e-11)
+    assert abs(counted(uneven, fixed) / rate - 1) > 0.01
+    away = eqx.tree_at(_stop_shift, uneven, jnp.array([0.4, 0.0]))
+    passes = float(away.passed_share(stop(away).placement))
+    passed = float(away.passed_share(stop(even).placement))
+    np.testing.assert_allclose(counted(away, gain), rate * passes / passed, rtol=1e-11)
+    assert abs(passes / passed - 1) > 0.01
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")

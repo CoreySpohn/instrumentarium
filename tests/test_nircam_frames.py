@@ -514,13 +514,15 @@ def test_a_star_of_known_flux():
 
     curve = Transmission([3880.0, 4300.0, 5000.0], [0.4, 1.0, 0.7])
     rule = BandRule.from_band(Band(3880.0, 5000.0), curve)
-    zero_point = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=None)
+    zero_point = nircam_zero_point(
+        CALIBRATION, detector, curve, stop_at_calibration=None
+    )
     photons_per_s_m2_nm = flux_jy * 1e-26 / (6.62607015e-34 * rule.nodes_nm)
     rate = rule.weights_nm * photons_per_s_m2_nm
     rate = rate @ zero_point.electrons_per_photon_m2(rule)
     assert abs(float(rate) * TIME_S / electrons - 1) < 1e-6
     # A rate measured behind a stop that passes a quarter is four times that of no stop.
-    behind = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=0.25)
+    behind = nircam_zero_point(CALIBRATION, detector, curve, stop_at_calibration=0.25)
     np.testing.assert_allclose(
         behind.electrons_per_photon_m2(rule),
         4 * zero_point.electrons_per_photon_m2(rule),
@@ -565,7 +567,7 @@ def test_an_even_sky_is_the_reading_of_the_detector():
         detector = detector_of(flat=flat)
         cells = detector.cells()
         curve = Transmission([3880.0, 5000.0], [1.0, 1.0])
-        gain = nircam_zero_point(CALIBRATION, detector, curve, fraction_passed=None)
+        gain = nircam_zero_point(CALIBRATION, detector, curve, stop_at_calibration=None)
         sky = jnp.full(cells.shape, gain.electrons_per_s_per_jy * 1e6 * arcsec2rad**2)
         light = Image(sky, 0, cells, (), "density", 1.0)
         exposure, frame = read(planes, detector)

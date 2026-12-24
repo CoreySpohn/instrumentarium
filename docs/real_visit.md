@@ -14,7 +14,6 @@ from coronagraphoto import visit
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from optixstuff.light import BandRule
 from physicaloptix import ModeBasis
-from physicaloptix.path import reference_node_fractions
 
 import instrumentarium as nircam
 from instrumentarium.nircam_frames import (
@@ -75,14 +74,9 @@ optic = eqx.tree_at(
     is_leaf=lambda x: x is None,
 )
 rule = BandRule.from_band(band, order=3)
-passed = reference_node_fractions(
-    optic.path,
-    optic.entrance,
-    rule.nodes_nm[:1],
-    through="si_support",
-    without=("focal_mask",),
-)
-gain = nircam_zero_point(calibration, detector, response, fraction_passed=passed[0])
+# The standard star saw the same mirror, and the stop where it is drawn.
+drawn = optic.path.stage("lyot_stop").placement
+gain = nircam_zero_point(calibration, detector, response, stop_at_calibration=drawn)
 observatory = Observatory(
     Telescope(25.4),
     {"array": detector},

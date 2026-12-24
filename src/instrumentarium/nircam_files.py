@@ -47,6 +47,28 @@ _ARCSEC_PER = {"degrees": 3600.0, "arcmin": 60.0, "arcsec": 1.0}
 _METERS_PER = {"m": 1.0, "meter": 1.0, "um": 1e-6, "micron": 1e-6, "nm": 1e-9}
 
 
+def _measured_middle(side):
+    """Return the row and column of ``RESULT_PHASE`` on the axis of the telescope.
+
+    It is cell 127 of 256, counted from 0, and not the middle of the array. The lit
+    cells of both maps are the same left to right about 127.0, and lie best on the STPSF
+    pupil with its middle at row 127.06 and column 127.01. A file that was mirrored has
+    it at cell 128.
+    """
+    return side / 2 - 1
+
+
+def _camera_middle(side, aperture):
+    """Return the row and column of a target phase map on the axis of the telescope.
+
+    The two files were made from 256 cells in two ways. In that of NRCA3_FP1 every
+    fourth pixel is a cell, and its disk is the same on all sides about pixel 512 of
+    1024, to 0.04 of one. That of NRCA1_FP6 has the first and last cells at the ends,
+    and its disk lies about 511.5, the middle of the array.
+    """
+    return side / 2 if aperture == "NRCA3_FP1" else (side - 1) / 2
+
+
 class WssWavefront(NamedTuple):
     """The wavefront of the telescope at one field point, from one measurement.
 
@@ -92,33 +114,55 @@ def read_wss_wavefront(
 
     Raises:
         ValueError: The sensing point of the file is not one of the two that are
-            known, the camera's map does not state a known unit, or the field table
-            has a basis that is not read here.
+            known, the lit cells of the map lie elsewhere than in the files that are
+            known, as in one that was mirrored, the camera's map is that of another
+            point or does not state a known unit, or the field table has a basis that is
+            not read here.
     """
     primary = wss[0].header
     aperture = str(primary["APERNAME"])
     if aperture not in _SENSING_V2V3:
         raise ValueError(f"unknown sensing point {aperture!r}")
+    seen_at = camera_at_sensing[0].header.get("APERNAME", aperture)
+    if seen_at != aperture:
+        raise ValueError(f"the camera's error is that at {seen_at}, not at {aperture}")
     unit = camera_at_sensing[0].header.get("BUNIT")
     if unit not in _METERS_PER:
         raise ValueError(f"the map of the camera's error has the unit {unit!r}")
     x = (np.arange(n_pupil) - (n_pupil - 1) / 2) * pixel_m
     xx, yy = np.meshgrid(x, x)
-    measured = _sample(_filled(np.asarray(wss["RESULT_PHASE"].data)), x) * 1e-6
-    camera = _sample(np.asarray(camera_at_sensing[0].data), x) * _METERS_PER[unit]
+    result = np.asarray(wss["RESULT_PHASE"].data)
+    camera = np.asarray(camera_at_sensing[0].data)
+    middle = _measured_middle(len(result))
+    _require_place(result != 0, middle)
+    measured = _sample(_filled(result), x, middle) * 1e-6
+    camera = (
+        _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
+    )
     field = _field_term_m(field_table, v2v3_arcsec, xx, yy) - _field_term_m(
         field_table, _SENSING_V2V3[aperture], xx, yy
     )
-    lit = _sample(np.float64(np.asarray(wss["RESULT_PHASE"].data) != 0), x) > 0
+    lit = _sample(np.float64(result != 0), x, middle) > 0
     opd_m = np.where(lit, measured - camera + field, 0.0)
     opd_nm = np.asarray(_stpsf_opd_m_to_nm(opd_m))
     return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture)
 
 
-def _sample(array, x_m):
-    """Cubic interpolation of a map that covers the pupil, at ``x_m`` on both axes."""
-    side = array.shape[0]
-    at = x_m / (_MAP_WIDTH_M / side) + (side - 1) / 2
+def _require_place(lit, middle):
+    """Refuse a map whose lit columns are not the same on both sides of its middle."""
+    columns = np.flatnonzero(lit.any(axis=0))
+    if not columns.size or abs((columns[0] + columns[-1]) / 2 - middle) > 0.25:
+        found = f"{columns[0]} to {columns[-1]}" if columns.size else "none"
+        raise ValueError(
+            f"the lit columns of the measured map are {found}, and in the files that "
+            f"are known their middle is {middle:g}: this one was mirrored, cut or "
+            "sampled again, so nobody knows where it lies on the pupil"
+        )
+
+
+def _sample(array, x_m, middle):
+    """Cubic interpolation of a map at ``x_m`` from its middle on both axes."""
+    at = x_m / (_MAP_WIDTH_M / array.shape[0]) + middle
     rows, columns = np.meshgrid(at, at, indexing="ij")
     return np.asarray(
         map_coordinates(np.float64(array), (rows, columns), order=3, mode="nearest"),

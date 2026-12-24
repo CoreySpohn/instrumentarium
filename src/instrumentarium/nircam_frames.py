@@ -25,7 +25,7 @@ from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
 from jaxtyping import Array, ArrayLike
-from optixstuff import FramePlan, Pointing
+from optixstuff import FramePlan, Placement, Pointing
 from optixstuff.light import Pose
 from optixstuff.spectral import Transmission
 from packaging.version import Version
@@ -285,7 +285,7 @@ def nircam_zero_point(
     detector: IntegratingDetector,
     relative_response: Transmission,
     *,
-    fraction_passed: ArrayLike | None,
+    stop_at_calibration: Placement | ArrayLike | None,
 ) -> ZeroPoint:
     """Return the electrons per second of a source of 1 Jy, all pixels together.
 
@@ -294,15 +294,19 @@ def nircam_zero_point(
             frame, which only undoes what was done to that file.
         detector: From ``nircam_frames.nircam_detector``. It holds the gain.
         relative_response: Relative electrons per photon against wavelength.
-        fraction_passed: Share of the light that the pupil stop passed when PHOTMJSR was
-            measured, or None if PHOTMJSR is corrected for the stop.
+        stop_at_calibration: Where the pupil stop stood when PHOTMJSR was measured,
+            usually where the prescription draws it, which is
+            ``optic.path.stage("lyot_stop").placement`` of a new ``nircam_optics``. The
+            share of the light that it passed is then that of the mirror as the optics
+            have it. Or that share as a number, or None if PHOTMJSR is corrected for the
+            stop.
 
     Returns:
         The gain of a ``coronagraphoto.observatory.Instrument``.
     """
     jy_per_dn = mjy_per_sr_to_jy(calibration.photmjsr, calibration.pixar_sr)
     rate = detector.hardware.gain_e_per_dn / jy_per_dn
-    return ZeroPoint(rate, relative_response, fraction_passed)
+    return ZeroPoint(rate, relative_response, stop_at_calibration)
 
 
 def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
