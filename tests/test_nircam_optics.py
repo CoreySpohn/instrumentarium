@@ -477,7 +477,8 @@ def test_contract_of_an_optic(basis):
         jnp.linspace(-3.0, 4.0, own.n_modes + 1),
         names=(*own.names, "tilt"),
     )
-    optic = dataclasses.replace(optic, modes=modes)
+    # The contract draws disks, and these optics take a small star as one point.
+    optic = dataclasses.replace(optic, modes=modes, point_star_arcsec=None)
     step = 0.45 * LOD / SCALE
     scaled = tuple(tuple(step * v for v in row) for row in basis)
     grid = PixelGrid((25, 25), 12.3, 11.6, scaled, "arcsec")

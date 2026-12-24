@@ -193,7 +193,7 @@ def _check_increasing(name, values):
     if not is_concrete(values):
         return
     v = np.asarray(values)
-    if v.ndim != 1 or not v.size or not np.all(np.diff(v) > 0):
+    if v.ndim != 1 or not v.size or not np.all(v[1:] > v[:-1]):
         raise ValueError(f"{name} must be a strictly increasing 1-D array")
 
 
@@ -641,9 +641,7 @@ class RomanCompact(eqx.Module):
         hlc = self.kind == "hlc"
         if hlc:
             clear = fpm[0, 0]
-            field = Field(field.data * clear, field.grid, field.plane)
-            region = jnp.real(fpm) != jnp.real(clear)
-            fpm = jnp.where(region, fpm - 1.0, jnp.zeros((), dtype=fpm.dtype))
+            fpm = fpm - clear
 
         forward = Fraunhofer(field.grid, focal, on_undersampled="record")
         at_mask = forward.forward(field)
@@ -651,7 +649,7 @@ class RomanCompact(eqx.Module):
         masked = Field(at_mask.data * fpm[::-1, ::-1], focal, PlaneKind.FOCAL)
         if hlc:
             correction = forward.backward(masked)
-            return Field(field.data + correction.data, field.grid, field.plane)
+            return Field(clear * field.data + correction.data, field.grid, field.plane)
 
         grid = self._pupil_grid(int(self.pupil_diam_pix))
         return Fraunhofer(grid, focal, on_undersampled="record").backward(masked)
