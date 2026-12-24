@@ -194,7 +194,9 @@ def nircam_optics(
             diameter: 9e-8 at 0.1 mas, 2.3e-6 at 0.5 mas and 2.3e-4 at 5 mas.
         mirror: Outline of the mirror in meters, in place of ``inputs.pupil_amplitude``,
             on the same axes. :func:`mirror_outline` takes it from a raster, which may
-            be finer than the grid of ``inputs``.
+            be finer than the grid of ``inputs``. A sample that a gap cuts then counts
+            for its open share. In ``inputs`` it is an amplitude and counts for its
+            square, so that all images are about 1 percent brighter.
         stop: Outline of the stop in meters, in place of the one that
             :func:`lyot_outline` takes from ``inputs.lyot_amplitude``. Give that of the
             finest raster: from 256 samples a curved edge is less well known.
