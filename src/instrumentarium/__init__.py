@@ -17,7 +17,7 @@ from instrumentarium.nircam_frames import (
     open_nircam_file,
     read_nircam_frame,
 )
-from instrumentarium.nircam_optics import lyot_outline
+from instrumentarium.nircam_optics import lyot_outline, mirror_outline
 from instrumentarium.nircam_readout import (
     NIRCAM_READ_PATTERNS,
     SUB320A335R,
@@ -60,6 +60,7 @@ __all__ = [
     "estimate_read_offsets",
     "lyot_outline",
     "map_agreement",
+    "mirror_outline",
     "nircam_detector",
     "nircam_dither_offset",
     "nircam_filter_pose",

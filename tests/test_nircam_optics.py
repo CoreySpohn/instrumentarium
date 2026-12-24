@@ -28,7 +28,7 @@ from nircam_prescription import (
     _si_cube,
 )
 from nircam_sum import image_per_arcsec2
-from optixstuff import FramePlan, Outline, Pointing, Segment
+from optixstuff import Arc, FramePlan, Outline, Pointing
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose, Wavefront
 from optixstuff.spectral import Band, Transmission
@@ -41,7 +41,6 @@ from physicaloptix.elements import (
     SampledOptic,
     SampledPhaseScreen,
 )
-from physicaloptix.elements.stop_renderer import outline_coverage
 from physicaloptix.path import reference_node_fractions
 from physicaloptix.sources import PointSource
 from physicaloptix.transforms import AffineFraunhofer
@@ -54,7 +53,11 @@ from instrumentarium import (
 )
 from instrumentarium.nircam import mask_region
 from instrumentarium.nircam_frames import nircam_detector, nircam_zero_point
-from instrumentarium.nircam_optics import lyot_outline, nircam_optics
+from instrumentarium.nircam_optics import (
+    lyot_outline,
+    mirror_outline,
+    nircam_optics,
+)
 from instrumentarium.nircam_readout import NIRCAM_MASK_BASIS_ARCSEC
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
@@ -645,8 +648,8 @@ def test_the_standard_star_saw_the_same_mirror():
         )
         each = jansky * camera.response(Telescope(25.4), detector)
         field = 1 + np.tensordot(optic.amplitude_modes.coeffs, maps, axes=1)
-        behind = np.asarray(stop(optic).prepare().transmission) * support * field
-        share = np.sum(pupil[::-1] * behind**2) / pupil.sum()
+        light = pupil[::-1] * (support * field) ** 2
+        share = np.sum(light * np.asarray(stop(optic).transmission())) / pupil.sum()
         return float(rule.weights_nm @ each) * share
 
     rate = float(gain.electrons_per_s_per_jy)
@@ -742,7 +745,7 @@ def test_what_a_channel_has():
     whole = _channel()
     # The stop keeps the side of its notch.
     stop = _optic().path.stage("lyot_stop").outline
-    drawn = outline_coverage(stop, PixelGrid.pupil(NPUP), DIAMETER_M)
+    drawn = stop.shares(PixelGrid.pupil(NPUP), pupil_diameter_m=DIAMETER_M)
     assert drawn[22:26, 9:13].mean() < 0.3
     assert drawn[22:26, 19:23].mean() > 0.7
     assert [stage.name for stage in _optic().path.stages] == [
@@ -843,46 +846,35 @@ def test_the_pupil_is_turned_like_the_rows_of_slanted_pixels(aperture):
 # ---------------------------------------------------------------- the stop outline
 
 
-# A disk of 13 samples radius contoured from its coverage raster agrees in area to
-# 0.4 percent when measured; the bound leaves a factor of two, and a contour level of
-# 0.3 or a half-sample shift moves the area by more than 3 percent.
-CONTOUR_AREA_RTOL = 8e-3
+def _drawn(outline, n):
+    """The open share of each of n by n samples."""
+    return np.asarray(outline.shares(PixelGrid.pupil(n), pupil_diameter_m=DIAMETER_M))
 
 
-def _disk_raster(radius_px, n=64, centre=None):
-    grid = PixelGrid.pupil(n)
-    outline_r = radius_px / n * DIAMETER_M
-    angles = np.linspace(0, 2 * np.pi, 721)[:-1]
-    ring = [(outline_r * np.cos(a), outline_r * np.sin(a)) for a in angles]
-    loop = [Segment(p, q) for p, q in zip(ring, ring[1:] + ring[:1], strict=True)]
-    shape = Outline.from_loops([loop], unit="m", frame="lyot_exit")
-    return grid, shape, outline_coverage(shape, grid, DIAMETER_M)
+def test_lyot_outline_finds_a_disk_and_moves_its_edge():
+    """Fails if the contour of a raster has another level, or lies half a sample off.
 
-
-def _outline_area(outline):
-    total = 0.0
-    for loop in outline.boundary(n_arc=64):
-        x, y = np.asarray(loop).T
-        total += 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
-    return total
-
-
-def test_lyot_outline_contour_recovers_a_disk():
-    """A coverage raster of a disk contours back to the disk's area.
-
-    Tolerance basis: spike (``CONTOUR_AREA_RTOL``). Fails if: the contour level is
-    wrong (0.3 shifts the edge 0.2 samples out), or the contour is shifted half a
-    sample.
+    A disk of 13 samples radius, drawn in open shares. The outline from it draws them
+    again to 0.03, where a disk half a sample beside it differs by 0.5. An offset of
+    its edge adds that much of a ring, to 0.2 percent.
     """
-    radius_px = 13.0
-    _, _, coverage = _disk_raster(radius_px)
-    exact = np.pi * (radius_px / 64 * DIAMETER_M) ** 2
-    good = _outline_area(lyot_outline(coverage, DIAMETER_M))
-    assert good == pytest.approx(exact, rel=CONTOUR_AREA_RTOL)
-    # Raising every sample by 0.3 moves the half-transmission contour to level 0.2.
-    wrong_level = _outline_area(lyot_outline(coverage + 0.3, DIAMETER_M))
-    assert abs(wrong_level / exact - 1.0) > 3 * CONTOUR_AREA_RTOL
-    assert abs(good / exact - 1.0) < abs(wrong_level / exact - 1.0)
+    n, radius_m = 64, 13 / 64 * DIAMETER_M
+    start = (0.3 + radius_m, -0.2)
+    circle = [Arc(start, start, (0.3, -0.2))]
+    raster = _drawn(Outline.from_loops([circle], unit="m", frame="lyot_exit"), n)
+    outline = lyot_outline(raster, DIAMETER_M)
+    assert outline.frame == "lyot_exit"
+    assert np.abs(_drawn(outline, n) - raster).max() < 0.03
+    grid, cell = PixelGrid.pupil(n), (DIAMETER_M / n) ** 2
+    more = outline.shares(grid, None, 0.01, pupil_diameter_m=DIAMETER_M).sum()
+    ring = np.pi * ((radius_m + 0.01) ** 2 - radius_m**2)
+    np.testing.assert_allclose(
+        (more - _drawn(outline, n).sum()) * cell, ring, rtol=2e-3
+    )
+    slope = jax.grad(
+        lambda d: outline.shares(grid, None, d, pupil_diameter_m=DIAMETER_M).sum()
+    )(0.0)
+    np.testing.assert_allclose(slope * cell, 2 * np.pi * radius_m, rtol=2e-3)
 
 
 def test_lyot_outline_reproduces_the_public_raster():
@@ -894,15 +886,90 @@ def test_lyot_outline_reproduces_the_public_raster():
     mutant flips the raster in y) or its orientation is reversed.
     """
     raster = _lyot()
-    outline = lyot_outline(raster, DIAMETER_M)
-    grid = PixelGrid.pupil(NPUP)
-    back = outline_coverage(outline, grid, DIAMETER_M)
+    back = _drawn(lyot_outline(raster, DIAMETER_M), NPUP)
     assert np.abs(back - raster).mean() < 0.02
     assert np.abs(back.sum() - raster.sum()) < 0.01 * raster.sum()
-    flipped = outline_coverage(
-        lyot_outline(raster[:, ::-1], DIAMETER_M), grid, DIAMETER_M
-    )
+    flipped = _drawn(lyot_outline(raster[:, ::-1], DIAMETER_M), NPUP)
     assert np.abs(flipped - raster).mean() > 3 * np.abs(back - raster).mean()
+
+
+GAP_M, STRUT_M, SIDE_M = 0.02, 0.15, 1.6
+
+
+@functools.cache
+def _mirror():
+    """Four square segments, and a strut across one of them."""
+    x = (np.arange(1024) - 511.5) / 1024 * DIAMETER_M
+    lit = (np.abs(x) > GAP_M / 2) & (np.abs(x) < GAP_M / 2 + SIDE_M)
+    raster = lit[:, None] & lit
+    raster &= (x[None] < 0) | (np.abs(x[:, None] - 0.9) > STRUT_M / 2)
+    return mirror_outline(raster, DIAMETER_M)
+
+
+def test_mirror_outline_names_the_edges():
+    """Fails if an edge gets the name of another, or a name moves other edges.
+
+    The lengths are those of the drawing: a sample is 6 mm, and the corners lie within
+    half of one. An offset of the gaps alone darkens a strip along each of them.
+    """
+    outline = _mirror()
+    way = np.concatenate(
+        [np.roll(np.asarray(p), -1, axis=0) - p for p in outline.boundary()]
+    )
+    length = np.hypot(*way.T)
+    # The strut takes its width from one edge on a gap and from one on the rim.
+    sides = 8 * SIDE_M - STRUT_M
+    want = {"gap": sides, "strut": 2 * SIDE_M, "rim": sides}
+    names = np.array(outline.names)
+    assert set(outline.names) == set(want)
+    for name, total in want.items():
+        assert abs(length[names == name].sum() - total) < 0.06
+    grid, cell = PixelGrid.pupil(64), (DIAMETER_M / 64) ** 2
+    lost = _drawn(outline, 64) - outline.shares(
+        grid, None, {"gap": -2e-3}, pupil_diameter_m=DIAMETER_M
+    )
+    np.testing.assert_allclose(lost.sum() * cell, 2e-3 * want["gap"], rtol=0.01)
+    x = np.abs((np.arange(64) - 31.5) / 64 * DIAMETER_M)
+    near = (x[:, None] < 0.11) | (x < 0.11)
+    assert np.abs(np.where(near, 0.0, lost)).max() < 1e-12
+
+
+def test_the_edges_of_mirror_and_stop_are_free():
+    """Fails if an outline is not what the optic draws, or an offset does not reach it.
+
+    The image with the two outlines is that with their samples as arrays. Its
+    slopes in the offset of the gaps and in that of the stop are those of differences.
+    """
+    mirror, stop = _mirror(), lyot_outline(_lyot(), DIAMETER_M)
+    channel = _channel()
+    options = dict(si_tilt_reference_nm=None, mask_oversample=2)
+    options |= dict(n_ote_modes=0, n_si_modes=0)
+    optic = nircam_optics(channel, BAND, SQUARE, mirror=mirror, stop=stop, **options)
+    assert set(optic.entrance.edge_offset_m) == {"gap", "strut", "rim"}
+    drawn = dataclasses.replace(
+        channel, pupil_amplitude=optic.entrance.transmission(), lyot_amplitude=None
+    )
+    held = nircam_optics(drawn, BAND, SQUARE, stop=stop, **options)
+    grid = PixelGrid.regular((9, 9), 0.4 * LOD, "arcsec")
+
+    def edges(o):
+        stage = o.path.stage("lyot_stop")
+        return o.entrance.edge_offset_m["gap"], stage.edge_offset_m
+
+    @jax.jit
+    def image(offsets_m):
+        moved = eqx.tree_at(edges, optic, tuple(offsets_m))
+        return moved.columns(AT[1], None, [BAND.center_nm], grid).data
+
+    want = held.columns(AT[1], None, [BAND.center_nm], grid).data
+    still = jnp.zeros(2)
+    np.testing.assert_allclose(image(still), want, rtol=0, atol=1e-10 * want.max())
+    slopes = np.asarray(jax.jit(jax.jacfwd(image))(still - 1e-3))
+    for k, step in enumerate(1e-5 * np.eye(2)):
+        each = (image(still - 1e-3 + step) - image(still - 1e-3 - step)) / 2e-5
+        size = np.abs(each).max()
+        assert size > 1e-3 * want.max()
+        np.testing.assert_allclose(slopes[..., k], each, rtol=0, atol=1e-6 * size)
 
 
 def test_a_pupil_wider_than_the_disk_gets_no_tilt_among_its_modes():
