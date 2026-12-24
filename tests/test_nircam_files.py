@@ -12,14 +12,18 @@ from instrumentarium.nircam_files import (
     read_wss_wavefront,
 )
 
-WIDTH_M = 6.603464
+# The files of 2022-07-28 and 30: 256 cells over 6.559 m, lit from column 9 to column
+# 245, and so with their middle in cell 127. The camera's map has it in side / 2.
+CELL_M = 6.559348 / 256
+LIT_COLUMNS = slice(9, 246)
+FIELD_DIAMETER_M = 6.603464
 SENSING = (69.555354, -515.813010)  # NRCA3_FP1
 SCIENCE = (107.370063, -405.069029)  # NRCA5_MASK335R
 N, PIXEL_M = 64, 6.6 / 64
 
 
-def _map(side, function):
-    x = (np.arange(side) - (side - 1) / 2) * WIDTH_M / side
+def _map(side, function, middle):
+    x = (np.arange(side) - middle) * CELL_M * 256 / side
     return function(*np.meshgrid(x, x))
 
 
@@ -27,14 +31,15 @@ def _wss(function, aperture="NRCA3_FP1"):
     primary = fits.PrimaryHDU()
     primary.header["APERNAME"] = aperture
     primary.header["DATE-OBS"] = "2030-01-02T03:04:05"
-    return fits.HDUList(
-        [primary, fits.ImageHDU(_map(256, function), name="RESULT_PHASE")]
-    )
+    whole = _map(256, function, middle=127)
+    seen = np.zeros_like(whole)
+    seen[:, LIT_COLUMNS] = whole[:, LIT_COLUMNS]
+    return fits.HDUList([primary, fits.ImageHDU(seen, name="RESULT_PHASE")])
 
 
 def _camera(function, unit="micron"):
     header = fits.Header({} if unit is None else dict(BUNIT=unit))
-    return fits.HDUList([fits.PrimaryHDU(_map(512, function), header)])
+    return fits.HDUList([fits.PrimaryHDU(_map(512, function, middle=256), header)])
 
 
 def _field_table(defocus):
@@ -77,7 +82,7 @@ def _read(wss, camera, table, v2v3=SCIENCE):
 
 
 def test_the_wavefront_of_a_date():
-    """Fails if a sign, a unit, a term or the grid of the reader is wrong."""
+    """Fails if a sign, a unit, a term or the place of a map is wrong, by half a cell."""
 
     def telescope(x, y):
         return 0.05 * x + 0.02 * y + 1.0
@@ -89,7 +94,7 @@ def test_the_wavefront_of_a_date():
     out = _read(_wss(telescope), _camera(camera), _field_table(defocus))
     x = (np.arange(N) - (N - 1) / 2) * PIXEL_M
     xx, yy = np.meshgrid(x, x)
-    rho = np.hypot(xx, yy) / (WIDTH_M / 2)
+    rho = np.hypot(xx, yy) / (FIELD_DIAMETER_M / 2)
     # The angles of the two points in the range of the table, v3 turned over.
     step_x, step_y = (
         sign * (a - b) / 600
@@ -97,13 +102,17 @@ def test_the_wavefront_of_a_date():
     )
     moved = (defocus[0] * step_x + defocus[1] * step_y) * np.sqrt(3) * (2 * rho**2 - 1)
     path_nm = -1e3 * (telescope(xx, yy) - camera(xx, yy)) - moved
-    inside = rho < 0.95
+    inside = rho < 0.88
     np.testing.assert_allclose(out.opd_nm[inside], path_nm[inside], atol=0.05)
     assert (out.date_obs, out.aperture) == ("2030-01-02T03:04:05", "NRCA3_FP1")
     with pytest.raises(ValueError, match="sensing point"):
         _read(_wss(telescope, "NRCB1_FP1"), _camera(camera), _field_table(defocus))
     with pytest.raises(ValueError, match="unit None"):
         _read(_wss(telescope), _camera(camera, None), _field_table(defocus))
+    mirrored = _wss(telescope)
+    mirrored["RESULT_PHASE"].data = mirrored["RESULT_PHASE"].data[:, ::-1]
+    with pytest.raises(ValueError, match="10 to 246"):
+        _read(mirrored, _camera(camera), _field_table(defocus))
 
 
 def test_the_response_is_the_line_through_the_product_of_the_tables():
