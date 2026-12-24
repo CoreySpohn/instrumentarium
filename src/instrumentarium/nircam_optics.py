@@ -97,6 +97,7 @@ def nircam_optics(
     n_si_modes: int = 11,
     si_prefix: str = "si",
     mask_oversample: int = 4,
+    point_star_arcsec: float | None = 1e-3,
 ) -> LiveOptics:
     """Build the optic of one NIRCam channel over one band.
 
@@ -122,8 +123,7 @@ def nircam_optics(
     To move a map pixel by pixel, put it into its stage, for example with
     ``eqx.tree_at(lambda o: o.path.stage("ote_opd").opd_nm, optic, opd_nm)``. The light
     that the stop passes without the mask, which a zero point needs, is
-    ``physicaloptix.path.reference_node_fractions(optic.path, optic.entrance, nodes_nm,
-    through="si_support", without=("focal_mask",))``.
+    ``optic.passed_share(optic.path.stage("lyot_stop").placement)``.
 
     Args:
         inputs: The prescription. Its ``si_opd_nm`` is taken as the same path at every
@@ -165,6 +165,14 @@ def nircam_optics(
             percent of its peak and by up to a quarter of its light at one wavelength.
             Two lambda/D from the edge it is 1 percent. More samples help slowly: with
             16 a source on the edge still differs by 3 to 6 percent.
+        point_star_arcsec: Largest star that is drawn as one point, by its diameter in
+            arcsec, and not as a disk of seven. A larger one is refused: give a larger
+            number, or None for the disk of every star, also for one whose diameter is a
+            free value. Behind MASK335R in F444W, 30 mas from the middle of the mask,
+            the point of a star of 1 mas is off by 9e-6 of its brightest pixel, or 2e-8
+            of its peak without the mask. That is 0.002 of the photon noise of that
+            pixel in a frame of a star of 2.8 Jy. It grows as the square of the
+            diameter: 9e-8 at 0.1 mas, 2.3e-6 at 0.5 mas and 2.3e-4 at 5 mas.
 
     Returns:
         The optic. ``dataclasses.replace(optic, modes=...)`` takes other telescope
@@ -218,7 +226,15 @@ def nircam_optics(
         modes = eqx.tree_at(lambda m: m.B, modes, modes.B[:, ::-1])
     entrance = Field(amplitude + 0j, pupil, PlaneKind.PUPIL)
     path = OpticalPath(tuple(stages))
-    return LiveOptics(entrance, path, band, diameter_m, modes, clock_rad)
+    return LiveOptics(
+        entrance,
+        path,
+        band,
+        diameter_m,
+        modes,
+        clock_rad,
+        point_star_arcsec=point_star_arcsec,
+    )
 
 
 def _stop(raster, pupil, diameter_m) -> PlacedStop:

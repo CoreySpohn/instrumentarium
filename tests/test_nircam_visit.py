@@ -20,7 +20,6 @@ from coronagraphoto import visit
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from hwoutils.epoch import Epoch
 from optixstuff.light import BandRule
-from physicaloptix.path import reference_node_fractions
 from test_nircam_files import _camera, _field_table, _wss
 from test_nircam_mask_place import _scene
 
@@ -71,15 +70,11 @@ def _visit(calibration):
     detector = ramps.detector_of(oversample=2)
     optic, response = _optic(detector)
     rule = BandRule.from_band(optics.BAND)  # nodes for every pixel of the frame
-    passed = reference_node_fractions(
-        optic.path,
-        optic.entrance,
-        BandRule.from_band(optics.BAND, order=1).nodes_nm,  # the band center
-        through="si_support",
-        without=("focal_mask",),
-    )
     gain = nircam_zero_point(
-        ramps.CALIBRATION, detector, response, fraction_passed=passed[0]
+        ramps.CALIBRATION,
+        detector,
+        response,
+        stop_at_calibration=optic.path.stage("lyot_stop").placement,
     )
     observatory = Observatory(
         Telescope(25.4),

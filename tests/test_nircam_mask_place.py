@@ -23,7 +23,6 @@ from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule, Image, Pose
 from optixstuff.spectral import Band, Transmission
 from physicaloptix.elements import BandLimitedRoundMask
-from physicaloptix.path import reference_node_fractions
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import AYOZodi, FlatStar, Planet, Scene
 
@@ -156,15 +155,13 @@ def _scene(*planets, sky=True, star=1e4, epoch=None):
 def _expected(detector, optic, band, header, scene, pose=None):
     """Electrons of each source in the recorded pixels."""
     rule = BandRule.from_band(band, order=2)
-    passed = reference_node_fractions(
-        optic.path,
-        optic.entrance,
-        rule.nodes_nm[:1],
-        through="lyot_stop",
-        without=("focal_mask",),
-    )
     curve = Transmission([band.low_nm, band.high_nm], [1.0, 1.0])
-    gain = nircam_zero_point(header, detector, curve, fraction_passed=passed[0])
+    gain = nircam_zero_point(
+        header,
+        detector,
+        curve,
+        stop_at_calibration=optic.path.stage("lyot_stop").placement,
+    )
     instrument = Instrument(optic, "array", rule, gain, pose)
     observatory = Observatory(
         Telescope(25.4), {"array": detector}, {"filter": instrument}
