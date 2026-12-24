@@ -305,9 +305,9 @@ def _medians(image, valid, axis):
     return np.ma.median(np.ma.array(image, mask=~valid), axis=axis).filled(np.nan)
 
 
-def _median_variance(intercept, slope, mean_rate, count):
+def _median_variance(density, count):
     """Gaussian sampling variance per line, with empty lines ignored downstream."""
-    return (np.pi / 2) * (intercept + slope * mean_rate) / np.maximum(count, 1)
+    return (np.pi / 2) * count / np.where(count > 0, density, 1.0) ** 2
 
 
 def _line_variances(rows, columns, row_error, column_error):
@@ -335,9 +335,9 @@ def _line_variances(rows, columns, row_error, column_error):
     # The row medians hold what the whole frame shares: the level, the mean of the
     # column offsets and the mean of the row offsets and of their noise. The square of
     # their mean, without what the last two put there, is that of the level.
-    common = rows[row_use].mean() + columns[np.isfinite(columns)].mean()
+    common = rows[row_use].mean() + sum(means) / 2
     spread = rows[row_use].var(ddof=1) / row_use.sum()
-    spread += col_var / np.isfinite(columns).sum()
+    spread += amplitude_error
     level = common**2 - spread
     alternating = amplitude**2 - amplitude_error
     return (amplitude, common), (row_var, col_var, alternating, level)
@@ -364,12 +364,8 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
                     delta - np.expand_dims(rows, fast), offset_mask, slow
                 )
                 counts = [offset_mask.sum(axis) for axis in (fast, slow)]
-                means = [
-                    np.where(offset_mask, rate, 0).sum(axis) / np.maximum(n, 1)
-                    for axis, n in zip((fast, slow), counts, strict=True)
-                ]
-                lines[key] = (rows, columns, counts, means)
-            rows, columns, counts, means = lines[key]
+                lines[key] = (rows, columns, counts)
+            rows, columns, counts = lines[key]
             residual = (
                 delta - np.expand_dims(rows, fast) - np.expand_dims(columns, slow)
             )
@@ -387,10 +383,10 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
                 # median have covariance sigma / sum(1/sigma) with it.
                 indices = np.nonzero(keep)
                 in_sample_sigma = np.where(offset_mask[keep], sigma[keep], 0)
-                for axis, n, mean in zip((fast, slow), counts, means, strict=True):
+                for axis, n in zip((fast, slow), counts, strict=True):
                     line = indices[1 - axis]
                     density = np.where(offset_mask, 1 / sigma, 0).sum(axis)
-                    error = _median_variance(intercept, slope, mean, n)
+                    error = _median_variance(density, n)
                     y += 2 * in_sample_sigma / density[line] - error[line]
             # QR preserves both least-squares problems without stacking a cube
             # of all retained pixels or squaring the design condition number.
@@ -410,7 +406,9 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
             slope = 0.0
         if intercept <= 0:
             raise ValueError("no positive white variance floor in the retained pairs")
-    scales = np.linalg.lstsq(matrix[:, 2:4], target, rcond=None)[0]
+    scales, _, rank, _ = np.linalg.lstsq(matrix[:, 2:4], target, rcond=None)
+    if rank < 2:
+        scales = np.full(2, np.nan)
     return intercept, slope, scales, lines
 
 
@@ -441,7 +439,8 @@ def estimate_read_offsets(
     The first clip uses the median absolute residual. Subsequent fits clip
     against the fitted white law and correct for median noise and covariance
     with pixels used in the medians. A negative slope or rank-deficient rate
-    fit is refit at zero slope. Pipeline scales are unconstrained diagnostics.
+    fit is refit at zero slope. Pipeline scales are unconstrained diagnostics,
+    both NaN if the two pipeline planes do not have independent variation.
 
     Args:
         exposures: Sequence of dictionaries with (nints, ny, nx) arrays sci,
@@ -497,10 +496,16 @@ def estimate_read_offsets(
         "column_counts": [],
         "pixel_counts": [],
     }
-    for rows, columns, counts, means in lines.values():
+    # Revisit each pair with the final noise law, retaining no image stack.
+    fast = subarray.fast_axis % 2
+    for index, start, valid, _, rate, _, _ in _pairs(exposures, subarray.shape):
+        if (index, start) not in lines:
+            continue
+        rows, columns, counts = lines[index, start]
+        inverse = np.where(valid & ~exclude, 1 / np.sqrt(intercept + slope * rate), 0.0)
         row_error, column_error = (
-            _median_variance(intercept, slope, mean, n)
-            for mean, n in zip(means, counts, strict=True)
+            _median_variance(inverse.sum(axis), n)
+            for axis, n in zip((fast, 1 - fast), counts, strict=True)
         )
         (amplitude, common), estimates = _line_variances(
             rows, columns, row_error, column_error
@@ -527,7 +532,7 @@ def estimate_read_offsets(
     provenance = (
         *metadata.items(),
         ("exposures", ",".join(str(exposures[i].get("exposure", i)) for i in used)),
-        ("estimator", "calints-pair-medians-v4"),
+        ("estimator", "calints-pair-medians-v5"),
     )
     # Both integrations contribute an intercept and an offset draw. The rate
     # predictor and pipeline planes already include both integrations.

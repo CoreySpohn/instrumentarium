@@ -24,6 +24,7 @@ from hwoutils.map_coordinates import map_coordinates
 from numpy.typing import ArrayLike
 from optixstuff.spectral import Band, Transmission
 from physicaloptix.elements.modes import noll_zernike
+from scipy.optimize import nnls
 
 from instrumentarium.nircam import _stpsf_opd_m_to_nm
 
@@ -205,7 +206,8 @@ def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
         angle = header[f"V{axis}SIGN"] * (value - header[f"V{axis}ORIGIN"] * unit)
         # The range of the table is in arcmin whatever the unit of its origin is.
         low, high = (header[f"{end}{edge}FIE"] * 60.0 for end in ("MIN", "MAX"))
-        angle = np.clip(angle, low, high)
+        if not low <= angle <= high:
+            raise ValueError(f"field angle {angle} outside [{low}, {high}] arcsec")
         place.append((2 * angle - low - high) / (high - low))
     order = int(header["FIEORDER"])
     in_x, in_y = (np.polynomial.legendre.legvander(p, order)[0] for p in place)
@@ -255,6 +257,13 @@ def nircam_response(
             do not go from edge to edge of the band.
     """
     knots = np.asarray(knots_nm, dtype=np.float64)
+    if (
+        knots.ndim != 1
+        or knots.size < 2
+        or not np.isfinite(knots).all()
+        or not np.all(np.diff(knots) > 0)
+    ):
+        raise ValueError("knots must be finite and increasing")
     if not tables:
         raise ValueError("a response needs a table")
     if (knots[0], knots[-1]) != (band.low_nm, band.high_nm):
@@ -262,7 +271,12 @@ def nircam_response(
     read = {}
     for name, (wavelengths, values) in tables.items():
         w, v = (np.asarray(a, dtype=np.float64) for a in (wavelengths, values))
-        if np.any(np.diff(w) <= 0) or w[0] > knots[0] or w[-1] < knots[-1]:
+        if (
+            not np.isfinite(w).all()
+            or np.any(np.diff(w) <= 0)
+            or w[0] > knots[0]
+            or w[-1] < knots[-1]
+        ):
             raise ValueError(f"{name} has to increase and cover {knots[[0, -1]]} nm")
         read[name] = (w, v)
     grid = np.unique(np.concatenate([w for w, _ in read.values()] + [knots]))
@@ -271,8 +285,8 @@ def nircam_response(
     hats = np.stack([np.interp(grid, knots, e) for e in np.eye(len(knots))], axis=1)
     # Each wavelength counts by the width it stands for.
     width = np.sqrt(np.gradient(grid))
-    values = np.linalg.lstsq(hats * width[:, None], product * width)[0]
-    return Transmission(knots, np.maximum(values, 0.0)), tuple(read)
+    values, _ = nnls(hats * width[:, None], product * width)
+    return Transmission(knots, values), tuple(read)
 
 
 def nircam_dither_offset(header: Mapping[str, Any]) -> tuple[float, float]:
