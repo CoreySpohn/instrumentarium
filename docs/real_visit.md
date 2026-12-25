@@ -98,6 +98,7 @@ noise, report = nircam.estimate_read_offsets(
     exclude=source_mask,
     flat=flat,
     sky_e_per_s=sky_e_per_s,
+    kernel=calibration.coupling_kernel(),
 )
 pairs = [
     read_nircam_frame(

@@ -627,7 +627,9 @@ class SlopeNoise(eqx.Module):
             # of them than the whole frame does.
             own = detector.recorded(jnp.sum(planes**2, axis=0))
             total = sum(width**2 for width in widths.values())
-            after = after + (own - shared) * total
+            # Equal weights minimize the sum of squares. Roundoff can move
+            # it below that bound and invalidate an otherwise exact read.
+            after = after + jnp.maximum(own - shared, 0.0) * total
             scaled = {k: (v * jnp.sqrt(shared))[None] for k, v in widths.items()}
             offsets = ReadOffsets(**scaled, part_columns=PART_COLUMNS)
         return GridNoise(
@@ -691,7 +693,9 @@ def read_nircam_frame(
         read_noise_dn: Image of the reference file that the header names in R_READNO,
             cut to the subarray: the noise between two reads, in counts. Without it, a
             pixel that lost groups in every integration is marked ``SUSPECT``.
-        dark_e_per_s: Dark current that was subtracted. Its photon noise remains.
+        dark_e_per_s: Dark current that was subtracted. Its photon noise remains, and is
+            added to the measured read noise: name it in the ``sky_e_per_s`` of
+            ``estimate_read_offsets`` too.
         pointing_offset_mas: Where the star was placed relative to the mask, (x, y).
             None is the center, and is refused if the header has a dither. A dither
             and the error of the target acquisition move the star and not CRPIX, so

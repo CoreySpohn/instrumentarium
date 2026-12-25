@@ -419,6 +419,29 @@ def test_covariance_of_coupled_slopes(version):
         assert abs(w @ ours @ w / (w @ truth @ w) - 1) < 0.013
 
 
+def test_coupled_read_has_no_negative_remainder():
+    """Fails if equal integration weights give a negative offset variance."""
+    detector = detector_of()
+    shape = detector.charge_grid.shape
+    noise = nircam_frames.SlopeNoise(
+        jnp.full((6, 1, *shape), 4, dtype=jnp.int32),
+        jnp.ones(shape),
+        jnp.zeros(()),
+        {
+            name: jnp.asarray(value, dtype=jnp.ones(()).dtype)
+            for name, value in {"row": 0.35, "column": 0.0, "alternating": 0.0}.items()
+        },
+        jnp.ones(()),
+        *map(jnp.asarray, _slope_factors(4, 1, 1)),
+        False,
+        read_couples=True,
+    )
+    found = eqx.filter_jit(type(noise).__call__)(
+        noise, detector, jnp.zeros(shape), FramePlan(4.0, 6)
+    )
+    assert jnp.all(found.after >= 0)
+
+
 def test_read_noise_that_passes_the_coupling():
     """Fails if a pixel does not keep its read noise, or neighbors share another part.
 
