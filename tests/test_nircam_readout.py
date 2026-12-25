@@ -18,6 +18,7 @@ from instrumentarium import (
     ramp_readout,
 )
 from instrumentarium.nircam_readout import (
+    PART_COLUMNS,
     _line_variances,
     _median_variance,
     _offsets,
@@ -222,6 +223,30 @@ def test_exposure_units():
             estimate_read_offsets(
                 [dict(exposure, bunit="MJy/sr", **metadata)], **SETTINGS
             )
+
+
+def test_parts_of_rows_and_noise_of_neighbors():
+    """Fails if noise that changes along a row is lost, or taken for read noise or rows.
+
+    64 pairs with an offset of 0.25 for each 16 pixels of a row, and noise that each
+    pixel shares with the next one only, which is no offset. The products of the white
+    noise give the variance of the parts to 4 percent, and a median, which follows
+    large offsets less than a mean does, makes it 4 percent too large. Next pixels
+    would add 37 percent, and parts without an end take away 56.
+    """
+    part, own = 0.25, 0.4
+    exposures, rng = _synthetic(16, frame_rms=FRAME_RMS), np.random.default_rng(5)
+    for exposure in exposures:
+        count = len(exposure["sci"])
+        parts = rng.normal(size=(count, NY, NX // PART_COLUMNS)) * part
+        drawn = rng.normal(size=(count, NY, NX + 1)) * own / np.sqrt(2)
+        more = np.repeat(parts, PART_COLUMNS, axis=2) + drawn[..., 1:] + drawn[..., :-1]
+        exposure["sci"] = exposure["sci"] + more / FLAT
+    cal, _ = estimate_read_offsets(exposures, **SETTINGS)
+    found = np.square([cal.offsets.part_rms, cal.offsets.row_rms]) / GAIN**2
+    np.testing.assert_allclose(found, [part**2, RMS[0] ** 2], rtol=0.2)
+    read = READ_SCALE * (1 + own**2 / FLOOR)
+    np.testing.assert_allclose(cal.rnoise_scale, read, rtol=0.03)
 
 
 def test_the_sky_is_counted_once():

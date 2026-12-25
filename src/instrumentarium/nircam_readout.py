@@ -23,6 +23,9 @@ __all__ = [
 ]
 
 
+PART_COLUMNS = 16
+"""Pixels of a row that share one more offset, for noise that changes along the row."""
+
 NIRCAM_MASK_CRPIX = {
     "NRCA5_MASK335R": (150.2, 174.6),
     "NRCA5_MASK430R": (151.3, 175.2),
@@ -196,16 +199,20 @@ class ReadOffsetRms:
         column_rms: Of a column, in electron/s.
         alternating_rms: Of the offset that changes sign from column to column.
         fast_axis: Array axis along a readout row.
+        part_rms: Of a part of a row, ``PART_COLUMNS`` pixels long. Slow noise of the
+            amplifier (1/f noise) changes along a row, and near pixels share more of it
+            than the row as a whole. Without it a law costs much less.
     """
 
     row_rms: float
     column_rms: float
     alternating_rms: float = 0.0
     fast_axis: int = -1
+    part_rms: float = 0.0
 
     def __post_init__(self):
         """Refuse widths that are negative or not finite."""
-        for name in ("row_rms", "column_rms", "alternating_rms"):
+        for name in ("row_rms", "column_rms", "alternating_rms", "part_rms"):
             value = float(getattr(self, name))
             if not 0 <= value < np.inf:
                 raise ValueError(f"{name} must be finite and not negative")
@@ -328,6 +335,31 @@ def _medians(image, valid, axis):
     return np.ma.median(np.ma.array(image, mask=~valid), axis=axis).filled(np.nan)
 
 
+def _share_of_parts(residual, error, used):
+    """Sum what pixels of one row have in common, some columns apart.
+
+    The coupling of neighbors reaches one column, so the products begin at two. Their
+    mean is the variance of a part times the mean chance to lie in one part, less what
+    the median of the row takes away.
+
+    Args:
+        residual: Image without the medians of its rows and columns, rows first.
+        error: Half of what the noise of a pixel loses to the median of its row.
+        used: The pixels that count.
+
+    Returns:
+        The sum of the products, and what it is for parts of unit variance.
+    """
+    lost = PART_COLUMNS / np.maximum(used.sum(axis=1, keepdims=True), 1)
+    products = weights = 0.0
+    for apart in range(2, PART_COLUMNS // 2 + 1):
+        both = used[:, apart:] & used[:, :-apart]
+        near = residual[:, apart:] * residual[:, :-apart]
+        products += (near + error[:, apart:] + error[:, :-apart])[both].sum()
+        weights += ((1 - apart / PART_COLUMNS - lost) * both).sum()
+    return np.array([products, weights])
+
+
 def _photon_slope(ramp, subarray):
     """Return the photon variance of a slope over the rate, in electrons and seconds.
 
@@ -405,15 +437,16 @@ def _fit_white(pairs, exclude, fast_axis, iterations, clip_sigma):
         clip_sigma: Largest residual that enters, in standard deviations.
 
     Returns:
-        Variance without light, its slope in the light, the medians of the lines, and
-        the sums of variance, light and VAR_RNOISE over the pixels without a source.
+        Variance without light, its slope in the light, the medians of the lines, the
+        sums of variance, light, VAR_RNOISE and share of the parts of rows over the
+        pixels without a source, and the variance of such a part.
     """
     fast = fast_axis % 2
     slow = 1 - fast
     lines = {}
     intercept = slope = 0.0
     for iteration in range(iterations):
-        factors, empty = [], np.zeros(3)
+        factors, empty, parts = [], np.zeros(4), np.zeros(2)
         for index, start, valid, delta, light, read in pairs():
             offset_mask = valid & ~exclude
             if not offset_mask.any():
@@ -446,9 +479,22 @@ def _fit_white(pairs, exclude, fast_axis, iterations, clip_sigma):
                     line = indices[1 - axis]
                     density = np.where(offset_mask, 1 / sigma, 0).sum(axis)
                     error = _median_variance(density, n)
-                    y += 2 * in_sample_sigma / density[line] - error[line]
-            dark = offset_mask[keep]
-            empty += [y[dark].sum(), light[keep][dark].sum(), read[keep][dark].sum()]
+                    lost = in_sample_sigma / density[line] - error[line] / 2
+                    y += 2 * lost
+                    if axis == fast:
+                        image = np.zeros(delta.shape)
+                        image[keep] = lost
+                        turned = residual, image, keep & offset_mask
+                        parts += _share_of_parts(
+                            *(np.moveaxis(each, fast, 1) for each in turned)
+                        )
+            dark = keep & offset_mask
+            # Parts of a row with offsets of their own scatter so much about its mean.
+            part = np.expand_dims(1 - PART_COLUMNS / np.maximum(counts[0], 1), fast)
+            part = np.broadcast_to(part, dark.shape)
+            empty += [y[offset_mask[keep]].sum()] + [
+                plane[dark].sum() for plane in (light, read, part)
+            ]
             # QR preserves the least-squares problem without stacking a cube of all
             # retained pixels or squaring the design condition number.
             design = np.column_stack((np.ones(y.size), np.maximum(light[keep], 0), y))
@@ -465,7 +511,8 @@ def _fit_white(pairs, exclude, fast_axis, iterations, clip_sigma):
             slope = 0.0
         if intercept <= 0:
             raise ValueError("no positive white variance floor in the retained pairs")
-    return intercept, slope, lines, empty
+    part = max(parts[0] / parts[1], 0.0) if parts[1] > 0 else 0.0
+    return intercept, slope, lines, empty, part
 
 
 def estimate_read_offsets(
@@ -498,9 +545,16 @@ def estimate_read_offsets(
 
     **The read noise is what the photons of the law leave.** ``read_nircam_frame`` adds
     the photon noise of the light that the model of a fit has. So ``rnoise_scale`` is
-    taken from the pixels without a source, less the photon noise of their light, which
-    is ``sky_e_per_s`` and what stands above the median of these pixels. The frames
-    themselves cannot say how bright the empty sky is, because the offset hides it.
+    taken from the pixels without a source, less the offsets of the parts of rows and
+    the photon noise of their light, which is ``sky_e_per_s`` and what stands above the
+    median of these pixels. The frames themselves cannot say how bright the empty sky
+    is, because the offset hides it.
+
+    **Near pixels of a row share more than far ones.** In frames of two stars (F444W on
+    the long-wavelength detector) pixels up to 16 columns apart shared 4 to 2 percent of
+    their noise, and those beyond 64 nothing. An offset for each ``PART_COLUMNS`` pixels
+    stands for this. Without it the quoted error of a planet, whose image is wide, was 4
+    to 6 percent too small.
     Within each pair, row medians absorb the frame offset, which is what the
     level is measured from. Row scatter is centered and freed of the noise that the
     white law puts into a median. The columns are measured twice, in blocks of rows,
@@ -570,7 +624,7 @@ def estimate_read_offsets(
     pairs = partial(
         _pairs, exposures, subarray.shape, flat, exclude, sky_e_per_s / gain_e_per_dn
     )
-    intercept, slope, lines, (variance, light, read) = _fit_white(
+    intercept, slope, lines, (variance, light, read, own), part = _fit_white(
         pairs, exclude, subarray.fast_axis, iterations, clip_sigma
     )
     variances = []
@@ -593,6 +647,8 @@ def estimate_read_offsets(
         white = intercept + slope * np.maximum(bright, 0)
         inverse = np.where(valid & ~exclude, 1 / np.sqrt(white), 0.0)
         row_error = _median_variance(inverse.sum(fast), counts[0])
+        # The median of a row holds the mean of its parts.
+        row_error = row_error + part * PART_COLUMNS / np.maximum(counts[0], 1)
         (amplitude, common), estimates = _line_variances(rows, halves, row_error)
         variances.append(estimates)
         diagnostics["row"].append(rows)
@@ -624,11 +680,17 @@ def estimate_read_offsets(
     # VAR_RNOISE already include both integrations.
     rms = gain_e_per_dn * np.sqrt(np.maximum(np.mean(variances, axis=0), 0) / 2)
     calibration = ReadNoiseCalibration(
-        offsets=ReadOffsetRms(*rms[:3], fast_axis=subarray.fast_axis),
+        offsets=ReadOffsetRms(
+            *rms[:3],
+            fast_axis=subarray.fast_axis,
+            part_rms=float(gain_e_per_dn * np.sqrt(part / 2)),
+        ),
         level_rms=float(rms[3]),
         variance_floor=float(intercept * gain_e_per_dn**2 / 2),
         variance_slope=float(slope * gain_e_per_dn),
-        rnoise_scale=float((variance - photon / gain_e_per_dn * light) / read),
+        rnoise_scale=float(
+            (variance - photon / gain_e_per_dn * light - part * own) / read
+        ),
         photon_scale=float(slope * gain_e_per_dn / photon) if slope else np.nan,
         gain_e_per_dn=gain_e_per_dn,
         subarray=subarray,

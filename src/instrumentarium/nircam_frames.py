@@ -35,6 +35,7 @@ from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
 from instrumentarium.nircam_readout import (
     NIRCAM_FILTER_SHIFTS_PX,
     NIRCAM_READ_PATTERNS,
+    PART_COLUMNS,
     NIRCamSubarray,
     ReadNoiseCalibration,
     _dn_scale,
@@ -98,6 +99,8 @@ class NIRCamHeader:
         ipc_beta: Diagonal-neighbour coupling fraction (CRDS ``BETA``).
         diffusion_sigma_um: Charge-diffusion width in micrometres.
         pixel_pitch_um: Physical pixel pitch in micrometres.
+        read_noise_couples: Whether the read noise passes the coupling of the pixels as
+            their charge does, so that neighbors share a part of it.
         read_noise_e_rms: Read noise in electrons per read.
         dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
         bunit: Unit of the data, ``"MJy/sr"`` for a calibrated image.
@@ -111,6 +114,7 @@ class NIRCamHeader:
     ipc_beta: float
     diffusion_sigma_um: float
     pixel_pitch_um: float = PIXEL_PITCH_UM
+    read_noise_couples: bool = False
     read_noise_e_rms: float = 0.0
     dark_current_e_per_pixel_s: float = 0.0
     bunit: str = "MJy/sr"
@@ -140,6 +144,7 @@ NRCALONG_F444W_MASK335R_HEADER = NIRCamHeader(
     diffusion_sigma_um=STPSF_DIFFUSION_ARCSEC_LW
     / PLATE_SCALE_ARCSEC_LW
     * PIXEL_PITCH_UM,
+    read_noise_couples=True,
     provenance=(
         ("photmjsr", "jwst_nircam_photom_0168"),
         ("pixar_sr", "exposure header PIXAR_SR"),
@@ -153,6 +158,13 @@ NRCALONG_F444W_MASK335R_HEADER = NIRCamHeader(
             "empirical PSFs, a heuristic prior and not a measured sensor constant",
         ),
         ("pixel_pitch_um", "NIRCam H2RG sensor chip assembly pitch"),
+        (
+            "read_noise_couples",
+            "differences of integrations of HIP 68245 and P330-E (programmes 1386 and "
+            "1538): a pixel and the next one in its column share 0.6 +- 0.1 electron^2 "
+            "more than those further on, where the light alone would give 0.3 and 0.1, "
+            "and all the noise 0.8 and 0.7",
+        ),
         ("read_noise_e_rms", "not modelled: zero"),
         ("dark_current_e_per_pixel_s", "not modelled: zero"),
     ),
@@ -517,9 +529,9 @@ class SlopeNoise(eqx.Module):
             unbroken, because its charge still reaches its neighbors.
         read_variance_e2: Variance of the read noise of one group, (y, x).
         dark_e_per_s: Dark current that the pipeline subtracted.
-        offsets_e_per_s: Standard deviations of the offsets of a row, of a column, of
-            alternating columns and, if it was measured, of the whole frame, in the
-            slope of one unbroken faint ramp. Or None.
+        offsets_e_per_s: Standard deviations of the offsets that pixels share, in the
+            slope of one unbroken faint ramp, by their names in ``ReadOffsets``: row,
+            column, alternating, and level and part if they were measured. Or None.
         group_time_s: Time from one group to the next.
         photon_factors: Photon variance of a slope times the group time, over the rate,
             by groups in the piece and by power of the weights, (n_groups + 1, 6).
@@ -527,6 +539,10 @@ class SlopeNoise(eqx.Module):
             of one group, same shape.
         photons_share_pieces: Whether the pipeline weighted the pieces of a ramp by
             their photon noise too, as it did before version 3.0.0.
+        read_couples: Whether the read noise passes the coupling of the detector. Noise
+            that arises in a pixel before its charge couples does, such as that of its
+            dark current and of its charge traps, and noise of the amplifier does not.
+            It was measured on the long-wavelength detector in F444W with two stars.
         flat_error: Standard deviation of the flat over the flat, (y, x), or None. It
             is the same in every integration and every dither, so averaging does not
             reduce it. Frames are given it one by one, as if it were their own.
@@ -535,11 +551,12 @@ class SlopeNoise(eqx.Module):
     pieces: Array
     read_variance_e2: Array
     dark_e_per_s: Array
-    offsets_e_per_s: Array | None
+    offsets_e_per_s: dict[str, Array] | None
     group_time_s: Array
     photon_factors: Array
     read_factors: Array
     photons_share_pieces: bool = eqx.field(static=True)
+    read_couples: bool = eqx.field(static=True, default=False)
     flat_error: Array | None = None
 
     def __call__(
@@ -592,7 +609,11 @@ class SlopeNoise(eqx.Module):
         photon = jnp.sum(share**2 * self.photon_factors[m, power], axis=(0, 1))
         spread = jnp.sum(share**2 * self.read_factors[m, power], axis=(0, 1))
 
-        after = detector.recorded(read * spread) * groups**2
+        before, after = charge * photon * groups, read * spread * groups**2
+        if self.read_couples and ipc is not None:
+            # Each pixel keeps its variance: the coupling takes this share of it away.
+            before, after = before + after / jnp.sum(ipc.kernel**2), 0 * after
+        after = detector.recorded(after)
         if self.flat_error is not None:
             flat = self.flat_error * jnp.maximum(charge_e, 0)
             after = after + detector.recorded(flat) ** 2
@@ -600,18 +621,17 @@ class SlopeNoise(eqx.Module):
         if self.offsets_e_per_s is not None:
             # One set of offsets stands for the average of those of all integrations.
             shared = 1 / len(self.pieces)
-            widths = self.offsets_e_per_s * time_s
+            widths = {name: rms * time_s for name, rms in self.offsets_e_per_s.items()}
             # An offset is a rate that lasts an integration, so any weights on its
             # groups take it up alike. A pixel that lost integrations averages fewer
             # of them than the whole frame does.
             own = detector.recorded(jnp.sum(planes**2, axis=0))
-            after = after + (own - shared) * jnp.sum(widths**2)
-            scaled = (widths * jnp.sqrt(shared))[:, None]
-            offsets = ReadOffsets(
-                *scaled[:3], level=scaled[3] if len(scaled) > 3 else None
-            )
+            total = sum(width**2 for width in widths.values())
+            after = after + (own - shared) * total
+            scaled = {k: (v * jnp.sqrt(shared))[None] for k, v in widths.items()}
+            offsets = ReadOffsets(**scaled, part_columns=PART_COLUMNS)
         return GridNoise(
-            (charge * photon * groups)[None],
+            before[None],
             after[None],
             None if ipc is None else ipc.kernel,
             offsets,
@@ -770,6 +790,7 @@ def read_nircam_frame(
         photon_factors=as_float_leaf(photon_factors),
         read_factors=as_float_leaf(read_factors),
         photons_share_pieces=Version(str(header["CAL_VER"])).release < (3,),
+        read_couples=calibration.read_noise_couples,
         flat_error=None
         if flat_error is None
         else as_float_leaf(_cut(flat_error, detector)),
@@ -895,11 +916,17 @@ def _widths(calibration, header, subarray, flat_gain):
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:
         raise ValueError("offsets need rows along the last axis")
     # Measured in counts times the flat over its mean, as the data here are.
-    widths = [offsets.row_rms, offsets.column_rms, offsets.alternating_rms]
+    widths = {
+        "row": offsets.row_rms,
+        "column": offsets.column_rms,
+        "alternating": offsets.alternating_rms,
+    }
     if calibration.level_rms is not None:
-        widths.append(as_float_leaf(calibration.level_rms))
-    widths = jnp.stack(widths)
-    return widths * flat_gain / calibration.gain_e_per_dn
+        widths["level"] = calibration.level_rms
+    if offsets.part_rms:
+        widths["part"] = offsets.part_rms
+    scale = flat_gain / calibration.gain_e_per_dn
+    return {name: as_float_leaf(rms * scale) for name, rms in widths.items()}
 
 
 def _slope_factors(n_groups, n_frames, step):

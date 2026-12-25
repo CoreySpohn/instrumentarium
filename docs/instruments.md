@@ -268,6 +268,17 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   default for it: the word `"file"` takes VAR_RNOISE as it is. The factor is what the
   variance of empty pixels leaves after the photon noise of the empty sky, which the caller
   names (`sky_e_per_s`), because the model of the fit adds that noise again.
+- **Near pixels of a row share more than far ones.** Slow noise of the amplifier changes
+  along a row, so each 16 pixels of a row have one more offset (`offsets.part_rms`),
+  measured from products of pixels 2 to 8 columns apart. It makes a law slower, because
+  80 by 80 pixels then have 562 offsets in place of 162. Without it the quoted error of a
+  planet is 4 to 6 percent too small: its image is wide. To leave it out, replace
+  `part_rms` by zero.
+- **A part of the read noise arises before pixels couple.** With `read_noise_couples` in the
+  header values, the read noise passes the coupling as charge does, and next pixels share
+  1.2 percent of it. That was measured on the long-wavelength detector in F444W, with two
+  stars, and is set in `NRCALONG_F444W_MASK335R_HEADER`. Anywhere else the read noise is
+  independent from pixel to pixel, until somebody measures it.
 - **A frame has a level of its own.** Each integration has its own offset of all pixels
   beyond rows and columns, and the calibration carries its width (`level_rms`), measured
   from differences of integrations. The pipeline divides this offset by the flat, like
