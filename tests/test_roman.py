@@ -413,6 +413,23 @@ def test_dm_poke_reproduces_the_influence_function_on_a_commensurate_grid():
         rtol=0,
         atol=float(ulps(DM_SURFACE_OPS, patch.dtype.type(2e-9))),
     )
+    # Fails if a crop assumes a centered, square array before rotation.
+    for height, center, angle, at in (
+        (48, 0, 0, (49, 96)),
+        (4, 24, 90, (26, 49)),
+    ):
+        edge = _dm(
+            _poke(height // 2, 47, shape=(height, 48)),
+            center_act=(center, height // 2),
+            tilt_deg=(0.0, 0.0, angle),
+            grid_npix=98,
+            influence=np.ones((1, 1)),
+            influence_dx_m=INF_PITCH,
+            grid_dx_m=INF_PITCH,
+        )
+        np.testing.assert_allclose(
+            edge[at], 2e-9, rtol=0, atol=ulps(DM_SURFACE_OPS, edge.dtype.type(2e-9))
+        )
     outside = surface.copy()
     _patch_at(outside, row, col)[:] = 0.0
     assert np.abs(outside).max() < float(ulps(DM_SURFACE_OPS, surface.dtype.type(2e-9)))

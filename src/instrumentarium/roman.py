@@ -161,14 +161,13 @@ def dm_surface(
     )
     fine = fftconvolve(fine, influence, mode="same")
 
-    xdim = min(int(np.round(np.sqrt(2) * nx_grid * dx_inf / grid_dx_m)), grid_npix)
-    ydim = min(int(np.round(np.sqrt(2) * ny_grid * dx_inf / grid_dx_m)), grid_npix)
     grid_dx_m = like(grid_dx_m, strokes)
     pitch_m = like(pitch_m, strokes)
     dx_inf = like(dx_inf, strokes)
     xc, yc = (like(c, strokes) for c in center_act)
-    x = ((jnp.arange(xdim, dtype=strokes.dtype) - xdim // 2) * grid_dx_m)[None, :]
-    y = ((jnp.arange(ydim, dtype=strokes.dtype) - ydim // 2) * grid_dx_m)[:, None]
+    # The axis and tilt can move a corner anywhere on the output grid.
+    axis = (jnp.arange(grid_npix, dtype=strokes.dtype) - grid_npix // 2) * grid_dx_m
+    x, y = axis[None, :], axis[:, None]
     a, b, g = (jnp.deg2rad(like(t, strokes)) for t in tilt_deg)
     ca, sa, cb, sb, cg, sg = (
         jnp.cos(a),
@@ -189,13 +188,9 @@ def dm_surface(
     xdm = (xs + xc * pitch_m) / dx_inf + off
     ydm = (ys + yc * pitch_m) / dx_inf + off
     xdm, ydm = jnp.broadcast_arrays(xdm, ydm)
-    values = map_coordinates(
+    return map_coordinates(
         fine, [ydm, xdm], order=3, mode="constant", cval=jnp.zeros((), dtype=fine.dtype)
     )
-
-    y0, x0 = grid_npix // 2 - ydim // 2, grid_npix // 2 - xdim // 2
-    out = jnp.zeros((grid_npix, grid_npix), dtype=strokes.dtype)
-    return out.at[y0 : y0 + ydim, x0 : x0 + xdim].set(values)
 
 
 def volts_to_stroke(volts, *, stroke_volts, stroke_table_m, coupling_volts, coupling):
