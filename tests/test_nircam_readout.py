@@ -237,19 +237,28 @@ def test_white_noise_alone_has_no_level():
 
 
 @pytest.mark.parametrize(
-    ("shape", "scatter", "most"), [((128, 16), 0.03, 1.4e-4), ((24, 12), 0.0, 4e-4)]
+    ("shape", "scatter", "shared", "most"),
+    [
+        ((128, 16), 0.03, 0.0, 1.4e-4),
+        ((24, 12), 0.0, 0.0, 4e-4),
+        ((128, 16), 0.03, 0.5, 1.4e-4),
+    ],
 )
-def test_the_scatter_of_columns_beside_noise(shape, scatter, most):
+def test_the_scatter_of_columns_beside_noise(shape, scatter, shared, most):
     """Fails if the noise of the pixels takes from the scatter of the columns, or adds.
 
     The mean of 300 pairs with pixels of 0.2 may err by four of its standard errors. In
     the first window columns less rows that their own pixels set are 3.3e-4 too low. In
-    the second one two sets of columns that are centered as one are 4.9e-4 off.
+    the second one two sets of columns that are centered as one are 4.9e-4 off. In the
+    third each pixel shares half of its noise with the next row, which makes the
+    product of alternate rows 6.4e-4 too large.
     """
     rng, (ny, nx) = np.random.default_rng(1), shape
     error, found = np.full(ny, 0.04 * _median_variance(nx, nx)), []
     for _ in range(300):
-        pair = 0.2 * rng.normal(size=shape) + scatter * rng.normal(size=nx)
+        noise = rng.normal(size=(ny + 1, nx))
+        noise = np.sqrt(1 - shared) * noise[1:] + np.sqrt(shared) * noise[:-1]
+        pair = 0.2 * noise + scatter * rng.normal(size=nx)
         lines = _offsets(pair, np.ones(shape, bool))
         found.append(_line_variances(*lines, error)[1][1])
     assert abs(np.mean(found) - scatter**2) < most

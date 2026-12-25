@@ -315,19 +315,26 @@ def _offsets(image, use):
 
     The rows are taken off each column by the median of other columns. By that of all
     columns, one or two pixels of each row would be zero, and these pull a column toward
-    zero. The noise of the two halves, every other row, is independent, so their product
-    holds the scatter of the columns alone. Both are given from the medians of the rows.
+    zero. The noise of the two halves is independent, so their product holds the scatter
+    of the columns alone. Both are given from the medians of the rows.
+
+    The halves are blocks of 16 rows in turn, because rows side by side share noise. In
+    eight pairs of a real visit the variance of the columns was 4.9e-4 (DN/s)**2 from
+    alternate rows, 4.8e-4 from these blocks, and 4.3e-4 from the upper and the lower
+    half of the frame, since a part of the pattern leans by a column in about 70 rows.
     """
     rows = _medians(image, use, 1)
     halves = np.empty((2, image.shape[1]))
     first = np.arange(image.shape[1]) % 4 < 2
+    block = np.arange(len(image)) // np.clip(len(image) // 4, 1, 16) % 2
     for mine in (first, ~first):
         others = _medians(image, use & ~mine, 1)
         known = np.isfinite(others)
         flat = image[:, mine] - (others - np.mean((others - rows)[known]))[:, None]
         used = use[:, mine] & known[:, None]
         for half in (0, 1):
-            halves[half, mine] = _medians(flat[half::2], used[half::2], 0)
+            at = block == half
+            halves[half, mine] = _medians(flat[at], used[at], 0)
     return rows, halves
 
 
@@ -445,7 +452,7 @@ def estimate_read_offsets(
     contributes separately to the white variance predictor.
     Within each pair, row medians absorb the frame offset, which is what the
     level is measured from. Row scatter is centered and freed of the noise that the
-    white law puts into a median. The columns are measured twice, in every other row,
+    white law puts into a median. The columns are measured twice, in blocks of rows,
     and their scatter is the mean product of the two, centered for each parity. The
     alternating amplitude is a contrast of the two parity means.
     The first clip uses the median absolute residual. Subsequent fits clip
@@ -539,7 +546,7 @@ def estimate_read_offsets(
     provenance = (
         *metadata.items(),
         ("exposures", ",".join(str(exposures[i].get("exposure", i)) for i in used)),
-        ("estimator", "calints-pair-medians-v6"),
+        ("estimator", "calints-pair-medians-v7"),
     )
     # Both integrations contribute an intercept and an offset draw. The rate
     # predictor and pipeline planes already include both integrations.
