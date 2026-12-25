@@ -257,7 +257,8 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   selects the rule. Pipeline 2.0 also runs with a later stcal, and its files do not say so: after
   a jump the wrong rule errs by up to 22 percent in variance.
 - **The variances of the file are not the noise.** They belong to other weights than those of
-  the slopes. In unbroken ramps their sum is up to 15 percent too large or 6 percent too small.
+  the slopes. In unbroken ramps of 3 groups or more their sum is up to 15 percent too large or
+  9 percent too small, and 12 percent too small for 20 groups.
 - **Lines of pixels share offsets.** Each row, each column and the alternating columns have
   their own in every integration: a rate, which a slope takes up in full whatever the weights
   of its groups. An offset drawn anew in every group would add to the variance of each pixel
