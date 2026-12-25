@@ -405,9 +405,10 @@ def test_slopes():
     """Fails if something a fit moves has no slope, or a wrong one.
 
     Each parameter is compared with a central difference on its own, with a step of
-    1e-4 in scaled values. The reverse product is the transpose of the forward one.
-    The stop stands beside its drawn place: there its edges lie on the borders of the
-    samples, where the slope to one side is not that to the other.
+    1e-5 in scaled values. The reverse product is the transpose of the forward one.
+    The stop comes from a raster of zeros and ones, so its edges lie on the sides of the
+    samples, where the slope to the right is not that to the left. The one that is asked
+    for is their mean, and a central difference reaches it in proportion to its step.
     """
     optic = _optic(ROLLED)
     grid = PixelGrid((9, 9), 4.2, 3.7, ROLLED, "arcsec").refined(2)
@@ -431,7 +432,7 @@ def test_slopes():
             leaves,
             optic,
             (
-                stop + 0.02 + 0.1 * z[4:6],
+                stop + 0.1 * z[4:6],
                 modes + 100 * z[8] * si,
                 ote_opd + 100 * z[7] * pattern,
                 surface + 100 * z[9] * pattern,
@@ -446,7 +447,7 @@ def test_slopes():
         return trial.columns(place, None, jnp.array([3100.0]), grid, wave, pose).data[0]
 
     evaluate = eqx.filter_jit(image)
-    zero, step = jnp.zeros(len(names)), 1e-4
+    zero, step = jnp.zeros(len(names)), 1e-5
     slopes = jnp.moveaxis(eqx.filter_jit(jax.jacfwd(image))(zero), -1, 0)
     for name, slope, way in zip(names, slopes, step * jnp.eye(len(names)), strict=True):
         difference = (evaluate(way) - evaluate(-way)) / (2 * step)
