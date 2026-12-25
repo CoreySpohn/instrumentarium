@@ -588,7 +588,8 @@ def estimate_read_offsets(
         sky_e_per_s: Electrons per second that the model of the fit has in a pixel of
             empty sky, such as its zodiacal light and thermal background. There is no
             default, because 0.1 electron/s more or less moves the quoted error of a
-            faint source by 4 to 5 percent.
+            faint source by 4 to 5 percent. A dark current that is given to
+            ``read_nircam_frame`` belongs in it, or its photons count twice.
         kernel: Coupling of neighboring pixels, ``NIRCamHeader.coupling_kernel()`` of
             the detector of the fit. It spreads the photon noise of a pixel, so that a
             recorded one holds the sum of its squares. None for no coupling.
