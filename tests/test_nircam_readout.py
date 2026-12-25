@@ -43,13 +43,15 @@ NY, NX = WINDOW.shape
 Y, X = np.indices(WINDOW.shape)
 SOURCE_RADIUS = 6
 EXCLUDE = np.hypot(X - CENTER[0], Y - CENTER[1]) < SOURCE_RADIUS
+# The mean of the flat of the file, which makes a count of the file more electrons.
+FLAT_MEAN = 1.7
 # Photons at this gain, in (DN/s)^2 per DN/s.
-SLOPE = _photon_slope(ramp_readout("MEDIUM8", 5, WINDOW), WINDOW) / GAIN
+SLOPE = _photon_slope(ramp_readout("MEDIUM8", 5, WINDOW), WINDOW) / (GAIN * FLAT_MEAN)
 # A flat in patches of four pixels, 6 percent rms, with the mean of one.
 FLAT = np.random.default_rng(7).normal(1, 0.06, (NY // 4, NX // 4))
 FLAT = np.kron(FLAT / FLAT.mean(), np.ones((4, 4)))
 # As the pipeline has it: with a mean of its own, and without a value in one pixel.
-FLAT_FILE = 1.7 * np.where((X == 50) & (Y == 10), np.nan, FLAT)
+FLAT_FILE = FLAT_MEAN * np.where((X == 50) & (Y == 10), np.nan, FLAT)
 SETTINGS = dict(
     gain_e_per_dn=GAIN,
     subarray=WINDOW,
@@ -57,7 +59,8 @@ SETTINGS = dict(
     n_groups=5,
     exclude=EXCLUDE,
     flat=FLAT_FILE,
-    sky_e_per_s=GAIN * BACKGROUND,
+    sky_e_per_s=GAIN * FLAT_MEAN * BACKGROUND,
+    kernel=None,
 )
 
 
@@ -254,16 +257,23 @@ def test_the_sky_is_counted_once():
 
     The frames say the same with any sky. What the caller names is taken from the read
     noise: twice the light, in both integrations, over twice VAR_RNOISE. The noise of
-    the medians follows the fit against the light, and moves this by 7e-6.
+    the medians follows the fit against the light, and moves this by 7e-6. A pixel that
+    couples to its neighbors holds the sum of the squares of the coupling.
     """
     exposures = _synthetic(2, frame_rms=FRAME_RMS)
     dim, bright = (
-        estimate_read_offsets(exposures, **(SETTINGS | {"sky_e_per_s": GAIN * sky}))[0]
+        estimate_read_offsets(
+            exposures, **(SETTINGS | {"sky_e_per_s": GAIN * FLAT_MEAN * sky})
+        )[0]
         for sky in (0.0, BACKGROUND)
     )
     taken = SLOPE * BACKGROUND / (FLOOR / READ_SCALE)
     np.testing.assert_allclose(dim.rnoise_scale - bright.rnoise_scale, taken, rtol=1e-4)
-    assert dict(bright.provenance)["sky_e_per_s"] == str(GAIN * BACKGROUND)
+    assert dict(bright.provenance)["sky_e_per_s"] == str(GAIN * FLAT_MEAN * BACKGROUND)
+    kernel = [[0.0, 0.02, 0.0], [0.02, 0.92, 0.02], [0.0, 0.02, 0.0]]
+    coupled, _ = estimate_read_offsets(exposures, **(SETTINGS | {"kernel": kernel}))
+    less = (dim.rnoise_scale - coupled.rnoise_scale) / taken
+    np.testing.assert_allclose(less, 0.92**2 + 4 * 0.02**2, rtol=1e-4)
 
 
 @pytest.mark.parametrize(

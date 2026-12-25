@@ -525,6 +525,7 @@ def estimate_read_offsets(
     exclude,
     flat,
     sky_e_per_s,
+    kernel,
     iterations=3,
     clip_sigma=6.0,
 ) -> tuple[ReadNoiseCalibration, dict]:
@@ -588,6 +589,9 @@ def estimate_read_offsets(
             empty sky, such as its zodiacal light and thermal background. There is no
             default, because 0.1 electron/s more or less moves the quoted error of a
             faint source by 4 to 5 percent.
+        kernel: Coupling of neighboring pixels, ``NIRCamHeader.coupling_kernel()`` of
+            the detector of the fit. It spreads the photon noise of a pixel, so that a
+            recorded one holds the sum of its squares. None for no coupling.
         iterations: Number of clipped white fits, including the initial fit.
         clip_sigma: Maximum absolute standardized residual for white fits.
 
@@ -620,9 +624,12 @@ def estimate_read_offsets(
         )
     if flat is None and any(e.get("s_flat") == "COMPLETE" for e in exposures):
         raise ValueError("the files were divided by a flat: give it as flat")
+    # Counts times the flat over its mean are the light of the mean pixel of the flat.
+    gain = gain_e_per_dn * _relative_flat(flat, subarray.shape)[2]
     photon = _photon_slope(ramp_readout(read_pattern, n_groups, subarray), subarray)
+    photon *= 1.0 if kernel is None else np.sum(np.square(kernel))
     pairs = partial(
-        _pairs, exposures, subarray.shape, flat, exclude, sky_e_per_s / gain_e_per_dn
+        _pairs, exposures, subarray.shape, flat, exclude, sky_e_per_s / gain
     )
     intercept, slope, lines, (variance, light, read, own), part = _fit_white(
         pairs, exclude, subarray.fast_axis, iterations, clip_sigma
@@ -688,10 +695,8 @@ def estimate_read_offsets(
         level_rms=float(rms[3]),
         variance_floor=float(intercept * gain_e_per_dn**2 / 2),
         variance_slope=float(slope * gain_e_per_dn),
-        rnoise_scale=float(
-            (variance - photon / gain_e_per_dn * light - part * own) / read
-        ),
-        photon_scale=float(slope * gain_e_per_dn / photon) if slope else np.nan,
+        rnoise_scale=float((variance - photon / gain * light - part * own) / read),
+        photon_scale=float(slope * gain / photon) if slope else np.nan,
         gain_e_per_dn=gain_e_per_dn,
         subarray=subarray,
         read_pattern=read_pattern,
