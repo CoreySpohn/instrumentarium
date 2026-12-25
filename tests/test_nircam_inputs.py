@@ -408,11 +408,13 @@ class TestFromBundle:
         with pytest.raises(ValueError, match="BUNIT"):
             NIRCamInputs.from_bundle(tmp_path)
 
-    def test_checksum_mismatch_fails(self, tmp_path):
+    @pytest.mark.parametrize("stated", ["0" * 64, None])
+    def test_checksum_mismatch_fails(self, tmp_path, stated):
+        """Fails if a file is read whose checksum is wrong or was never stated."""
         amp = _asymmetric_pupil(NPUP)
         _write_bundle(tmp_path, amp, np.zeros_like(amp))
         manifest = json.loads((tmp_path / "manifest.json").read_text())
-        manifest["bundle_files"]["pupil_amplitude"]["sha256"] = "0" * 64
+        manifest["bundle_files"]["pupil_amplitude"]["sha256"] = stated
         (tmp_path / "manifest.json").write_text(json.dumps(manifest))
         with pytest.raises(ValueError, match="sha256"):
             NIRCamInputs.from_bundle(tmp_path)
@@ -481,28 +483,32 @@ MASK_PIXSCALE = 0.05
 # of MASK_PIXSCALE), where the working-precision profile and the reference agree on
 # which side a sample lies.
 BUNDLE_BOX = ((0.12, 0.52, 0.22, None, 0.3),)
+MASK_CENTER = (0.10, -0.15)  # where the mask was shifted to, arcsec along x and y
 
 
 def _sampled_mask():
     theta = (np.arange(MASK_NPIX) - MASK_NPIX / 2) * MASK_PIXSCALE
     return _reference_mask(
-        theta[np.newaxis, :], theta[:, np.newaxis], regions=BUNDLE_BOX
+        theta[np.newaxis, :],
+        theta[:, np.newaxis],
+        center=MASK_CENTER,
+        regions=BUNDLE_BOX,
     )
 
 
-def _write_masked_bundle(directory, *, si_opd_m=None, sampled_mask=None):
+def _write_masked_bundle(directory, *, sampled_mask=None, stop_scale=1.0):
     amp = _asymmetric_pupil(NPUP)
     _write_bundle(directory, amp, _asymmetric_opd_nm(NPUP) * NM_TO_M)
     manifest = json.loads((directory / "manifest.json").read_text())
     files = manifest["bundle_files"]
+    stop_cards = _pupil_cards(
+        NPUP, content="amplitude_transmission", bunit="", plane="lyot_pupil"
+    )
+    stop_cards["PIXSCALE"] *= stop_scale
     files["lyot_stop"] = {
         "file": "lyot_stop.fits",
         "sha256": _write_header_array(
-            directory / "lyot_stop.fits",
-            _exit_lyot(NPUP),
-            _pupil_cards(
-                NPUP, content="amplitude_transmission", bunit="", plane="lyot_pupil"
-            ),
+            directory / "lyot_stop.fits", _exit_lyot(NPUP), stop_cards
         ),
     }
     si_cards = _pupil_cards(
@@ -513,7 +519,7 @@ def _write_masked_bundle(directory, *, si_opd_m=None, sampled_mask=None):
         "file": "si_wfe_opd.fits",
         "sha256": _write_header_array(
             directory / "si_wfe_opd.fits",
-            _exit_si_opd_nm(NPUP) * NM_TO_M if si_opd_m is None else si_opd_m,
+            _exit_si_opd_nm(NPUP) * NM_TO_M,
             si_cards,
             extensions=(
                 ("SUPPORT", _exit_support(NPUP), {"CONTENT": "amplitude_transmission"}),
@@ -551,8 +557,8 @@ def _write_masked_bundle(directory, *, si_opd_m=None, sampled_mask=None):
                     "amplitude": 0.3,
                 }
             ],
-            "shift_x": None,
-            "shift_y": None,
+            "shift_x": MASK_CENTER[0],
+            "shift_y": MASK_CENTER[1],
             "rotation": None,
         },
     }
@@ -592,14 +598,19 @@ class TestFromBundleMasked:
         assert [float(r.amplitude) for r in mask.regions] == [
             float(r.amplitude) for r in want
         ]
-        assert mask.center_arcsec == (0.0, 0.0)
+        assert mask.center_arcsec == MASK_CENTER
         check = inputs.provenance["focal_mask_check"]
         assert check["max_abs_diff_analytic_vs_sampled"] <= float(ulps(64, 1.0))
 
-    def test_sampled_mask_that_disagrees_with_analytic_fails(self, tmp_path):
+    def test_parts_that_disagree_fail(self, tmp_path):
+        """Fails if a mask beside its record, or a stop on another scale, is taken."""
         sampled = _sampled_mask()
-        sampled[10, 12] += 1e-3  # far above the float32 profile tolerance
-        with pytest.raises(ValueError, match="analytic"):
-            NIRCamInputs.from_bundle(
-                _write_masked_bundle(tmp_path, sampled_mask=sampled)
-            )
+        sampled[10, 12] += 1e-5  # above the float32 profile tolerance, 8e-6
+        for changes, why in (
+            ({"sampled_mask": sampled}, "analytic"),
+            ({"stop_scale": 1.01}, "lyot_stop grid does not match the pupil grid"),
+        ):
+            folder = tmp_path / why.split()[0]
+            folder.mkdir()
+            with pytest.raises(ValueError, match=why):
+                NIRCamInputs.from_bundle(_write_masked_bundle(folder, **changes))

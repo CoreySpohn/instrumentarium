@@ -292,13 +292,15 @@ def test_uneven_noise_and_unequal_column_counts():
     assert _median_variance(50 + 50 / 3, 100) == pytest.approx(np.pi * 1.5**2 / 200)
 
 
-def test_white_noise_alone_has_no_level():
-    """The mean of the estimate is zero if the noise of the pixels is taken off once.
+def test_noise_and_columns_alone_have_no_level():
+    """The mean of the estimate is zero if what lines and pixels put there is taken off.
 
     The noise puts pi / (2 * 192) = 8.2e-3 into the mean of 12 x 16 pixels. That
-    law is for long lines, and 2e-3 of it is left here.
+    law is for long lines, and 2e-3 of it is left here. Columns that scatter by 0.5 put
+    0.25 / 16 = 1.6e-2 there.
     """
-    noise = np.random.default_rng(0).normal(size=(3000, 12, 16))
+    rng = np.random.default_rng(0)
+    noise = rng.normal(size=(2000, 12, 16)) + 0.5 * rng.normal(size=(2000, 1, 16))
     use, error = np.ones((12, 16), bool), np.full(12, _median_variance(16, 16))
     levels = [_line_variances(*_offsets(d, use), error)[1][3] for d in noise]
     assert abs(np.mean(levels)) < 4e-3

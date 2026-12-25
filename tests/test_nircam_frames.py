@@ -379,7 +379,7 @@ def slopes_by_hand(shape, origin, light, old_weights=False):
     )
 
 
-@pytest.mark.parametrize("version", ["1.20.2", "3.0.0rc1"])
+@pytest.mark.parametrize("version", ["2.0.1", "3.0.0rc1"])
 def test_covariance_of_coupled_slopes(version):
     """Fails if a jump, a weight or the coupling enters the covariance wrongly.
 
@@ -388,7 +388,7 @@ def test_covariance_of_coupled_slopes(version):
     neighbors, which costs up to 1.2 percent of the variance of a sum around saturated
     pixels, and nothing where neighbors weight their ramps alike.
     """
-    old = version == "1.20.2"
+    old = version == "2.0.1"  # the last one with the old weights
     flags, detector = flag_map(), detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flags, old_weights=old)
     exposure, _ = read(planes, detector, HEADER | {"CAL_VER": version})
@@ -744,9 +744,9 @@ def test_flags_are_unknown_or_reported():
     """Fails if a rejected value reaches a fit, or a good slope with a flag is lost."""
     detector = detector_of(origin_yx=(0, 0), shape=None)
     planes = one_file(flag_map())
-    names = ("DO_NOT_USE", "HOT", "WARM", "JUMP_DET", "REFERENCE_PIXEL")
-    for x, name in enumerate(names):
-        planes["dq"][:, 0, x] = 1 << NIRCAM_FLAGS[name]
+    # DO_NOT_USE, HOT, WARM, JUMP_DET and REFERENCE_PIXEL in the table of the pipeline.
+    for x, flag in enumerate((1, 2048, 4096, 4, 2147483648)):
+        planes["dq"][:, 0, x] = flag
     planes["dq"][1:, 0, 3] = 0
     status = np.asarray(read(planes, detector)[1].status)
     assert is_unknown(status[0, :5]).tolist() == [True, True, False, False, True]
@@ -908,7 +908,7 @@ def test_refusals():
     cut = {name: plane[:, 1:] for name, plane in planes.items()}
     averaged = {name: plane[0] for name, plane in planes.items()}
     cases = [
-        ("TGROUP is", planes, detector, {"TGROUP": 9.0}, {}),
+        ("TGROUP is", planes, detector, {"TGROUP": 1.01 * GROUP_TIME_S}, {}),
         ("one group", planes, detector, {"NGROUPS": 1}, {}),
         ("build it without", planes, fills, {}, {}),
         ("rateints or calints", averaged, detector, {}, {}),
@@ -946,11 +946,17 @@ def test_the_read_noise_has_no_default():
 
 
 def test_the_error_of_the_flat_enters_the_variance():
-    """Fails if VAR_FLAT of a file is dropped, or is divided by the integrations."""
+    """Fails if VAR_FLAT of a file is dropped, or is divided by the integrations.
+
+    A pixel whose flat has no error in the file is no pixel with a perfect flat.
+    """
     planes, detector, part = one_file(flag_map()), detector_of(), 0.02
     with_flat = planes | {"var_flat": (part * planes["sci"]) ** 2}
-    exposure, _ = read(planes, detector)
-    other, _ = read(with_flat, detector)
+    with_flat["var_flat"][:, 10, 12] = np.nan
+    exposure, known = read(planes, detector)
+    other, frame = read(with_flat, detector)
+    lost = is_unknown(frame.status) & ~is_unknown(known.status)
+    assert np.argwhere(lost).tolist() == [[10 - ORIGIN[0], 12 - ORIGIN[1]]]
     charge = light_on(detector)
     plain, flat = (e.noise(detector, charge, e.plan) for e in (exposure, other))
     window = tuple(
@@ -958,6 +964,7 @@ def test_the_error_of_the_flat_enters_the_variance():
         for o, i in zip(charge.shape, detector.grid.shape, strict=True)
     )
     used = np.isfinite(planes["sci"]).all(0) & (np.abs(planes["sci"]) > 0).any(0)
+    used[10, 12] = False
     y, x = ORIGIN
     used = used[y : y + WINDOW[0], x : x + WINDOW[1]]
     assert used.sum() > used.size / 2

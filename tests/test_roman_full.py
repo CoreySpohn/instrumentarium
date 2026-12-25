@@ -155,6 +155,12 @@ def test_detector_image_orientation_and_zoom():
     ref = np.roll(np.rot90(np.fliplr(np.asarray(f)), 3), (1, 1), axis=(0, 1))
     ref = ref[32 - 10 : 32 + 11, 32 - 10 : 32 + 11]
     assert np.allclose(np.abs(np.asarray(img)), np.abs(ref), atol=1e-12)
+    # Away from the focus the phase grows as pi c r^2 / lambda, beside a fixed -0.1.
+    even = jnp.ones((64, 64), complex)
+    img = detector_image(even, dx_m=1e-5, lam_m=LAM, defocus_c=2.0, output_dim=21)
+    at = 1e-5 * (np.arange(21) - 10)
+    phase = np.pi * 2.0 * np.add.outer(at**2, at**2) / LAM - 0.1
+    np.testing.assert_allclose(img, np.exp(1j * phase), atol=1e-12)
 
 
 def test_polarization_average_of_unit_piston_is_flat():
@@ -700,6 +706,7 @@ def test_unpolarized_intensity_rejects_invalid_weights_and_pair_arrays():
         (0.5, 0.5),
         (0.2, 0.2, 0.2, 0.2, 0.2),
         (0.25, 0.25, 0.25, 0.5),
+        (0.25, 0.25, 0.25, 0.15),
         (0.25, 0.25, 0.25, 0.25 + 1e-6),
         (0.25, 0.25, 0.25, 0.25 + 2e-12),
     ):
