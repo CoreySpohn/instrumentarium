@@ -10,10 +10,10 @@ from physicaloptix.proper import proper_trim
 
 from instrumentarium.roman import (
     RomanCompact,
-    _roman_tilt,
     dm_median_volts,
     dm_strokes_from_volts,
     dm_surface,
+    source_tilt,
     volts_to_stroke,
 )
 
@@ -645,6 +645,22 @@ def test_volts_to_stroke_resolves_a_narrow_interior_interval(device_nodes):
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_a_voltage_just_below_the_last_knot():
+    """Fails if what is left of a stroke near the end of its table is lost.
+
+    The stroke falls from 1 to 0 over one volt, so 2^-26 V before the end it is 2^-26.
+    """
+    table = jax.numpy.array([[[1.0]], [[0.0]]], dtype=np.float32)
+    stroke = volts_to_stroke(
+        np.array([[1 - 2.0**-26]]),
+        stroke_volts=np.array([0.0, 1.0]),
+        stroke_table_m=table,
+        coupling_volts=np.array([0.0, 1.0]),
+        coupling=jax.numpy.zeros((2, 1, 1, 3, 3), dtype=np.float32),
+    )
+    assert stroke.dtype == np.float32 and stroke.item() == -(2.0**-26)
+
+
 def test_volts_to_stroke_clamps_at_the_ends_of_the_table():
     cal = _calibration(shape=(1, 4))
     # The sum of the penultimate stroke and a rounded full interval loses
@@ -790,7 +806,7 @@ def test_source_tilt_is_the_integer_centred_plane_wave(n):
     """
     diam = 10.0
     px, py = jnp.asarray(1.7), jnp.asarray(-0.6)
-    got = np.asarray(_roman_tilt(n, diam, px, py))
+    got = np.asarray(source_tilt(n, diam, py, px, 1.0, 1.0))
     idx = np.arange(n) - n // 2
     want = np.exp(
         2j * np.pi * (float(px) * idx[None, :] + float(py) * idx[:, None]) / diam

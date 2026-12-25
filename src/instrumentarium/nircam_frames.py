@@ -20,7 +20,7 @@ from chargedup.integration import IntegratingDetector
 from chargedup.response import ChargeResponse
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.observatory import ZeroPoint
-from hwoutils.constants import rad2arcsec
+from hwoutils.constants import deg2arcsec, rad2arcsec
 from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
@@ -397,7 +397,7 @@ def _sky_matrix(header):
         return None
     if not 0 < abs(np.linalg.det(matrix)) < np.inf:
         raise ValueError(f"the matrix of the file, {matrix.tolist()}, is singular")
-    return 3600 * matrix
+    return deg2arcsec * matrix
 
 
 def _sides(matrix):

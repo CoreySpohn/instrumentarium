@@ -310,37 +310,49 @@ def _median_variance(density, count):
     return (np.pi / 2) * count / np.where(count > 0, density, 1.0) ** 2
 
 
-def _line_variances(rows, columns, row_error, column_error):
+def _offsets(image, use):
+    """Return the medians of the rows, and those of the columns in two halves.
+
+    The rows are taken off each column by the median of other columns. By that of all
+    columns, one or two pixels of each row would be zero, and these pull a column toward
+    zero. The noise of the two halves, every other row, is independent, so their product
+    holds the scatter of the columns alone. Both are given from the medians of the rows.
+    """
+    rows = _medians(image, use, 1)
+    halves = np.empty((2, image.shape[1]))
+    first = np.arange(image.shape[1]) % 4 < 2
+    for mine in (first, ~first):
+        others = _medians(image, use & ~mine, 1)
+        known = np.isfinite(others)
+        flat = image[:, mine] - (others - np.mean((others - rows)[known]))[:, None]
+        used = use[:, mine] & known[:, None]
+        for half in (0, 1):
+            halves[half, mine] = _medians(flat[half::2], used[half::2], 0)
+    return rows, halves
+
+
+def _line_variances(rows, halves, row_error):
     """Split the lines of one pair into rows, columns, alternating and level."""
-    row_use = np.isfinite(rows)
-    even = np.arange(len(columns)) % 2 == 0
-    groups = [np.isfinite(columns) & parity for parity in (even, ~even)]
-    if row_use.sum() < 2 or min(g.sum() for g in groups) == 0:
-        raise ValueError("need two rows and both column parities per pair")
-    if np.isfinite(columns).sum() < 3:
-        raise ValueError("need at least three usable columns per pair")
-    row_var = rows[row_use].var(ddof=1) - row_error[row_use].mean()
-    # Removing the common level and alternating amplitude costs one fitted
-    # mean per parity. Each column contributes 1 - 1/n to the residual trace.
-    means = [columns[g].mean() for g in groups]
-    amplitude = (means[0] - means[1]) / 2
-    scatter = 0.0
-    for g, mean in zip(groups, means, strict=True):
-        scatter += np.sum((columns[g] - mean) ** 2)
-        scatter -= (g.sum() - 1) * column_error[g].mean()
-    col_var = scatter / (np.isfinite(columns).sum() - 2)
-    amplitude_error = (
-        sum((col_var + column_error[g].mean()) / g.sum() for g in groups) / 4
-    )
+    rows, row_error = (x[np.isfinite(rows)] for x in (rows, row_error))
+    # Columns of one parity from which the same rows were taken.
+    place, use = np.arange(halves.shape[1]) % 4, np.isfinite(halves).all(axis=0)
+    groups = [halves[:, use & (place == i)] for i in range(4)]
+    if rows.size < 2 or min(g.shape[1] for g in groups) == 0 or use.sum() < 5:
+        raise ValueError("need two rows, and five columns with each place in four")
+    row_var = rows.var(ddof=1) - row_error.mean()
+    away = np.hstack([g - g.mean(axis=1, keepdims=True) for g in groups])
+    col_var = np.sum(away[0] * away[1]) / (use.sum() - 4)
+    # The scatter of the columns with the noise that is left in them.
+    seen = np.sum(away.mean(axis=0) ** 2) / (use.sum() - 4)
+    means, share = [g.mean() for g in groups], sum(1 / g.shape[1] for g in groups) / 16
+    amplitude = (means[0] - means[1] + means[2] - means[3]) / 4
     # The row medians hold what the whole frame shares: the level, the mean of the
     # column offsets and the mean of the row offsets and of their noise. The square of
     # their mean, without what the last two put there, is that of the level. The noise
     # of the columns is that of the same pixels and does not count again.
-    common = rows[row_use].mean() + sum(means) / 2
-    spread = rows[row_use].var(ddof=1) / row_use.sum()
-    spread += sum(col_var / g.sum() for g in groups) / 4
-    level = common**2 - spread
-    alternating = amplitude**2 - amplitude_error
+    common = rows.mean() + sum(means) / 4
+    level = common**2 - rows.var(ddof=1) / rows.size - col_var * share
+    alternating = amplitude**2 - seen * share
     return (amplitude, common), (row_var, col_var, alternating, level)
 
 
@@ -360,16 +372,14 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
                 continue
             key = (index, start)
             if iteration == 0:
-                rows = _medians(delta, offset_mask, fast)
-                columns = _medians(
-                    delta - np.expand_dims(rows, fast), offset_mask, slow
+                rows, halves = _offsets(
+                    np.moveaxis(delta, fast, 1), np.moveaxis(offset_mask, fast, 1)
                 )
                 counts = [offset_mask.sum(axis) for axis in (fast, slow)]
-                lines[key] = (rows, columns, counts)
-            rows, columns, counts = lines[key]
-            residual = (
-                delta - np.expand_dims(rows, fast) - np.expand_dims(columns, slow)
-            )
+                lines[key] = (rows, halves, counts)
+            rows, halves, counts = lines[key]
+            columns = np.expand_dims(halves.mean(axis=0), slow)
+            residual = delta - np.expand_dims(rows, fast) - columns
             # An empty offset line has no median to subtract from its source pixels.
             valid &= np.isfinite(residual)
             if iteration == 0:
@@ -434,9 +444,10 @@ def estimate_read_offsets(
     with both offsets measured, including the source. Each nonnegative SCI
     contributes separately to the white variance predictor.
     Within each pair, row medians absorb the frame offset, which is what the
-    level is measured from. Row scatter is centered, column scatter is
-    centered separately for each parity and
-    the alternating amplitude is a contrast of those two parity means.
+    level is measured from. Row scatter is centered and freed of the noise that the
+    white law puts into a median. The columns are measured twice, in every other row,
+    and their scatter is the mean product of the two, centered for each parity. The
+    alternating amplitude is a contrast of the two parity means.
     The first clip uses the median absolute residual. Subsequent fits clip
     against the fitted white law and correct for median noise and covariance
     with pixels used in the medians. A negative slope or rank-deficient rate
@@ -502,18 +513,13 @@ def estimate_read_offsets(
     for index, start, valid, _, rate, _, _ in _pairs(exposures, subarray.shape):
         if (index, start) not in lines:
             continue
-        rows, columns, counts = lines[index, start]
+        rows, halves, counts = lines[index, start]
         inverse = np.where(valid & ~exclude, 1 / np.sqrt(intercept + slope * rate), 0.0)
-        row_error, column_error = (
-            _median_variance(inverse.sum(axis), n)
-            for axis, n in zip((fast, 1 - fast), counts, strict=True)
-        )
-        (amplitude, common), estimates = _line_variances(
-            rows, columns, row_error, column_error
-        )
+        row_error = _median_variance(inverse.sum(fast), counts[0])
+        (amplitude, common), estimates = _line_variances(rows, halves, row_error)
         variances.append(estimates)
         diagnostics["row"].append(rows)
-        diagnostics["column"].append(columns)
+        diagnostics["column"].append(halves.mean(axis=0))
         diagnostics["alternating"].append(amplitude)
         diagnostics["level"].append(common)
         diagnostics["row_counts"].append(counts[0])
@@ -533,7 +539,7 @@ def estimate_read_offsets(
     provenance = (
         *metadata.items(),
         ("exposures", ",".join(str(exposures[i].get("exposure", i)) for i in used)),
-        ("estimator", "calints-pair-medians-v5"),
+        ("estimator", "calints-pair-medians-v6"),
     )
     # Both integrations contribute an intercept and an offset draw. The rate
     # predictor and pipeline planes already include both integrations.

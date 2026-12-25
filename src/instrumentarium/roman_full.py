@@ -39,11 +39,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import nm2m
-from hwoutils.leaves import canonical, is_traced
+from hwoutils.constants import m2nm, nm2m
+from hwoutils.leaves import as_leaf, canonical, is_traced
 from hwoutils.precision import complex_of, float_dtype, like, precision_of
 from jaxtyping import Array, ArrayLike
-from physicaloptix.elements import array_leaf, noll_zernike
+from physicaloptix.elements import noll_zernike
+from physicaloptix.phasors import opd_phasor
 from physicaloptix.proper import (
     PilotBeam,
     ellipse_mask,
@@ -60,7 +61,7 @@ from physicaloptix.proper import (
     szoom_weights,
 )
 
-from instrumentarium.roman import _roman_tilt, dm_surface
+from instrumentarium.roman import dm_surface, source_tilt
 
 __all__ = [
     "POLARIZATION_PAIRS",
@@ -152,7 +153,7 @@ def compile_train(steps, *, lam_m, n, beam_diameter_m, pupil_diam_pix):
 
 
 def _as_arrays(arrays):
-    return {k: array_leaf(v) for k, v in arrays.items()}
+    return {k: as_leaf(v) for k, v in arrays.items()}
 
 
 class RomanFull(eqx.Module):
@@ -203,7 +204,7 @@ class RomanFull(eqx.Module):
                 a = a * shift_center(self.arrays[ins[1]])
             elif kind == "wavefront":
                 opd = shift_center(like(self.arrays[ins[1]], a))
-                a = a * jnp.exp(2 * jnp.pi * 1j / self.lam_m * opd)
+                a = a * opd_phasor(m2nm * opd, like(m2nm * self.lam_m, a))
             elif kind == "normalize":
                 a = a / jnp.sqrt(jnp.sum(jnp.abs(a) ** 2))
             elif kind == "dm":
@@ -233,7 +234,8 @@ class RomanFull(eqx.Module):
             tilt_deg=g["tilt_deg"],
             flip_lr=g["flip_lr"],
         )
-        return a * jnp.exp(2 * jnp.pi * 1j / self.lam_m * shift_center(2 * surface))
+        opd_nm = 2 * m2nm * shift_center(surface)
+        return a * opd_phasor(opd_nm, like(m2nm * self.lam_m, a))
 
     def _hlc_fpm(self, pupil, ins):
         """Apply the Babinet correction between centered pupil fields."""
@@ -251,33 +253,6 @@ class RomanFull(eqx.Module):
         trimmed = proper_trim(pupil, n_mft)
         wf = mft2(trimmed, sampling, self.pupil_diam_pix, fpm.shape[1], -1)
         return mft2(wf * fpm, sampling, self.pupil_diam_pix, self.n, +1)
-
-
-def source_tilt(n, pupil_diam_pix, source_x_lod, source_y_lod, lam0_m, lam_m):
-    """Entrance tilt for a source offset in lambda0/D.
-
-    As in the prescription, ``source_x_lod`` tilts rows and ``source_y_lod``
-    columns; the detector orientation of :func:`detector_image` puts ``x`` on
-    output columns. Offsets may be traced.
-
-    Args:
-        n: Pupil grid size in samples.
-        pupil_diam_pix: Pupil diameter in samples.
-        source_x_lod: Source offset along x in lambda0/D, where lambda0 is the design
-            wavelength.
-        source_y_lod: Source offset along y in lambda0/D.
-        lam0_m: Design wavelength in meters that defines the offset unit.
-        lam_m: Wavelength in meters of the field being tilted.
-
-    Returns:
-        Complex tilt phasor of shape (n, n) to multiply into the entrance field.
-    """
-    geometry = (source_x_lod, source_y_lod, lam0_m, lam_m, pupil_diam_pix)
-    pupil_diam_pix = like(pupil_diam_pix, geometry)
-    lam0_m, lam_m = like(lam0_m, pupil_diam_pix), like(lam_m, pupil_diam_pix)
-    xt = like(source_y_lod, pupil_diam_pix) * lam0_m / lam_m
-    yt = like(source_x_lod, pupil_diam_pix) * lam0_m / lam_m
-    return _roman_tilt(n, pupil_diam_pix, xt, yt)
 
 
 def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):

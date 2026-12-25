@@ -940,8 +940,10 @@ def test_mirror_outline_names_the_edges():
 def test_the_edges_of_mirror_and_stop_are_free():
     """Fails if an outline is not what the optic draws, or an offset does not reach it.
 
-    The image with the two outlines is that with their samples as arrays. Its
-    slopes in the offset of the gaps and in that of the stop are those of differences.
+    The image with the two outlines is that with their samples as arrays, but for its
+    light: that of an array is the sum of squares, and that of a mirror its open
+    shares. Its slopes in the offset of the gaps and in that of the stop are those of
+    differences.
     """
     mirror, stop = _mirror(), lyot_outline(_lyot(), DIAMETER_M)
     channel = _channel()
@@ -949,9 +951,8 @@ def test_the_edges_of_mirror_and_stop_are_free():
     options |= dict(n_ote_modes=0, n_si_modes=0)
     optic = nircam_optics(channel, BAND, SQUARE, mirror=mirror, stop=stop, **options)
     assert set(optic.entrance.edge_offset_m) == {"gap", "strut", "rim"}
-    drawn = dataclasses.replace(
-        channel, pupil_amplitude=optic.entrance.transmission(), lyot_amplitude=None
-    )
+    shares = optic.entrance.transmission()
+    drawn = dataclasses.replace(channel, pupil_amplitude=shares, lyot_amplitude=None)
     held = nircam_optics(drawn, BAND, SQUARE, stop=stop, **options)
     grid = PixelGrid.regular((9, 9), 0.4 * LOD, "arcsec")
 
@@ -965,6 +966,7 @@ def test_the_edges_of_mirror_and_stop_are_free():
         return moved.columns(AT[1], None, [BAND.center_nm], grid).data
 
     want = held.columns(AT[1], None, [BAND.center_nm], grid).data
+    want = want * jnp.sum(shares**2) / jnp.sum(shares)
     still = jnp.zeros(2)
     np.testing.assert_allclose(image(still), want, rtol=0, atol=1e-10 * want.max())
     slopes = np.asarray(jax.jit(jax.jacfwd(image))(still - 1e-3))
