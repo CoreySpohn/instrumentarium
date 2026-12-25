@@ -246,6 +246,8 @@ def test_parts_of_rows_and_noise_of_neighbors():
         more = np.repeat(parts, PART_COLUMNS, axis=2) + drawn[..., 1:] + drawn[..., :-1]
         exposure["sci"] = exposure["sci"] + more / FLAT
     cal, _ = estimate_read_offsets(exposures, **SETTINGS)
+    once, _ = estimate_read_offsets(exposures, iterations=1, **SETTINGS)
+    np.testing.assert_allclose(once.offsets.part_rms / GAIN, part, rtol=0.2)
     found = np.square([cal.offsets.part_rms, cal.offsets.row_rms]) / GAIN**2
     np.testing.assert_allclose(found, [part**2, RMS[0] ** 2], rtol=0.2)
     read = READ_SCALE * (1 + own**2 / FLOOR)

@@ -627,7 +627,9 @@ class SlopeNoise(eqx.Module):
             # of them than the whole frame does.
             own = detector.recorded(jnp.sum(planes**2, axis=0))
             total = sum(width**2 for width in widths.values())
-            after = after + (own - shared) * total
+            # Equal weights minimize the sum of squares. Roundoff can move
+            # it below that bound and invalidate an otherwise exact read.
+            after = after + jnp.maximum(own - shared, 0.0) * total
             scaled = {k: (v * jnp.sqrt(shared))[None] for k, v in widths.items()}
             offsets = ReadOffsets(**scaled, part_columns=PART_COLUMNS)
         return GridNoise(

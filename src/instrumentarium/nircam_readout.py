@@ -470,7 +470,9 @@ def _fit_white(pairs, exclude, fast_axis, iterations, clip_sigma):
                 sigma = np.sqrt(intercept + slope * np.maximum(light, 0))
             keep = valid & (np.abs(residual) <= clip_sigma * sigma)
             y = residual[keep] ** 2
-            if iteration:
+            if iteration or iterations == 1:
+                # The single pass has a robust common scale, before any refit.
+                sigma = np.broadcast_to(sigma, delta.shape)
                 # Subtract median noise everywhere. Only pixels used in the
                 # median have covariance sigma / sum(1/sigma) with it.
                 indices = np.nonzero(keep)
