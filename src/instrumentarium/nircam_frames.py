@@ -38,6 +38,7 @@ from instrumentarium.nircam_readout import (
     NIRCamSubarray,
     ReadNoiseCalibration,
     _dn_scale,
+    _relative_flat,
 )
 
 __all__ = [
@@ -246,10 +247,7 @@ def nircam_detector(
     basis = _pixel_basis(basis_arcsec, subarray)
     support, gain = None, calibration.gain_e_per_dn
     if flat is not None:
-        flat = np.asarray(flat, dtype=np.float64)
-        support = np.isfinite(flat) & (flat > 0)
-        mean = flat[support].mean()
-        flat = np.where(support, flat, 1.0) / mean
+        flat, support, mean = _relative_flat(flat, subarray.shape)
         gain = gain * mean / _relative_area(basis, calibration)
     width = calibration.diffusion_sigma_um
     if max_diffusion_sigma_um is None:
@@ -666,7 +664,8 @@ def read_nircam_frame(
             ``ReadNoiseCalibration`` of this subarray, read pattern and number of
             groups, from ``estimate_read_offsets``: its ``rnoise_scale`` multiplies
             VAR_RNOISE, and its offsets of rows and columns and its level of each
-            integration enter the noise. Or the
+            integration enter the noise. With a level the detector needs the flat that
+            the file was divided by. Or the
             word ``"file"``: VAR_RNOISE is taken as it is and nothing is shared
             between pixels of a line.
         read_noise_dn: Image of the reference file that the header names in R_READNO,
@@ -692,6 +691,13 @@ def read_nircam_frame(
     calibration_of_noise, scale = _read_noise_choice(noise_calibration)
     if n_groups < 2:
         raise ValueError("a ramp of one group has no slope")
+    divided = header.get("S_FLAT") == "COMPLETE" and detector.hardware.flat is None
+    if divided and calibration_of_noise is not None and calibration_of_noise.level_rms:
+        raise ValueError(
+            "the file was divided by a flat, and so was the offset that each frame got "
+            "before: build the detector with the flat of the pipeline, or the flat's "
+            "structure is left as noise that neighboring pixels share"
+        )
     if detector.hardware.full_well_e is not None:
         raise ValueError(
             "the pipeline has left out the groups of a ramp that were full, and a "
@@ -888,7 +894,7 @@ def _widths(calibration, header, subarray, flat_gain):
     offsets = calibration.offsets
     if offsets.fast_axis % 2 != 1 or abs(int(header["FASTAXIS"])) != 1:
         raise ValueError("offsets need rows along the last axis")
-    # Measured in counts that were divided by the flat.
+    # Measured in counts times the flat over its mean, as the data here are.
     widths = [offsets.row_rms, offsets.column_rms, offsets.alternating_rms]
     if calibration.level_rms is not None:
         widths.append(as_float_leaf(calibration.level_rms))

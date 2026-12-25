@@ -88,13 +88,16 @@ observatory = Observatory(
 )
 
 # The read noise, from dark differences of the same files, then the frames.
+units = {"bunit": "BUNIT", "photmjsr": "PHOTMJSR", "s_flat": "S_FLAT"}
 noise, report = nircam.estimate_read_offsets(
-    [planes | {"bunit": h["BUNIT"], "photmjsr": h["PHOTMJSR"]} for planes, h in files],
+    [planes | {name: h[key] for name, key in units.items()} for planes, h in files],
     gain_e_per_dn=calibration.gain_e_per_dn,
     subarray=subarray,
     read_pattern=header["READPATT"],
     n_groups=header["NGROUPS"],
     exclude=source_mask,
+    flat=flat,
+    sky_e_per_s=sky_e_per_s,
 )
 pairs = [
     read_nircam_frame(
@@ -137,6 +140,10 @@ What the caller still has to say, because no public file says it:
 - `flat`, `origin_yx`: the flat field reference file of the header and where the window of
   80 pixels lies in the subarray.
 - `source_mask`: pixels with a source, left out of the read noise.
+- `sky_e_per_s`: the light that the scene `sky` has in an empty pixel, zodiacal light and
+  thermal background together. The read noise is what the variance of the frames leaves
+  after the photon noise of this light, so the two have to say the same. The frames
+  cannot say it, because the electronic offset of each integration hides it.
 - `maps`, `names`: the amplitude modes, for example the `B` of
   `physicaloptix.zernike_basis` of the entrance grid.
 - The scene `sky`, and the widths `amplitude_sd` and `stop_sd_m` with the other

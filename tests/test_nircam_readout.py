@@ -21,6 +21,7 @@ from instrumentarium.nircam_readout import (
     _line_variances,
     _median_variance,
     _offsets,
+    _photon_slope,
 )
 
 DECISIONS = {
@@ -31,8 +32,7 @@ GAIN = 2.5
 PHOTMJSR = 2.486
 FRAME_RMS = 4.0  # Four times the faint-level white RMS in DN/s.
 FLOOR = 0.9
-SLOPE = 0.005
-SCALES = (1.5, 0.8)
+READ_SCALE = 1.5
 RMS = (0.55, 0.44, 0.23)
 BACKGROUND = 20.0
 SOURCE = 500.0
@@ -42,12 +42,21 @@ NY, NX = WINDOW.shape
 Y, X = np.indices(WINDOW.shape)
 SOURCE_RADIUS = 6
 EXCLUDE = np.hypot(X - CENTER[0], Y - CENTER[1]) < SOURCE_RADIUS
+# Photons at this gain, in (DN/s)^2 per DN/s.
+SLOPE = _photon_slope(ramp_readout("MEDIUM8", 5, WINDOW), WINDOW) / GAIN
+# A flat in patches of four pixels, 6 percent rms, with the mean of one.
+FLAT = np.random.default_rng(7).normal(1, 0.06, (NY // 4, NX // 4))
+FLAT = np.kron(FLAT / FLAT.mean(), np.ones((4, 4)))
+# As the pipeline has it: with a mean of its own, and without a value in one pixel.
+FLAT_FILE = 1.7 * np.where((X == 50) & (Y == 10), np.nan, FLAT)
 SETTINGS = dict(
     gain_e_per_dn=GAIN,
     subarray=WINDOW,
     read_pattern="MEDIUM8",
     n_groups=5,
     exclude=EXCLUDE,
+    flat=FLAT_FILE,
+    sky_e_per_s=GAIN * BACKGROUND,
 )
 
 
@@ -80,23 +89,24 @@ def test_subarray_and_group_timing():
 
 
 def _synthetic(pairs, rms=RMS, *, frame_rms=0, photmjsr=None):
-    """Draw in DN/s, optionally delivering SCI and both variances in MJy/sr units.
+    """Draw in DN/s, optionally delivering SCI and the variance in MJy/sr units.
 
-    ``frame_rms`` is the width of a level that each integration has of its own.
+    ``frame_rms`` is the width of a level that each integration has of its own. Light
+    passes the flat, the offsets are added, and the file is divided by the flat.
     """
     rng = np.random.default_rng(0)
     exposures = []
     n = 2 * pairs + 1
-    rate = np.where(EXCLUDE, SOURCE, BACKGROUND)
+    rate = np.where(EXCLUDE, SOURCE, BACKGROUND) * FLAT
     for i in range(4):
-        read = np.full((n, NY, NX), FLOOR / SCALES[0])
-        poisson = np.broadcast_to(rate * SLOPE / SCALES[1], read.shape)
+        read = np.full((n, NY, NX), FLOOR / READ_SCALE) / FLAT**2
         sci = rate + rng.normal(size=read.shape) * np.sqrt(FLOOR + SLOPE * rate)
         sci += rng.normal(size=(n, NY, 1)) * rms[0]
         sci += rng.normal(size=(n, 1, NX)) * rms[1]
         sci += rng.normal(size=(n, 1, 1)) * rms[2] * (-1) ** X
         if frame_rms:
             sci += rng.normal(size=(n, 1, 1)) * frame_rms
+        sci /= FLAT
         dq = np.zeros_like(sci, dtype=np.uint32)
         dq[::2, 0, 0] = 1
         dq[1::2, 0, 1:3] = (2, 4)
@@ -110,13 +120,12 @@ def _synthetic(pairs, rms=RMS, *, frame_rms=0, photmjsr=None):
             units = dict(bunit="MJy/sr", photmjsr=photmjsr)
             sci *= photmjsr
             read *= photmjsr**2
-            poisson = poisson * photmjsr**2
         exposures.append(
             dict(
                 sci=sci,
                 dq=dq,
                 var_rnoise=read,
-                var_poisson=poisson,
+                s_flat="COMPLETE",
                 programme="synthetic",
                 observation="trial",
                 exposure=str(i),
@@ -142,7 +151,7 @@ def test_recovery_and_orientation():
     provenance = dict(cal.provenance)
     assert provenance["exposures"] == "0,1,2,3"
     count = 4 * 24
-    pixels = int((~EXCLUDE).sum() - 5)
+    pixels = int((~EXCLUDE).sum() - 6)
     np.testing.assert_array_equal(diag["pixel_counts"], np.full(count, pixels))
     white = FLOOR + SLOPE * np.array([BACKGROUND, SOURCE])
     median = np.pi * white[0] / 2
@@ -164,8 +173,8 @@ def test_recovery_and_orientation():
     for name, measured, expected, se in (
         ("slope", cal.variance_slope / GAIN, SLOPE, slope_se),
         ("floor", cal.variance_floor / GAIN**2, FLOOR, floor_se),
-        ("rnoise", cal.rnoise_scale, SCALES[0], floor_se * SCALES[0] / FLOOR),
-        ("poisson", cal.poisson_scale, SCALES[1], slope_se * SCALES[1] / SLOPE),
+        ("rnoise", cal.rnoise_scale, READ_SCALE, se_low * READ_SCALE / FLOOR),
+        ("photon", cal.photon_scale, 1.0, slope_se / SLOPE),
     ):
         assert abs(measured - expected) < _sigma(name) * se, name
 
@@ -174,17 +183,18 @@ def test_recovery_and_orientation():
 
     # Transposing the same pixels preserves every signed pair estimate.
     for exp in exposures:
-        for key in ("sci", "dq", "var_rnoise", "var_poisson"):
+        for key in ("sci", "dq", "var_rnoise"):
             exp[key] = exp[key].swapaxes(1, 2)
     swapped = replace(WINDOW, shape=(NX, NY), fast_axis=0)
     other, transposed = estimate_read_offsets(
-        exposures, **(SETTINGS | dict(subarray=swapped, exclude=EXCLUDE.T))
+        exposures,
+        **(SETTINGS | dict(subarray=swapped, exclude=EXCLUDE.T, flat=FLAT_FILE.T)),
     )
     assert other.offsets.fast_axis == 0
     for name in diag:
         np.testing.assert_array_equal(diag[name], transposed[name])
     # The fit reorders pixels in each QR reduction.
-    for field in ("variance_floor", "variance_slope", "rnoise_scale", "poisson_scale"):
+    for field in ("variance_floor", "variance_slope", "rnoise_scale", "photon_scale"):
         value = getattr(cal, field)
         assert abs(getattr(other, field) - value) <= ulps(NY * NX, value)
     for field in ("row_rms", "column_rms", "alternating_rms"):
@@ -212,6 +222,39 @@ def test_exposure_units():
             estimate_read_offsets(
                 [dict(exposure, bunit="MJy/sr", **metadata)], **SETTINGS
             )
+
+
+def test_the_sky_is_counted_once():
+    """Fails if the read noise keeps photons that the law of a frame adds again.
+
+    The frames say the same with any sky. What the caller names is taken from the read
+    noise: twice the light, in both integrations, over twice VAR_RNOISE. The noise of
+    the medians follows the fit against the light, and moves this by 7e-6.
+    """
+    exposures = _synthetic(2, frame_rms=FRAME_RMS)
+    dim, bright = (
+        estimate_read_offsets(exposures, **(SETTINGS | {"sky_e_per_s": GAIN * sky}))[0]
+        for sky in (0.0, BACKGROUND)
+    )
+    taken = SLOPE * BACKGROUND / (FLOOR / READ_SCALE)
+    np.testing.assert_allclose(dim.rnoise_scale - bright.rnoise_scale, taken, rtol=1e-4)
+    assert dict(bright.provenance)["sky_e_per_s"] == str(GAIN * BACKGROUND)
+
+
+@pytest.mark.parametrize(
+    ("bad", "message"),
+    [
+        ({"sky_e_per_s": None}, "that the model of the fit has"),
+        ({"sky_e_per_s": -0.1}, "that the model of the fit has"),
+        ({"sky_e_per_s": np.nan}, "that the model of the fit has"),
+        ({"flat": None}, "divided by a flat"),
+        ({"flat": FLAT.T}, "expected a flat of shape"),
+    ],
+)
+def test_the_sky_and_the_flat_have_to_be_said(bad, message):
+    """Fails if a noise is measured without the sky of the model or beside the flat."""
+    with pytest.raises(ValueError, match=message):
+        estimate_read_offsets(_synthetic(1), **(SETTINGS | bad))
 
 
 def test_uneven_noise_and_unequal_column_counts():
@@ -275,8 +318,7 @@ def test_missing_lines_preserve_parity():
     # A jump across the source disk must leave both offset medians unchanged.
     exposure["sci"][0, EXCLUDE] = 1e6
     only_background, changed = estimate_read_offsets([exposure], **SETTINGS)
-    assert np.isnan(only_background.rnoise_scale)
-    assert np.isnan(only_background.poisson_scale)
+    assert only_background.rnoise_scale > 0
     for name in diag:
         np.testing.assert_array_equal(diag[name], changed[name])
     assert diag["row_counts"][0, row] == diag["column_counts"][0, 0] == 0

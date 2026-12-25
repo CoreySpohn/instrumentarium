@@ -38,7 +38,11 @@ from instrumentarium.nircam_frames import (
     open_nircam_file,
     read_nircam_frame,
 )
-from instrumentarium.nircam_readout import NIRCAM_FULL_WELL_E, ReadOffsetRms
+from instrumentarium.nircam_readout import (
+    NIRCAM_FULL_WELL_E,
+    ReadOffsetRms,
+    _photon_slope,
+)
 
 DECISIONS = {
     cell: register(f"slope scatter {cell}", tails=2, level=1e-4 / len(SLOPE_CELLS))
@@ -231,7 +235,7 @@ def one_file(flags, **options):
 
 
 def offsets_calibration():
-    """The offsets as they are measured, in counts divided by the flat."""
+    """The offsets as they are measured, in counts times the flat over its mean."""
     widths = np.array(OFFSETS_E_PER_S) / flat_map().mean()
     level = LEVEL_E_PER_S / flat_map().mean()
     known = (GAIN, SUBARRAY, "SHALLOW4", N_GROUPS)
@@ -834,6 +838,12 @@ def test_factors_of_an_unbroken_ramp(pattern):
     np.testing.assert_allclose(
         photon[-1, 0] * scale / ramp.frames_per_ramp, expected, rtol=1e-12
     )
+    # The read noise is measured beside the same photon noise.
+    window = dataclasses.replace(SUBARRAY, frame_time_s=2.0)
+    group_time_s = 2.0 * (n_frames + gap)
+    np.testing.assert_allclose(
+        _photon_slope(ramp, window), photon[-1, 0] / group_time_s, rtol=1e-12
+    )
     expected = ramp.read_variance(plan, jnp.ones(()), jnp.sqrt(n_frames * 1.0))
     np.testing.assert_allclose(
         read_noise[-1, 0] * (n_groups - 1) ** 2, expected, rtol=1e-12
@@ -862,6 +872,7 @@ def test_refusals():
         ("build it without", planes, fills, {}, {}),
         ("rateints or calints", averaged, detector, {}, {}),
         ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
+        ("was the offset that each frame", planes, bare, {}, measured),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),
         ("east left", planes, detector, {"VPARITY": 1}, {}),
         ("measured with", planes, detector, {}, {"noise_calibration": fewer}),

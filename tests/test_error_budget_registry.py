@@ -21,7 +21,7 @@ READOUT_CELLS = (
     "floor",
     "slope",
     "rnoise",
-    "poisson",
+    "photon",
     "zero row",
     "zero column",
     "zero alternating",

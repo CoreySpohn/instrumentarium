@@ -1,10 +1,12 @@
 """NIRCam read timing and calibration of native calints rate images."""
 
 from dataclasses import dataclass
+from functools import partial
 from statistics import NormalDist
 
 import numpy as np
 from chargedup import RampReadout
+from optixstuff import FramePlan
 
 __all__ = [
     "NIRCAM_FILTER_SHIFTS_PX",
@@ -220,15 +222,17 @@ class ReadNoiseCalibration:
         offsets: Shared read offset RMS values in electron/s.
         variance_floor: Zero-rate white variance in (electron/s)**2.
         variance_slope: White variance per electron/s, in electron/s.
-        rnoise_scale: Diagnostic multiplier of VAR_RNOISE.
-        poisson_scale: Diagnostic multiplier of VAR_POISSON.
+        rnoise_scale: What times VAR_RNOISE is the read noise: the variance of pixels
+            without a source, less the photon noise of the empty sky.
+        photon_scale: Diagnostic: ``variance_slope`` over that of photons at this gain.
+            It means nothing if no pixel is bright, and NaN is no slope at all.
         gain_e_per_dn: Electrons per data number.
         subarray: Window in the native detector frame.
         read_pattern: READPATT name.
         n_groups: Number of groups per integration.
         product_level: Pipeline product used for calibration.
-        provenance: Program, observation, exposures, input units, PHOTMJSR
-            and estimator version.
+        provenance: Program, observation, exposures, input units, PHOTMJSR, light of
+            the empty sky, whether a flat was taken out, and estimator version.
         level_rms: Standard deviation in electron/s of the offset that all pixels
             of one integration share, beside ``offsets``. None if it was not
             measured.
@@ -238,7 +242,7 @@ class ReadNoiseCalibration:
     variance_floor: float
     variance_slope: float
     rnoise_scale: float
-    poisson_scale: float
+    photon_scale: float
     gain_e_per_dn: float
     subarray: NIRCamSubarray
     read_pattern: str
@@ -264,45 +268,73 @@ def _dn_scale(exposure):
     return scale
 
 
-def _pairs(exposures, shape):
-    """Yield finite pair planes in DN units, dropping unpaired integrations."""
+def _relative_flat(flat, shape):
+    """Return a flat over its mean, where it says something, and its mean.
+
+    A pixel where it is zero or not finite counts as one, as it does in the pipeline.
+    """
+    if flat is None:
+        return np.ones(shape), np.ones(shape, dtype=bool), 1.0
+    flat = np.asarray(flat, dtype=np.float64)
+    if flat.shape != tuple(shape):
+        raise ValueError(f"expected a flat of shape {tuple(shape)}, got {flat.shape}")
+    support = np.isfinite(flat) & (flat > 0)
+    mean = flat[support].mean()
+    return np.where(support, flat, 1.0) / mean, support, mean
+
+
+def _pairs(exposures, shape, flat, exclude, sky):
+    """Yield finite pair planes in DN units, dropping unpaired integrations.
+
+    They are counts as the detector gave them, before the pipeline divided by its flat.
+    The light, summed over both, is that beyond the median of the pixels without a
+    source, plus the light ``sky`` of an empty one. The median itself is mostly the
+    offset of the frame.
+    """
+    flat, support, _ = _relative_flat(flat, shape)
     for index, exposure in enumerate(exposures):
-        scale = _dn_scale(exposure)
-        sci, dq, read, poisson = (
-            np.asarray(exposure[key])
-            for key in ("sci", "dq", "var_rnoise", "var_poisson")
+        scale = _dn_scale(exposure) / flat
+        sci, dq, read = (
+            np.asarray(exposure[key]) for key in ("sci", "dq", "var_rnoise")
         )
         if (
             sci.ndim != 3
             or sci.shape[1:] != shape
-            or any(plane.shape != sci.shape for plane in (dq, read, poisson))
+            or any(plane.shape != sci.shape for plane in (dq, read))
         ):
             raise ValueError(
-                f"expected four planes of shape (nints, {shape[0]}, {shape[1]})"
+                f"expected three planes of shape (nints, {shape[0]}, {shape[1]})"
             )
         for start in range(0, len(sci) - 1, 2):
             pair = slice(start, start + 2)
-            valid = ((dq[pair] & 7) == 0).all(axis=0)
-            for plane in (sci, read, poisson):
+            valid = support & ((dq[pair] & 7) == 0).all(axis=0)
+            for plane in (sci, read):
                 valid &= np.isfinite(plane[pair]).all(axis=0)
             if not valid.any():
                 continue
-            science, r, p = (
+            science, r = (
                 np.where(valid, plane[pair], 0).astype(np.float64)
-                for plane in (sci, read, poisson)
+                for plane in (sci, read)
             )
-            if scale != 1:
-                science /= scale
-                r /= scale**2
-                p /= scale**2
-            a, b = science
-            rate = np.maximum(a, 0) + np.maximum(b, 0)
-            yield index, start, valid, a - b, rate, r.sum(0), p.sum(0)
+            a, b = science / scale
+            empty = valid & ~exclude
+            level = np.median((a + b)[empty]) if empty.any() else 0.0
+            light = a + b - level + 2 * sky
+            yield index, start, valid, a - b, light, (r / scale**2).sum(0)
 
 
 def _medians(image, valid, axis):
     """Keep empty lines masked without taking a median of an empty slice."""
     return np.ma.median(np.ma.array(image, mask=~valid), axis=axis).filled(np.nan)
+
+
+def _photon_slope(ramp, subarray):
+    """Return the photon variance of a slope over the rate, in electrons and seconds.
+
+    The weights of the groups are those of a faint pixel, all alike.
+    """
+    whole = float(ramp.variance_per_electron(FramePlan(1.0, 1))) * ramp.frames_per_ramp
+    return whole / (ramp.effective_frames**2 * subarray.frame_time_s)
 
 
 def _median_variance(density, count):
@@ -319,9 +351,8 @@ def _offsets(image, use):
     of the columns alone. Both are given from the medians of the rows.
 
     The halves are blocks of 16 rows in turn, because rows side by side share noise. In
-    eight pairs of a real visit the variance of the columns was 4.9e-4 (DN/s)**2 from
-    alternate rows, 4.8e-4 from these blocks, and 4.3e-4 from the upper and the lower
-    half of the frame, since a part of the pattern leans by a column in about 70 rows.
+    eight pairs of a real visit the variance of the columns was 3.6e-4 (DN/s)**2 from
+    alternate rows, and 3.5e-4 from these blocks and from the upper and the lower half.
     """
     rows = _medians(image, use, 1)
     halves = np.empty((2, image.shape[1]))
@@ -363,17 +394,27 @@ def _line_variances(rows, halves, row_error):
     return (amplitude, common), (row_var, col_var, alternating, level)
 
 
-def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
-    """Refit clipped white variance, retaining only line summaries between passes."""
-    fast = subarray.fast_axis % 2
+def _fit_white(pairs, exclude, fast_axis, iterations, clip_sigma):
+    """Refit clipped white variance, retaining only line summaries between passes.
+
+    Args:
+        pairs: Function that yields the pairs of ``_pairs`` anew.
+        exclude: Pixels with a source.
+        fast_axis: Axis of an image along a row.
+        iterations: Number of fits.
+        clip_sigma: Largest residual that enters, in standard deviations.
+
+    Returns:
+        Variance without light, its slope in the light, the medians of the lines, and
+        the sums of variance, light and VAR_RNOISE over the pixels without a source.
+    """
+    fast = fast_axis % 2
     slow = 1 - fast
     lines = {}
     intercept = slope = 0.0
     for iteration in range(iterations):
-        factors = []
-        for index, start, valid, delta, rate, read, poisson in _pairs(
-            exposures, subarray.shape
-        ):
+        factors, empty = [], np.zeros(3)
+        for index, start, valid, delta, light, read in pairs():
             offset_mask = valid & ~exclude
             if not offset_mask.any():
                 continue
@@ -393,7 +434,7 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
                 # A single jump must not set the clipping scale for the first fit.
                 sigma = np.median(np.abs(residual[valid])) / NormalDist().inv_cdf(0.75)
             else:
-                sigma = np.sqrt(intercept + slope * rate)
+                sigma = np.sqrt(intercept + slope * np.maximum(light, 0))
             keep = valid & (np.abs(residual) <= clip_sigma * sigma)
             y = residual[keep] ** 2
             if iteration:
@@ -406,11 +447,11 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
                     density = np.where(offset_mask, 1 / sigma, 0).sum(axis)
                     error = _median_variance(density, n)
                     y += 2 * in_sample_sigma / density[line] - error[line]
-            # QR preserves both least-squares problems without stacking a cube
-            # of all retained pixels or squaring the design condition number.
-            design = np.column_stack(
-                (np.ones(y.size), rate[keep], read[keep], poisson[keep], y)
-            )
+            dark = offset_mask[keep]
+            empty += [y[dark].sum(), light[keep][dark].sum(), read[keep][dark].sum()]
+            # QR preserves the least-squares problem without stacking a cube of all
+            # retained pixels or squaring the design condition number.
+            design = np.column_stack((np.ones(y.size), np.maximum(light[keep], 0), y))
             factors.append(np.linalg.qr(design, mode="r"))
         if not factors:
             raise ValueError("no usable integration pairs")
@@ -424,10 +465,7 @@ def _fit_white(exposures, subarray, exclude, iterations, clip_sigma):
             slope = 0.0
         if intercept <= 0:
             raise ValueError("no positive white variance floor in the retained pairs")
-    scales, _, rank, _ = np.linalg.lstsq(matrix[:, 2:4], target, rcond=None)
-    if rank < 2:
-        scales = np.full(2, np.nan)
-    return intercept, slope, scales, lines
+    return intercept, slope, lines, empty
 
 
 def estimate_read_offsets(
@@ -438,6 +476,8 @@ def estimate_read_offsets(
     read_pattern,
     n_groups,
     exclude,
+    flat,
+    sky_e_per_s,
     iterations=3,
     clip_sigma=6.0,
 ) -> tuple[ReadNoiseCalibration, dict]:
@@ -447,9 +487,20 @@ def estimate_read_offsets(
     at each exposure. Bright-source photon noise can dominate the offset
     medians, so they omit the source mask. The static scene cancels in pair
     differences, and the high source rates constrain the Poisson term.
-    Both the rate and pipeline-plane fits therefore use all usable pixels
-    with both offsets measured, including the source. Each nonnegative SCI
-    contributes separately to the white variance predictor.
+    The fit of the variance against the light therefore uses all usable pixels
+    with both offsets measured, including the source.
+
+    **It works on counts before the flat.** Every integration has a random electronic
+    offset of the whole frame, up to some electron/s and of either sign, and the
+    pipeline divides it by the flat like light. In a difference of two integrations this
+    leaves the structure of the flat, which neighboring pixels have in common: with a
+    flat of 5.7 percent rms it raised the variance in single pairs by up to 40 percent.
+
+    **The read noise is what the photons of the law leave.** ``read_nircam_frame`` adds
+    the photon noise of the light that the model of a fit has. So ``rnoise_scale`` is
+    taken from the pixels without a source, less the photon noise of their light, which
+    is ``sky_e_per_s`` and what stands above the median of these pixels. The frames
+    themselves cannot say how bright the empty sky is, because the offset hides it.
     Within each pair, row medians absorb the frame offset, which is what the
     level is measured from. Row scatter is centered and freed of the noise that the
     white law puts into a median. The columns are measured twice, in blocks of rows,
@@ -458,15 +509,14 @@ def estimate_read_offsets(
     The first clip uses the median absolute residual. Subsequent fits clip
     against the fitted white law and correct for median noise and covariance
     with pixels used in the medians. A negative slope or rank-deficient rate
-    fit is refit at zero slope. Pipeline scales are unconstrained diagnostics,
-    both NaN if the two pipeline planes do not have independent variation.
+    fit is refit at zero slope.
 
     Args:
         exposures: Sequence of dictionaries with (nints, ny, nx) arrays sci,
-            dq (integer flags), var_rnoise and var_poisson. Missing unit
-            metadata defaults to DN/s for SCI and (DN/s)**2 for variances.
+            dq (integer flags) and var_rnoise. Missing unit
+            metadata defaults to DN/s for SCI and (DN/s)**2 for the variance.
             For SCI header ``bunit="MJy/sr"``, a finite positive ``photmjsr``
-            divides SCI and its square divides both variance planes. Explicit
+            divides SCI and its square divides the variance. Explicit
             ``"DN/s"`` needs no conversion. Other units raise ValueError.
             Optional ``programme``, ``observation`` and ``exposure`` identifiers supply
             provenance. Missing exposure IDs use zero-based sequence indices.
@@ -475,7 +525,15 @@ def estimate_read_offsets(
         subarray: Native window defining the read direction.
         read_pattern: Name of the common NIRCam read pattern.
         n_groups: Number of groups per ramp.
-        exclude: Boolean source mask (ny, nx) omitted only from offset medians.
+        exclude: Boolean source mask (ny, nx), left out of the medians and of the read
+            noise. What is not masked should be close to empty sky.
+        flat: The flat that the pipeline divided by, on the subarray, as
+            ``nircam_detector`` takes it. None for files without one: a file whose
+            ``s_flat`` is ``"COMPLETE"`` is refused then.
+        sky_e_per_s: Electrons per second that the model of the fit has in a pixel of
+            empty sky, such as its zodiacal light and thermal background. There is no
+            default, because 0.1 electron/s more or less moves the quoted error of a
+            faint source by 4 to 5 percent.
         iterations: Number of clipped white fits, including the initial fit.
         clip_sigma: Maximum absolute standardized residual for white fits.
 
@@ -500,9 +558,20 @@ def estimate_read_offsets(
     exclude = np.asarray(exclude)
     if exclude.shape != subarray.shape or exclude.dtype != np.bool_:
         raise ValueError("exclude must be a boolean mask of the subarray shape")
-    ramp_readout(read_pattern, n_groups, subarray)
-    intercept, slope, scales, lines = _fit_white(
-        exposures, subarray, exclude, iterations, clip_sigma
+    if sky_e_per_s is None or not 0 <= sky_e_per_s < np.inf:
+        raise ValueError(
+            "sky_e_per_s must be the light that the model of the fit has in a pixel of "
+            f"empty sky, in electron/s, and not {sky_e_per_s}: its zodiacal light and "
+            "thermal background, or 0 if it has none"
+        )
+    if flat is None and any(e.get("s_flat") == "COMPLETE" for e in exposures):
+        raise ValueError("the files were divided by a flat: give it as flat")
+    photon = _photon_slope(ramp_readout(read_pattern, n_groups, subarray), subarray)
+    pairs = partial(
+        _pairs, exposures, subarray.shape, flat, exclude, sky_e_per_s / gain_e_per_dn
+    )
+    intercept, slope, lines, (variance, light, read) = _fit_white(
+        pairs, exclude, subarray.fast_axis, iterations, clip_sigma
     )
     variances = []
     diagnostics = {
@@ -517,11 +586,12 @@ def estimate_read_offsets(
     }
     # Revisit each pair with the final noise law, retaining no image stack.
     fast = subarray.fast_axis % 2
-    for index, start, valid, _, rate, _, _ in _pairs(exposures, subarray.shape):
+    for index, start, valid, _, bright, _ in pairs():
         if (index, start) not in lines:
             continue
         rows, halves, counts = lines[index, start]
-        inverse = np.where(valid & ~exclude, 1 / np.sqrt(intercept + slope * rate), 0.0)
+        white = intercept + slope * np.maximum(bright, 0)
+        inverse = np.where(valid & ~exclude, 1 / np.sqrt(white), 0.0)
         row_error = _median_variance(inverse.sum(fast), counts[0])
         (amplitude, common), estimates = _line_variances(rows, halves, row_error)
         variances.append(estimates)
@@ -546,18 +616,20 @@ def estimate_read_offsets(
     provenance = (
         *metadata.items(),
         ("exposures", ",".join(str(exposures[i].get("exposure", i)) for i in used)),
-        ("estimator", "calints-pair-medians-v7"),
+        ("sky_e_per_s", str(float(sky_e_per_s))),
+        ("flat", "none" if flat is None else "taken out"),
+        ("estimator", "calints-pair-medians-v8"),
     )
-    # Both integrations contribute an intercept and an offset draw. The rate
-    # predictor and pipeline planes already include both integrations.
+    # Both integrations contribute an intercept and an offset draw. The light and
+    # VAR_RNOISE already include both integrations.
     rms = gain_e_per_dn * np.sqrt(np.maximum(np.mean(variances, axis=0), 0) / 2)
     calibration = ReadNoiseCalibration(
         offsets=ReadOffsetRms(*rms[:3], fast_axis=subarray.fast_axis),
         level_rms=float(rms[3]),
         variance_floor=float(intercept * gain_e_per_dn**2 / 2),
         variance_slope=float(slope * gain_e_per_dn),
-        rnoise_scale=float(scales[0]),
-        poisson_scale=float(scales[1]),
+        rnoise_scale=float((variance - photon / gain_e_per_dn * light) / read),
+        photon_scale=float(slope * gain_e_per_dn / photon) if slope else np.nan,
         gain_e_per_dn=gain_e_per_dn,
         subarray=subarray,
         read_pattern=read_pattern,
