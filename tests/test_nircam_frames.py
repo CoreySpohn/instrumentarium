@@ -29,16 +29,22 @@ from instrumentarium import (
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
     ReadNoiseCalibration,
+    nircam_frames,
 )
 from instrumentarium.nircam_flags import NIRCAM_FLAGS
 from instrumentarium.nircam_frames import (
+    NIRCamHeader,
     _slope_factors,
     nircam_detector,
     nircam_zero_point,
     open_nircam_file,
     read_nircam_frame,
 )
-from instrumentarium.nircam_readout import NIRCAM_FULL_WELL_E, ReadOffsetRms
+from instrumentarium.nircam_readout import (
+    NIRCAM_FULL_WELL_E,
+    ReadOffsetRms,
+    _photon_slope,
+)
 
 DECISIONS = {
     cell: register(f"slope scatter {cell}", tails=2, level=1e-4 / len(SLOPE_CELLS))
@@ -50,8 +56,9 @@ CRPIX = (9.2, 7.6)
 SUBARRAY = dataclasses.replace(
     SUB320A335R, name="synthetic", shape=SHAPE, mask_crpix=CRPIX
 )
+# The reads that are drawn here get their noise after the coupling.
 CALIBRATION = dataclasses.replace(
-    NRCALONG_F444W_MASK335R_HEADER, diffusion_sigma_um=2.0
+    NRCALONG_F444W_MASK335R_HEADER, diffusion_sigma_um=2.0, read_noise_couples=False
 )
 GAIN, PHOTMJSR = CALIBRATION.gain_e_per_dn, CALIBRATION.photmjsr
 N_GROUPS, N_FRAMES, GAP, N_INTS = 8, 4, 1, 3
@@ -231,7 +238,7 @@ def one_file(flags, **options):
 
 
 def offsets_calibration():
-    """The offsets as they are measured, in counts divided by the flat."""
+    """The offsets as they are measured, in counts times the flat over its mean."""
     widths = np.array(OFFSETS_E_PER_S) / flat_map().mean()
     level = LEVEL_E_PER_S / flat_map().mean()
     known = (GAIN, SUBARRAY, "SHALLOW4", N_GROUPS)
@@ -412,8 +419,40 @@ def test_covariance_of_coupled_slopes(version):
         assert abs(w @ ours @ w / (w @ truth @ w) - 1) < 0.013
 
 
+def test_read_noise_that_passes_the_coupling():
+    """Fails if a pixel does not keep its read noise, or neighbors share another part.
+
+    By hand, the noise in front of the coupling is the read noise over ``sum(K^2)``, and
+    two pixels share what the kernel brings them from the same ones. A detector of which
+    nobody says so keeps independent reads.
+    """
+    detector, planes = detector_of(), one_file(0 * flag_map())
+    coupled = dataclasses.replace(CALIBRATION, read_noise_couples=True)
+    dark, plan = 0 * light_on(detector), FramePlan(TIME_S / N_INTS, N_INTS)
+    options = dict(noise_calibration="file") | NAMES
+    noises = [
+        read_nircam_frame(planes, HEADER, detector, known, SUBARRAY, **options)[0].noise
+        for known in (coupled, CALIBRATION)
+    ]
+    ours, alone = (dense(noise(detector, dark, plan)) for noise in noises)
+    assert NIRCamHeader.read_noise_couples is False
+    np.testing.assert_array_equal(alone, np.diag(np.diag(alone)))
+    kernel, read = CALIBRATION.coupling_kernel(), np.asarray(noises[1].read_variance_e2)
+    y, x = np.indices(WINDOW).reshape(2, -1, 1)
+    # The charge has a margin of one pixel.
+    from_y, from_x = np.indices(read.shape).reshape(2, 1, -1) - 1
+    dy, dx = y - from_y, x - from_x
+    near = (abs(dy) <= 1) & (abs(dx) <= 1)
+    taken = np.where(near, kernel[near * dy + 1, near * dx + 1], 0) / np.sqrt(
+        np.sum(kernel**2)
+    )
+    read = read * alone[0, 0] / read[1, 1]
+    expected = (taken * read.ravel()) @ taken.T
+    np.testing.assert_allclose(ours, expected, rtol=0, atol=1e-6 * read.max())
+
+
 @pytest.mark.parametrize("light", [0, 1])
-def test_offsets_of_lines(light):
+def test_offsets_of_lines(light, monkeypatch):
     """Fails if a variance, or a covariance with a whole faint pixel, is not exact.
 
     By hand, each integration has its own offsets, rates that a slope takes up in full
@@ -422,7 +461,11 @@ def test_offsets_of_lines(light):
     covariance of whole ones, and share none if they have no integration in common.
     """
     detector, planes = detector_of(), one_file(flag_map())
-    exposure, _ = read(planes, detector, noise_calibration=offsets_calibration())
+    measured, part = offsets_calibration(), 0.08
+    offsets = dataclasses.replace(measured.offsets, part_rms=part / flat_map().mean())
+    measured = dataclasses.replace(measured, offsets=offsets)
+    monkeypatch.setattr(nircam_frames, "PART_COLUMNS", 4)
+    exposure, _ = read(planes, detector, noise_calibration=measured)
     noise = exposure.noise
     quiet = dataclasses.replace(noise, offsets_e_per_s=None)
     charge = light * light_on(detector)
@@ -433,6 +476,8 @@ def test_offsets_of_lines(light):
     shared = row * (y == y[:, None]) + column * (x == x[:, None])
     shared = shared + alternating * signs * signs[:, None]
     shared = shared + (LEVEL_E_PER_S * TIME_S) ** 2
+    same_part = (y == y[:, None]) & (x // 4 == x[:, None] // 4)
+    shared = shared + (part * TIME_S) ** 2 * same_part
 
     slopes = slopes_by_hand(WINDOW, ORIGIN, light * light_map())
     elapsed = GROUP_TIME_S * np.arange(N_GROUPS)
@@ -834,6 +879,12 @@ def test_factors_of_an_unbroken_ramp(pattern):
     np.testing.assert_allclose(
         photon[-1, 0] * scale / ramp.frames_per_ramp, expected, rtol=1e-12
     )
+    # The read noise is measured beside the same photon noise.
+    window = dataclasses.replace(SUBARRAY, frame_time_s=2.0)
+    group_time_s = 2.0 * (n_frames + gap)
+    np.testing.assert_allclose(
+        _photon_slope(ramp, window), photon[-1, 0] / group_time_s, rtol=1e-12
+    )
     expected = ramp.read_variance(plan, jnp.ones(()), jnp.sqrt(n_frames * 1.0))
     np.testing.assert_allclose(
         read_noise[-1, 0] * (n_groups - 1) ** 2, expected, rtol=1e-12
@@ -862,6 +913,7 @@ def test_refusals():
         ("build it without", planes, fills, {}, {}),
         ("rateints or calints", averaged, detector, {}, {}),
         ("still has its flat", planes, bare, {"S_FLAT": "SKIPPED"}, {}),
+        ("was the offset that each frame", planes, bare, {}, measured),
         ("BUNIT", planes, detector, {"BUNIT": "Jy"}, {}),
         ("east left", planes, detector, {"VPARITY": 1}, {}),
         ("measured with", planes, detector, {}, {"noise_calibration": fewer}),
