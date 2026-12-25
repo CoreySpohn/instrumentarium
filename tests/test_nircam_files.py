@@ -116,10 +116,16 @@ def test_the_wavefront_of_a_date():
     mirrored["RESULT_PHASE"].data = mirrored["RESULT_PHASE"].data[:, ::-1]
     with pytest.raises(ValueError, match="10 to 246"):
         _read(mirrored, _camera(camera), _field_table(defocus))
+    for v2 in (-601.0, 601.0):  # the table ends at 10 arcmin on both sides
+        with pytest.raises(ValueError, match=r"outside \[-600.0, 600.0\]"):
+            _read(_wss(telescope), _camera(camera), _field_table(defocus), (v2, -400.0))
 
 
 def test_the_response_is_the_line_through_the_product_of_the_tables():
-    """Fails if a table is left out of the product or its name is lost."""
+    """Fails if a table is left out of the product or its name is lost.
+
+    Or if a wavelength of a table with uneven steps counts by another width.
+    """
     w = np.linspace(2900.0, 3900.0, 4001)
     tables = {
         "filter": (w, np.where((w > 2950) & (w < 3750), 0.4, 0.1)),
@@ -137,6 +143,12 @@ def test_the_response_is_the_line_through_the_product_of_the_tables():
     )
     # The free endpoint minimizes (x-1)^2 + (x/2)^2.
     np.testing.assert_allclose(falling.transmission, [0.8, 0.0])
+    # Steps of 100 and 600 nm give the three wavelengths 100, 350 and 600 nm. The free
+    # ends minimize 100 (x - 1/2)^2 + 350 (6 x / 7 + y / 7 - 1/2)^2 + 600 y^2.
+    uneven, _ = nircam_response(
+        {"filter": ([3000.0, 3100.0, 3700.0], [0.5, 0.5, 0.0])}, band, [3000.0, 3700.0]
+    )
+    np.testing.assert_allclose(uneven.transmission, [337 / 602, 1 / 602])
     with pytest.raises(ValueError, match="cover"):
         nircam_response({"short": (w[w > 3100], w[w > 3100])}, band, [3000.0, 3700.0])
     with pytest.raises(ValueError, match="edges"):

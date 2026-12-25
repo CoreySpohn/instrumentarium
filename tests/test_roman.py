@@ -170,13 +170,17 @@ def _asymmetric_mask(m):
 def test_spc_focal_mask_matches_the_prescription_transform_pair():
     """A pair of one-dimensional Fourier sums bounds the focal field error by two
     input row lengths at the peak.
+
+    The focal mask is drawn for 750 nm. At 825 nm lambda/D is wider, so its samples lie
+    closer in that unit. The shaped pupil acts on the field ahead of it.
     """
-    m, dout = 41, 0.5
-    fpm = _asymmetric_mask(m)
-    stages = _clear_model(fpm=fpm, fpm_sampling_lod=dout).propagate(
-        825.0, 0.4, -0.3, output_dim=65
-    )
-    at_mask = _mft2(np.asarray(stages["back_to_dm1"]), dout, D_PIX, m, +1)
+    m, shaped = 41, _asymmetric_mask(N_BIG)
+    fpm, dout = _asymmetric_mask(m), 0.55 * 750.0 / 825.0
+    stages = _clear_model(
+        pupil_mask=shaped, fpm=fpm, fpm_sampling_lod=0.55, fpm_lam0_nm=750.0
+    ).propagate(825.0, 0.4, -0.3, output_dim=65)
+    ahead = np.asarray(stages["back_to_dm1"]) * shaped
+    at_mask = _mft2(ahead, dout, D_PIX, m, +1)
     exit_ = _mft2(at_mask * fpm, dout, D_PIX, int(D_PIX), -1)
     np.testing.assert_allclose(
         stages["fpm"],
@@ -588,7 +592,7 @@ def test_dm_rejects_a_non_integer_influence_magnification():
 
 def test_dm_rejects_an_influence_function_wider_than_its_margin():
     with pytest.raises(ValueError, match="margin"):
-        _dm(np.zeros((8, 8)), influence=_gaussian_influence(n=201))
+        _dm(np.zeros((8, 8)), influence=_gaussian_influence(n=201)[:, 90:111])
 
 
 # ------------------------------------------------------------------ DM voltages

@@ -998,18 +998,24 @@ def _largest_cosine(maps, weight):
     return np.abs((frame * w) @ flat.T / unit_frame[:, None] / unit_maps).max()
 
 
-@pytest.mark.parametrize("name", ["ote", "si"])
+@pytest.mark.parametrize("name", ["ote", "si", "si without a stop"])
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_the_modes_are_free_of_piston_tip_and_tilt(name):
     """Fails if a named mode holds a piston or a tilt under the light it acts on.
 
     The telescope's modes act on the pupil, the instrument's on what the stop and the
-    support pass. A true tilt added to each basis is seen.
+    support pass, or without them on the pupil as the reflection leaves it. A true tilt
+    added to each basis is seen.
     """
     channel = _channel()
     amplitude = np.asarray(channel.pupil_amplitude)
     if name == "ote":
         maps, weight = np.asarray(_optic().modes.B)[:, ::-1], amplitude
+    elif name == "si without a stop":
+        camera = dataclasses.replace(channel, lyot_amplitude=None, si_support=None)
+        camera = dataclasses.replace(camera, focal_mask=None, si_opd_nm=None)
+        optic = nircam_optics(camera, BAND, SQUARE, si_tilt_reference_nm=None)
+        maps, weight = optic.path.stage("si_modes").basis.B, amplitude[::-1]
     else:
         maps = np.asarray(_optic().path.stage("si_modes").basis.B)
         weight = np.asarray(channel.lyot_amplitude * channel.si_support)
