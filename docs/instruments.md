@@ -181,9 +181,8 @@ The rotation of the file has to be the roll that ROLL_REF and V3I_YANG give, to 
 degree, with east left of north. An image that another tool has turned or mirrored often
 keeps these keywords, and is refused.
 
-The pupil and the mask are clocked to the first pixel axis, which is 0.06 to 0.43 degrees
-from x of the ideal frame. Sources do not move by it. Diffraction spikes and the holder of
-the mask turn: by 0.28 degrees behind 335R, 0.4 pixel at 5 arcsec.
+The pupil and the mask are clocked to the second pixel axis, which is y of the ideal frame
+(see *Frames and the y inversion*). The first is 0.06 to 0.43 degrees from x there.
 
 The matrix is that of one point. The distortion that is left out moves a source by less
 than 0.01 pixel at 1 arcsec from the mask. At 5 arcsec it is 0.06 pixel behind 335R and

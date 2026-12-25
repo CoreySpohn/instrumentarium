@@ -100,8 +100,8 @@ class AlignmentTerm(eqx.Module):
 
     Attributes:
         sigma_nm: Prior standard deviation, 5 nm rms per mode by default.
-        noll: Noll indices of the leaves (4 to 11 by default: defocus through the
-            second-order coma and trefoil).
+        noll: Noll indices of the leaves (4 to 11 by default: defocus, astigmatism,
+            coma, trefoil and primary spherical).
     """
 
     sigma_nm: float = eqx.field(static=True, default=ALIGNMENT_SIGMA_NM)

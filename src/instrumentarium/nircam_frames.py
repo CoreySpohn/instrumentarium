@@ -2,7 +2,7 @@
 
 A slope image of the pipeline (``rateints`` or ``calints``) becomes what a fit compares:
 an ``Exposure`` that says how it was read, and a ``Frame`` in electrons. The page
-*Instrument builders* of the documentation has the chain of units, the law of the noise
+*Instrument models* of the documentation has the chain of units, the law of the noise
 and the sources of both.
 """
 
