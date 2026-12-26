@@ -293,6 +293,10 @@ class LagModelRecord(eqx.Module):
     def fourier_gain_nm(self, tau_days=None):
         """Per-band Fourier gain of the OTE drift prior: the root of the power.
 
+        It is the rms of the whole band and not a gain for each cell of a transform,
+        such as ``physicaloptix.StationaryGaussianField`` takes. For that, multiply it
+        by the root of the number of all cells over the number in the band.
+
         Args:
             tau_days: Lag in days for lag mode, defaulting to the record's
                 ``tau_days``. Use None in bracket mode.
