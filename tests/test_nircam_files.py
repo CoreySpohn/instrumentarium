@@ -117,6 +117,12 @@ def test_the_wavefront_of_a_date():
     other[0].header["APERNAME"] = "NRCA1_FP6"
     with pytest.raises(ValueError, match="not at NRCA3_FP1"):
         _read(_wss(telescope), other, _field_table(defocus))
+    second = _wss(telescope, "NRCA1_FP6")
+    match = _read(second, other, _field_table(defocus))
+    assert (match.aperture, match.reader) == ("NRCA1_FP6", "read_wss_wavefront 2")
+    del second[0].header["APERNAME"]
+    with pytest.raises(ValueError, match="APERNAME"):
+        _read(second, other, _field_table(defocus))
     del other[0].header["APERNAME"]
     with pytest.raises(ValueError, match="does not say in APERNAME"):
         _read(_wss(telescope), other, _field_table(defocus))

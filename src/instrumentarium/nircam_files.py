@@ -121,7 +121,7 @@ def read_wss_wavefront(
         pixel_m: Pixel of that grid. The grid is centered on the pupil.
 
     Returns:
-        The wavefront.
+        The wavefront. Read its four fields by name, including ``reader``.
 
     Raises:
         ValueError: The sensing point of the file is not one of the two that are
@@ -131,9 +131,9 @@ def read_wss_wavefront(
             basis that is not read here.
     """
     primary = wss[0].header
-    aperture = str(primary["APERNAME"])
+    aperture = primary.get("APERNAME")
     if aperture not in _SENSING_V2V3:
-        raise ValueError(f"unknown sensing point {aperture!r}")
+        raise ValueError(f"unknown sensing point in APERNAME: {aperture!r}")
     seen_at = camera_at_sensing[0].header.get("APERNAME")
     if seen_at is None:
         raise ValueError(
