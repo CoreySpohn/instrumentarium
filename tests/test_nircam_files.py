@@ -38,6 +38,7 @@ def _wss(function, aperture="NRCA3_FP1"):
 
 def _camera(function, unit="micron"):
     header = fits.Header({} if unit is None else dict(BUNIT=unit))
+    header["APERNAME"] = "NRCA3_FP1"
     return fits.HDUList([fits.PrimaryHDU(_map(512, function, middle=256), header)])
 
 
@@ -81,7 +82,10 @@ def _read(wss, camera, table, v2v3=SCIENCE):
 
 
 def test_the_wavefront_of_a_date():
-    """Fails if a sign, a unit or a term is wrong, or a map is half a cell off."""
+    """Fails if a sign, a unit or a term is wrong, or a map is half a cell off.
+
+    Or if the camera's error of another or an unnamed sensing point is taken off.
+    """
 
     def telescope(x, y):
         return 0.05 * x + 0.02 * y + 1.0
@@ -104,6 +108,7 @@ def test_the_wavefront_of_a_date():
     inside = rho < 0.88
     np.testing.assert_allclose(out.opd_nm[inside], path_nm[inside], atol=0.05)
     assert (out.date_obs, out.aperture) == ("2030-01-02T03:04:05", "NRCA3_FP1")
+    assert out.reader == "read_wss_wavefront 2"
     with pytest.raises(ValueError, match="sensing point"):
         _read(_wss(telescope, "NRCB1_FP1"), _camera(camera), _field_table(defocus))
     with pytest.raises(ValueError, match="unit None"):
@@ -111,6 +116,9 @@ def test_the_wavefront_of_a_date():
     other = _camera(camera)
     other[0].header["APERNAME"] = "NRCA1_FP6"
     with pytest.raises(ValueError, match="not at NRCA3_FP1"):
+        _read(_wss(telescope), other, _field_table(defocus))
+    del other[0].header["APERNAME"]
+    with pytest.raises(ValueError, match="does not say in APERNAME"):
         _read(_wss(telescope), other, _field_table(defocus))
     mirrored = _wss(telescope)
     mirrored["RESULT_PHASE"].data = mirrored["RESULT_PHASE"].data[:, ::-1]

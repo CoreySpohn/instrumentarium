@@ -46,6 +46,9 @@ _SENSING_V2V3 = {
     "NRCA3_FP1": (69.555354, -515.813010),
     "NRCA1_FP6": (95.449438, -503.021867),
 }
+# Goes up when the same files give another map. A value learned with maps of one version
+# does not fit those of another.
+_WSS_READER = "read_wss_wavefront 2"
 _ARCSEC_PER = {"degrees": deg2arcsec, "arcmin": arcmin2arcsec, "arcsec": 1.0}
 _METERS_PER = {"m": 1.0, "meter": 1.0, "um": um2m, "micron": um2m, "nm": nm2m}
 
@@ -81,11 +84,15 @@ class WssWavefront(NamedTuple):
             holds.
         date_obs: When the measurement was taken, DATE-OBS of the file.
         aperture: The field point that measured it.
+        reader: What made it from the files, with a version. ``read_wss_wavefront``
+            fills it in. It is one of the ``readers`` for which a
+            ``coronagraphoto.Logbook`` asks.
     """
 
     opd_nm: np.ndarray
     date_obs: str
     aperture: str
+    reader: str = ""
 
 
 def read_wss_wavefront(
@@ -104,7 +111,8 @@ def read_wss_wavefront(
             (``R<date>-NRCA3_FP1-<n>.fits``), for the date of the observation.
         camera_at_sensing: The HDU list of the camera's own error at the sensing
             point, the target phase map that STPSF ships, in the unit of its
-            ``BUNIT``.
+            ``BUNIT``. There is one for each sensing point, and it has to name its own
+            in ``APERNAME``.
         field_table: The HDU list of ``field_dep_table_nircam.fits`` of STPSF, the
             dependence of the telescope on the field point.
         v2v3_arcsec: Field point of the observation: V2Ref and V3Ref of its aperture
@@ -119,14 +127,19 @@ def read_wss_wavefront(
         ValueError: The sensing point of the file is not one of the two that are
             known, the lit cells of the map lie elsewhere than in the files that are
             known, as in one that was mirrored, the camera's map is that of another
-            point or does not state a known unit, or the field table has a basis that is
-            not read here.
+            point or does not name its point or a known unit, or the field table has a
+            basis that is not read here.
     """
     primary = wss[0].header
     aperture = str(primary["APERNAME"])
     if aperture not in _SENSING_V2V3:
         raise ValueError(f"unknown sensing point {aperture!r}")
-    seen_at = camera_at_sensing[0].header.get("APERNAME", aperture)
+    seen_at = camera_at_sensing[0].header.get("APERNAME")
+    if seen_at is None:
+        raise ValueError(
+            "the map of the camera's error does not say in APERNAME at which sensing "
+            f"point it was made, so nobody knows whether it belongs to {aperture}"
+        )
     if seen_at != aperture:
         raise ValueError(f"the camera's error is that at {seen_at}, not at {aperture}")
     unit = camera_at_sensing[0].header.get("BUNIT")
@@ -148,7 +161,7 @@ def read_wss_wavefront(
     lit = _sample(np.float64(result != 0), x, middle) > 0
     opd_m = np.where(lit, measured - camera + field, 0.0)
     opd_nm = np.asarray(_stpsf_opd_m_to_nm(opd_m))
-    return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture)
+    return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture, _WSS_READER)
 
 
 def _require_place(lit, middle):
