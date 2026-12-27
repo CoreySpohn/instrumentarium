@@ -90,6 +90,7 @@ def _symmetric_optic(band, basis):
     inputs = NIRCamInputs(
         pupil_amplitude=jnp.asarray((radius <= 0.5) * 1.0),
         pupil_diameter_m=TEST_DIAMETER_M,
+        v3_idl_y_angle_deg=0.0,
         focal_mask=BandLimitedRoundMask(sigma_per_arcsec=CORE_SIGMA),
         lyot_amplitude=jnp.asarray((radius <= 0.42) * 1.0),
     )

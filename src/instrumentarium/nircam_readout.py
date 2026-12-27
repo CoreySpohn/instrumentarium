@@ -13,6 +13,7 @@ __all__ = [
     "NIRCAM_FULL_WELL_E",
     "NIRCAM_MASK_BASIS_ARCSEC",
     "NIRCAM_MASK_CRPIX",
+    "NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG",
     "NIRCAM_READ_PATTERNS",
     "SUB320A335R",
     "NIRCamSubarray",
@@ -50,6 +51,16 @@ columns are per pixel along the columns and the rows of the subarray. The linear
 of ``sci_to_idl`` of the SIAF, PRD PRDOPSSOC-072. The pixels are not square. What is
 left out, the second-order distortion, is under 0.01 pixel at 1 arcsec and reaches
 0.07 pixel in the long channel and 0.16 pixel in the short one at 5 arcsec."""
+
+
+NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG = {
+    "NRCA5_MASK335R": 0.07757957,
+    "NRCA5_MASK430R": 0.17713808,
+    "NRCA5_MASKLWB": 0.38083964,
+    "NRCA2_MASK210R": 0.01874402,
+}
+"""Angle from V3 to ideal +y in degrees by aperture, SIAF PRDOPSSOC-072
+``V3IdlYAngle``. For an exposure use its own ``V3I_YANG`` instead."""
 
 
 NIRCAM_FILTER_SHIFTS_PX = {
@@ -110,6 +121,8 @@ class NIRCamSubarray:
             there is none.
         pixel_basis_arcsec: Published steps on the sky of one pixel there, from
             ``NIRCAM_MASK_BASIS_ARCSEC``. None if there is none.
+        v3_idl_y_angle_deg: Angle from V3 to ideal +y in degrees, from
+            ``NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG``. None if unknown.
     """
 
     name: str
@@ -123,6 +136,7 @@ class NIRCamSubarray:
     provenance: tuple[tuple[str, str], ...] = ()
     mask_crpix: tuple[float, float] | None = None
     pixel_basis_arcsec: tuple[tuple[float, float], tuple[float, float]] | None = None
+    v3_idl_y_angle_deg: float | None = None
 
 
 SUB320A335R = NIRCamSubarray(
@@ -145,9 +159,11 @@ SUB320A335R = NIRCamSubarray(
         ("has_reference_pixels", "window lies inside the H2RG active area"),
         ("mask_crpix", "SIAF PRDOPSSOC-072, aperture NRCA5_MASK335R"),
         ("pixel_basis_arcsec", "SIAF PRDOPSSOC-072, aperture NRCA5_MASK335R"),
+        ("v3_idl_y_angle_deg", "SIAF PRDOPSSOC-072, aperture NRCA5_MASK335R"),
     ),
     mask_crpix=NIRCAM_MASK_CRPIX["NRCA5_MASK335R"],
     pixel_basis_arcsec=NIRCAM_MASK_BASIS_ARCSEC["NRCA5_MASK335R"],
+    v3_idl_y_angle_deg=NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG["NRCA5_MASK335R"],
 )
 
 NIRCAM_READ_PATTERNS = {

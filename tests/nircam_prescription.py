@@ -58,6 +58,7 @@ def _inputs():
     return NIRCamInputs(
         pupil_amplitude=jnp.asarray(_pupil()),
         pupil_diameter_m=DIAMETER_M,
+        v3_idl_y_angle_deg=0.0,
         ote_opd_nm=jnp.asarray(_ote_opd()),
         focal_mask=mask,
         lyot_amplitude=jnp.asarray(_lyot()),

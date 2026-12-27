@@ -15,6 +15,7 @@ import scipy.linalg
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.observation import expected
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from hwoutils.constants import deg2rad, rad2deg
 from hwoutils.conversions import jy_to_photons_per_nm_per_m2
 from hwoutils.planck import planck_photon_radiance
 from hwoutils.testing import ulps
@@ -50,6 +51,7 @@ from skyscapes.scene import FlatStar, Planet, Scene
 from instrumentarium import (
     NRCALONG_F444W_MASK335R_HEADER,
     SUB320A335R,
+    NIRCamInputs,
 )
 from instrumentarium.nircam import mask_region
 from instrumentarium.nircam_frames import nircam_detector, nircam_zero_point
@@ -58,7 +60,10 @@ from instrumentarium.nircam_optics import (
     mirror_outline,
     nircam_optics,
 )
-from instrumentarium.nircam_readout import NIRCAM_MASK_BASIS_ARCSEC
+from instrumentarium.nircam_readout import (
+    NIRCAM_MASK_BASIS_ARCSEC,
+    NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG,
+)
 
 pytestmark = pytest.mark.float64_only(reason="sampled light requires double precision")
 
@@ -820,20 +825,21 @@ def test_the_tilt_of_the_wedge_has_no_default():
 
 
 @pytest.mark.parametrize("aperture", sorted(NIRCAM_MASK_BASIS_ARCSEC))
-def test_the_pupil_is_turned_like_the_rows_of_slanted_pixels(aperture):
-    """Fails if the pupil follows the first axis of the published pixels.
+def test_the_instrument_follows_the_rows_of_slanted_pixels(aperture):
+    """Fails if the mask follows the first pixel axis or turns with the telescope.
 
     The SIAF gives the ideal y axis of each aperture along the second pixel axis, so
     pixels in that frame have no turn at all, and a rolled frame has the roll.
     """
     basis = np.asarray(NIRCAM_MASK_BASIS_ARCSEC[aperture])
+    angle = NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG[aperture]
     fine = basis * SCALE / 2 / basis[1, 1]  # the same shape, sampled finely enough
     assert basis[0, 1] == 0 and basis[1, 0] != 0
     for roll in (0.0, 0.3):
         c, s = np.cos(roll), np.sin(roll)
         turned = np.array([[c, -s], [s, c]]) @ fine
         optic = nircam_optics(
-            _channel(),
+            dataclasses.replace(_channel(), v3_idl_y_angle_deg=angle),
             BAND,
             turned,
             si_map=(SI_NM, _si_maps()),
@@ -841,9 +847,95 @@ def test_the_pupil_is_turned_like_the_rows_of_slanted_pixels(aperture):
             mask_oversample=2,
         )
         np.testing.assert_allclose(optic.clock_rad, roll, rtol=0, atol=1e-12)
+        np.testing.assert_array_equal(optic.path.stage("si_opd").opd_nm, _si_maps())
+        # Z6 is x^2 - y^2. In the detector frame its xy term has the
+        # opposite sign to the entrance pupil's. Curvature removes any tilt.
+        z6 = np.asarray(optic.modes.B[optic.modes.names.index("ote_z6")])
+        patch = z6[14:17, 14:17]
+        xy = (patch[2, 2] - patch[2, 0] - patch[0, 2] + patch[0, 0]) / 4
+        xx = patch[1, 2] - 2 * patch[1, 1] + patch[1, 0]
+        assert xy / xx == pytest.approx(-math.tan(2 * angle * deg2rad), abs=1e-12)
         seen = PixelGrid((5, 5), 2.0, 2.0, tuple(map(tuple, turned.tolist())), "arcsec")
         image = optic.columns(jnp.zeros(2), None, [BAND.low_nm], seen)
         assert np.isfinite(image.data).all()
+
+
+def test_v3_turns_the_stellar_image_clockwise():
+    """The centroid from a telescope tilt turns with the pupil, including its sign.
+
+    No instrument optics break rotation symmetry. A Gaussian taper keeps light
+    away from the cropped edges of both grids. Allow 0.001 degree for sampling,
+    well below the 0.078 degree turn of MASK335R.
+    """
+    x, y = PixelGrid.pupil(64).coordinates()
+    inputs = NIRCamInputs(
+        jnp.exp(-50 * (x**2 + y**2)),
+        DIAMETER_M,
+        ote_opd_nm=BAND.low_nm * (3 * x + y),
+        v3_idl_y_angle_deg=0.0,
+    )
+    grid = PixelGrid.regular((65, 65), 0.3 * LOD, "arcsec")
+    u, v = np.asarray(grid.coordinates())
+
+    def centroid(channel):
+        optic = nircam_optics(
+            channel,
+            BAND,
+            SQUARE,
+            si_tilt_reference_nm=None,
+            n_si_modes=0,
+            n_ote_modes=0,
+        )
+        image = np.asarray(optic.columns(AT[0], None, [BAND.low_nm], grid).data[0])
+        return np.sum(image * (u + 1j * v)) / image.sum()
+
+    angle = SUB320A335R.v3_idl_y_angle_deg
+    turned = dataclasses.replace(inputs, v3_idl_y_angle_deg=angle)
+    ratio = centroid(turned) / centroid(inputs)
+    assert np.angle(ratio, deg=True) == pytest.approx(-0.07757957, abs=0.001)
+    assert abs(ratio) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_strut_spike_points_where_the_header_puts_it():
+    """Project V3 by hand through a synthetic square-pixel WCS, then fit the spike.
+
+    PA_V3 is at the boresight. At the aperture the roll of V3 is ROLL_REF.
+    The second PC column points atan2(0.6, 0.8) = 36.86989765 degrees east
+    of north, the local roll plus V3I_YANG. Equal scales cancel. The inverse
+    PC is PC itself, so V3 in pixels is (0.003092, 0.999995). A strut
+    parallel to it gives a spike perpendicular to it, down toward the right.
+    """
+    header = dict(
+        PA_V3=36.64,
+        ROLL_REF=36.69275957,
+        V3I_YANG=0.17713808,
+        PC1_1=-0.8,
+        PC1_2=0.6,
+        PC2_1=0.6,
+        PC2_2=0.8,
+    )
+    roll = header["ROLL_REF"] * deg2rad
+    east, north = math.sin(roll), math.cos(roll)
+    column = header["PC1_1"] * east + header["PC1_2"] * north
+    row = header["PC2_1"] * east + header["PC2_2"] * north
+    expected_deg = rad2deg * math.atan2(-column, row)
+
+    # A soft vertical strut in a tapered pupil isolates one diffraction spike.
+    x, y = PixelGrid.pupil(64).coordinates()
+    amplitude = jnp.exp(-32 * (x**2 + y**2)) * (1 - jnp.exp(-600 * x**2))
+    inputs = NIRCamInputs(amplitude, DIAMETER_M, v3_idl_y_angle_deg=header["V3I_YANG"])
+    optic = nircam_optics(
+        inputs, BAND, SQUARE, si_tilt_reference_nm=None, n_si_modes=0, n_ote_modes=0
+    )
+    grid = PixelGrid.regular((65, 65), 0.3 * LOD, "arcsec")
+    u, v = np.asarray(grid.coordinates())
+    image = np.asarray(optic.columns(AT[0], None, [BAND.low_nm], grid).data[0])
+    # Fit the major axis outside the core, inside a circle to avoid crop bias.
+    radius = np.hypot(u, v) / LOD
+    spike = image * ((radius > 4) & (radius < 9))
+    measured_deg = 0.5 * np.angle(np.sum(spike * (u + 1j * v) ** 2), deg=True)
+    # Bilinear sampling of this narrow strut biases the fit by 0.008 degree.
+    assert measured_deg == pytest.approx(expected_deg, abs=0.01)
 
 
 # ---------------------------------------------------------------- the stop outline
@@ -951,6 +1043,22 @@ def test_the_edges_of_mirror_and_stop_are_free():
     options |= dict(n_ote_modes=0, n_si_modes=0)
     optic = nircam_optics(channel, BAND, SQUARE, mirror=mirror, stop=stop, **options)
     assert set(optic.entrance.edge_offset_m) == {"gap", "strut", "rim"}
+    angle = SUB320A335R.v3_idl_y_angle_deg
+    turned = nircam_optics(
+        dataclasses.replace(channel, v3_idl_y_angle_deg=angle),
+        BAND,
+        SQUARE,
+        mirror=mirror,
+        stop=stop,
+        **options,
+    )
+    # An entrance point at +x moves toward +y before the relay reflection.
+    point = [1.0, 0.0]
+    placed = turned.entrance.placement.apply(point)
+    assert placed[1] == pytest.approx(math.sin(angle * deg2rad), abs=1e-12)
+    np.testing.assert_array_equal(
+        turned.path.stage("lyot_stop").placement.apply(point), point
+    )
     shares = optic.entrance.transmission()
     drawn = dataclasses.replace(channel, pupil_amplitude=shares, lyot_amplitude=None)
     held = nircam_optics(drawn, BAND, SQUARE, stop=stop, **options)

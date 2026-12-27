@@ -168,7 +168,8 @@ def bench(nircam_bundle_dir, nircam_reference_dir):
     references = json.loads((nircam_reference_dir / "manifest.json").read_text())
     assert references["pixelscale_arcsec"] == configuration["pixelscale_arcsec"]
     return {
-        "inputs": NIRCamInputs.from_bundle(nircam_bundle_dir),
+        # OVERSAMP is the undistorted image before STPSF rotates it.
+        "inputs": NIRCamInputs.from_bundle(nircam_bundle_dir, v3_idl_y_angle_deg=0.0),
         "cases": references["cases"],
         "reference_dir": nircam_reference_dir,
         "pixelscale": configuration["pixelscale_arcsec"],

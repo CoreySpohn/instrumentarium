@@ -328,8 +328,13 @@ class TestFromBundle:
         """
         opd_m = _asymmetric_opd_nm(NPUP) * NM_TO_M
         bundle = _write_bundle(tmp_path, _asymmetric_pupil(NPUP), opd_m)
-        read = NIRCamInputs.from_bundle(bundle)
-        inputs = dataclasses.replace(_inputs(), provenance=read.provenance)
+        read = NIRCamInputs.from_bundle(bundle, header={"V3I_YANG": -0.12})
+        inputs = dataclasses.replace(
+            _inputs(),
+            provenance=read.provenance,
+            v3_idl_y_angle_deg=read.v3_idl_y_angle_deg,
+        )
+        assert inputs.v3_idl_y_angle_deg == -0.12
         band, basis = Band(3000.0, 3600.0), ((SCALE, 0.0), (0.0, SCALE))
         grid = PixelGrid.regular((12, 14), SCALE / 2, "arcsec")
         save(tmp_path / "inputs.fit", (inputs, band, basis, grid))
@@ -359,6 +364,18 @@ class TestFromBundle:
         opd_m = _asymmetric_opd_nm(NPUP) * NM_TO_M
         bundle = _write_bundle(tmp_path, amp, opd_m, pupil_cards=[("COMPNUM", 3 + 4j)])
         inputs = NIRCamInputs.from_bundle(bundle)
+        with pytest.raises(ValueError, match="V3I_YANG"):
+            nircam_optics(
+                inputs, Band(3000.0, 3600.0), np.eye(2), si_tilt_reference_nm=None
+            )
+        with pytest.raises(ValueError, match="V3I_YANG"):
+            NIRCamInputs.from_bundle(bundle, header={})
+        with pytest.raises(ValueError, match="finite"):
+            NIRCamInputs.from_bundle(bundle, header={"V3I_YANG": np.nan})
+        with pytest.raises(ValueError, match="not both"):
+            NIRCamInputs.from_bundle(
+                bundle, header={"V3I_YANG": 0.1}, v3_idl_y_angle_deg=0.0
+            )
         header = inputs.provenance["files"]["pupil_amplitude"]["header"]
         assert header.to_dict()["COMPNUM"] == {"real": 3.0, "imag": 4.0}
         plain = inputs.provenance.to_dict()

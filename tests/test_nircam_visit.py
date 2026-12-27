@@ -35,7 +35,9 @@ EDGES_PIXELS = (0.0, 2.5, 4.0, 5.5, 12.0)
 
 def _optic(detector):
     """The optic of the made-up camera, on the wavefront of a made-up file."""
-    inputs = optics._channel()
+    inputs = dataclasses.replace(
+        optics._channel(), v3_idl_y_angle_deg=ramps.HEADER["V3I_YANG"]
+    )
     side = inputs.pupil_amplitude.shape[0]
     wavefront = read_wss_wavefront(
         _wss(lambda x, y: 0.004 * x * y),

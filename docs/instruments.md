@@ -10,8 +10,8 @@ PROPER prescription.
 ## The NIRCam camera
 
 {func}`~instrumentarium.nircam_optics.nircam_optics` takes a
-{class}`~instrumentarium.NIRCamInputs` (the prescription arrays), the band and the
-pixel axes of the detector, and returns the optic of the channel
+{class}`~instrumentarium.NIRCamInputs` (the prescription arrays and aperture angle),
+the band, and the pixel axes of the detector, and returns the optic of the channel
 ({ref}`nircam-live-optic`). The stages of its path, each there if the inputs or
 `si_map` have its array:
 
@@ -41,12 +41,14 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
-from instrumentarium import NIRCamInputs
+from instrumentarium import NIRCamInputs, SUB320A335R
 from instrumentarium.nircam_optics import nircam_optics
 from optixstuff.grids import PixelGrid
 from optixstuff.spectral import Band
 
-inputs = NIRCamInputs.from_bundle("path/to/bundle")
+inputs = NIRCamInputs.from_bundle(
+    "path/to/bundle", v3_idl_y_angle_deg=SUB320A335R.v3_idl_y_angle_deg
+)
 square_pixels = ((0.062424185, 0.0), (0.0, 0.062424185))
 # The wavelength of the bundle's instrument path has to lie in the band.
 optic = nircam_optics(
@@ -181,8 +183,8 @@ The rotation of the file has to be the roll that ROLL_REF and V3I_YANG give, to 
 degree, with east left of north. An image that another tool has turned or mirrored often
 keeps these keywords, and is refused.
 
-The pupil and the mask are clocked to the second pixel axis, which is y of the ideal frame
-(see *Frames and the y inversion*). The first is 0.06 to 0.43 degrees from x there.
+The second pixel axis gives ideal y. The first is 0.06 to 0.43 degrees from ideal x.
+The mask follows the instrument axes. The telescope turns relative to them.
 
 The matrix is that of one point. The distortion that is left out moves a source by less
 than 0.01 pixel at 1 arcsec from the mask. At 5 arcsec it is 0.06 pixel behind 335R and
@@ -293,32 +295,37 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 
 ## Frames and the y inversion
 
-- On slanted pixels the maps are turned by the angle of the second pixel axis
-  from +y, not of the first: a fast transform needs the pupil along one of the two.
-  The telescope's V3 axis lies between them or beside them, `V3IdlYAngle` away from the
-  second, and this angle is left out. It turns the image about the star by 0.08 degrees
-  for MASK335R, 0.18 for MASK430R, 0.38 for MASKLWB, 0.02 for MASK210R and 0.04 for
-  MASKSWB: 0.03, 0.06 and 0.13 pixels at 20 pixels from the star for the first three.
-  Along the first axis it would be 0.20, 0.12, 0.78, 0.41 and 0.19 degrees.
-- The pupil arrays are in the entrance-pupil frame (+x = +V2, +y = +V3,
-  rows are y).
-- The `inversion` stage reflects the field in y, as STPSF does after the
-  telescope. The mask plane, the exit pupil (Lyot stop, SI wavefront error)
-  and the detector are therefore in the entrance frame with y reversed. Lyot
-  and SI arrays are given in that exit frame, as STPSF applies them.
+For a visit use `NIRCamInputs.from_bundle(bundle, header=header)` with the header
+from `open_nircam_file`. It reads `V3I_YANG` from that exposure. Without a file,
+pass `v3_idl_y_angle_deg` to `NIRCamInputs` or `from_bundle`. Published values in
+`nircam_readout.NIRCAM_MASK_V3_IDL_Y_ANGLE_DEG` use the same aperture names and
+SIAF version as the pixel bases. An optic requires an angle, including an explicit
+zero for aligned axes.
+
+- The SIAF `V3IdlYAngle` runs from V3 to ideal y. For NIRCam the second pixel
+  axis points `ROLL_REF + V3I_YANG` degrees east of north. With east left and
+  rows up, the telescope pattern turns clockwise from the instrument axes by
+  0.078 degrees at MASK335R and 0.177 degrees at MASK430R.
+- The input pupil and telescope path use +x along V2 and +y along V3. The
+  optic turns them counterclockwise by the aperture angle before the
+  `inversion` stage reflects y. It places the mirror outline geometrically and
+  evaluates the modes in telescope coordinates. For sampled maps it uses
+  bilinear interpolation of amplitude and cubic interpolation of path. Use an
+  outline to preserve narrow gaps and struts.
+- The mask, Lyot stop, wedge, SI path, and support stay on the instrument axes.
+  This assumes that the stop is aligned with the instrument. The field angle
+  alone does not measure the alignment of the pupil wheel. At 0.18 degrees
+  the mirror rim at 3.3 m moves 10.4 mm relative to that stop.
 - Source positions are in the detector-oriented output frame (x right, y up),
   like STPSF's `source_offset_x` / `source_offset_y`. The tilt is applied at
   the entrance pupil with its y component reflected, so the image lands at
   `+position`. The focal mask is centered at its own `center_arcsec` in the
   same frame, independent of the source.
-- The output grid (x along array axis 1) is STPSF's undistorted `OVERSAMP`
-  frame, and intensities agree with it sample by sample, including the parity
-  of x-asymmetric wavefronts. As sky angles, x is along -V2 and y along +V3:
-  the V2/V3 axes with the parity of the SIAF ideal frame (`VIdlParity = -1`).
-  STPSF reaches the science ("sci", DMS) frame from it with a rotation by the
-  aperture's `V3IdlYAngle` and the SIAF distortion (`add_distortion=True`),
-  with no reflection. For the NIRCam apertures the ideal and sci axes share
-  their parity, so a science-frame image maps onto this grid without a flip.
+- For comparison with STPSF's undistorted `OVERSAMP` image, use
+  `v3_idl_y_angle_deg=0.0`. In that frame the sky axes are -V2 and +V3
+  (`VIdlParity = -1`). STPSF's `apply_rotation` turns the finished image,
+  including the mask and stop. Here the relative angle acts before propagation.
+  Ideal and science frames have the same parity.
   The raw detector ("det") frame is a different frame: for NRCA5 its x axis
   is reversed relative to sci (`DetSciParity = -1`).
 

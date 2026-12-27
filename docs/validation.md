@@ -18,6 +18,9 @@ calls STPSF. `tests/benchmark/make_stpsf_references.py` writes the references, f
 the bundle and STPSF's public data, and says how to run it. Two products are
 compared: the ideal optical `OVERSAMP` image and the matched `DET_SAMP` image (a
 4 x 4 block sum in both codes), each normalized once to unit entrance-pupil energy.
+These references precede STPSF's rotation, so the benchmark explicitly uses
+`v3_idl_y_angle_deg=0.0`. A separate synthetic test checks the direction of a
+strut spike against the exposure's sky coordinates.
 Every reference array is checked against the SHA-256 recorded in its manifest
 before use.
 

@@ -39,6 +39,7 @@ radius = np.hypot(*np.meshgrid(x, x))
 inputs = NIRCamInputs(
     pupil_amplitude=jnp.asarray(radius <= 0.5, dtype=float),
     pupil_diameter_m=6.5,
+    v3_idl_y_angle_deg=0.0,  # aligned axes for this synthetic pupil
     focal_mask=BandLimitedRoundMask(sigma_per_arcsec=11.7),
     lyot_amplitude=jnp.asarray(radius <= 0.42, dtype=float),
 )

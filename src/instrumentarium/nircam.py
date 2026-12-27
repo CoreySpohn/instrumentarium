@@ -7,9 +7,9 @@ instrument's surface. ``instrumentarium.nircam_optics`` builds the camera from i
 Frames and signs:
 
 - The pupil amplitude and the telescope's path are in the entrance-pupil frame
-  (+x = +V2, +y = +V3, rows are y). The relay reflects them in y, so the Lyot stop,
-  the instrument's path and its support are given behind it, in the detector frame,
-  as STPSF applies them, and so is the center of the mask.
+  (+x = +V2, +y = +V3, rows are y). The optic turns them by the aperture's
+  V3IdlYAngle before reflecting y. The Lyot stop, the instrument's path and
+  its support, and the mask center are in the instrument frame after reflection.
 - Paths held by ``NIRCamInputs`` are nanometers of accumulated optical path (a
   positive value is a delayed wavefront), phasor ``exp(+2j pi opd / lambda)``,
   forward kernel ``exp(-2j pi u x)``, an implied ``exp(-i omega t)`` time
@@ -17,7 +17,7 @@ Frames and signs:
   positive value being an advanced wavefront, and represents fields with an
   ``exp(+i omega t)`` time dependence (forward kernel ``exp(+2j pi u x)``, the same
   phasor). The same surface error therefore carries opposite signs in the two, and
-  the intensities agree sample by sample. ``NIRCamInputs.from_bundle`` converts each
+  the images agree for matching geometry. ``NIRCamInputs.from_bundle`` converts each
   STPSF path once, at the import: ``opd_nm = -1e9 * opd_m``. Real amplitude
   transmissions (pupil, mask, stop, support) are the same in both and are used as
   given.
@@ -348,6 +348,9 @@ class NIRCamInputs(eqx.Module):
         si_wavelength_nm: Wavelength the SI OPD applies at (it is
             wavelength-dependent); required with ``si_opd_nm``.
         provenance: Where the arrays came from (file names, checksums).
+        v3_idl_y_angle_deg: SIAF V3IdlYAngle in degrees from V3 to ideal +y.
+            Required to build the optic. Give zero explicitly for aligned axes
+            or for comparison with STPSF's unrotated OVERSAMP image.
     """
 
     pupil_amplitude: Array = eqx.field(converter=as_leaf)
@@ -363,6 +366,7 @@ class NIRCamInputs(eqx.Module):
     provenance: Mapping = eqx.field(
         static=True, default_factory=dict, converter=_Provenance
     )
+    v3_idl_y_angle_deg: float | None = eqx.field(static=True, default=None)
 
     def __init__(
         self,
@@ -375,6 +379,8 @@ class NIRCamInputs(eqx.Module):
         si_support=None,
         si_wavelength_nm=None,
         provenance=None,
+        *,
+        v3_idl_y_angle_deg=None,
     ):
         """Assign the fields; the field converters then run as declared.
 
@@ -391,6 +397,7 @@ class NIRCamInputs(eqx.Module):
             si_support: See the class attributes.
             si_wavelength_nm: See the class attributes.
             provenance: See the class attributes; None records nothing.
+            v3_idl_y_angle_deg: See the class attributes.
         """
         self.provenance = _Provenance({} if provenance is None else provenance)
         self.pupil_amplitude = pupil_amplitude
@@ -401,9 +408,16 @@ class NIRCamInputs(eqx.Module):
         self.si_opd_nm = si_opd_nm
         self.si_support = si_support
         self.si_wavelength_nm = si_wavelength_nm
+        self.v3_idl_y_angle_deg = (
+            None if v3_idl_y_angle_deg is None else float(v3_idl_y_angle_deg)
+        )
 
     def __check_init__(self):
-        """Validate array shapes and the pupil diameter."""
+        """Validate array shapes, pupil diameter, and aperture angle."""
+        if self.v3_idl_y_angle_deg is not None and not math.isfinite(
+            self.v3_idl_y_angle_deg
+        ):
+            raise ValueError("v3_idl_y_angle_deg (V3I_YANG) must be finite")
         shape = self.pupil_amplitude.shape
         if len(shape) != 2 or shape[0] != shape[1]:
             raise ValueError(f"pupil_amplitude must be square 2D, got shape {shape}")
@@ -426,7 +440,7 @@ class NIRCamInputs(eqx.Module):
             )
 
     @classmethod
-    def from_bundle(cls, path):
+    def from_bundle(cls, path, *, header=None, v3_idl_y_angle_deg=None):
         """Read an STPSF-exported NIRCam prescription bundle.
 
         Expected layout of the bundle directory (only the pupil is required;
@@ -469,6 +483,11 @@ class NIRCamInputs(eqx.Module):
 
         Args:
             path: The bundle directory (containing ``manifest.json``).
+            header: Exposure header from ``open_nircam_file``, including SCI.
+                Reads the aperture angle from ``V3I_YANG``.
+            v3_idl_y_angle_deg: SIAF angle in degrees for use without a file,
+                for example ``SUB320A335R.v3_idl_y_angle_deg``. Without either
+                source the bundle can be inspected but cannot build an optic.
 
         Returns:
             The ``NIRCamInputs`` with provenance recording the bundle name,
@@ -479,9 +498,15 @@ class NIRCamInputs(eqx.Module):
 
         Raises:
             FileNotFoundError: A manifest or listed file is missing.
-            ValueError: A checksum, unit, grid, convention or the analytic
-                mask check does not match.
+            ValueError: The header lacks the angle, both sources are supplied,
+                or a checksum, unit, grid, convention or mask check fails.
         """
+        if header is not None:
+            if v3_idl_y_angle_deg is not None:
+                raise ValueError("give header or v3_idl_y_angle_deg, not both")
+            if header.get("V3I_YANG") is None:
+                raise ValueError("the exposure header has no V3I_YANG")
+            v3_idl_y_angle_deg = header["V3I_YANG"]
         _fits()
         bundle = _Bundle(path)
         root = bundle.root
@@ -604,6 +629,7 @@ class NIRCamInputs(eqx.Module):
             si_support=si_support,
             si_wavelength_nm=si_wavelength_nm,
             provenance=provenance,
+            v3_idl_y_angle_deg=v3_idl_y_angle_deg,
         )
 
 

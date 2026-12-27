@@ -15,14 +15,13 @@ detector.
 Both move the image toward +x when they are positive in x, and so does a path that rises
 toward +x of the detector.
 
-**Frames.** All maps are sampled on the axes of the detector without their shear,
-turned by the angle of the second pixel axis from +y. The relay reflects y once. The
-pupil amplitude and
-the telescope's path are given in front of that, with +x along V2 and +y along V3. The
-stop, the support and the instrument's path are given behind it, as the detector sees
-them. A live optic wants the named telescope modes as the detector sees them too, so
-they are turned over in y here, once: a path that rises toward +V3 moves the image
-toward -y.
+**Frames.** The second pixel axis sets the instrument's +y. For NIRCam the sky
+position angle of that axis is ROLL_REF + V3I_YANG, with east to the left. Thus a
+positive V3I_YANG puts V3 clockwise from +y. The relay reflects y once, so the
+entrance pupil and paths (+x along V2, +y along V3) turn counterclockwise by
+that angle before reflection. The mask, stop, support, and instrument path stay
+on the instrument axes. A live optic takes the named telescope modes as the
+detector sees them, so they include the reflection too.
 """
 
 import math
@@ -32,8 +31,9 @@ from dataclasses import replace
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import nm2um
+from hwoutils.constants import deg2rad, nm2um
 from hwoutils.leaves import as_float_leaf
+from hwoutils.transforms import ccw_rotation_matrix, resample_flux
 from jaxtyping import ArrayLike
 from optixstuff import Outline, Placement
 from optixstuff.grids import Frame, PixelGrid
@@ -139,23 +139,22 @@ def nircam_optics(
     offset of the stop is ``optic.path.stage("lyot_stop").edge_offset_m``. All start at
     zero.
 
-    To move a map pixel by pixel, put it into its stage, for example with
-    ``eqx.tree_at(lambda o: o.path.stage("ote_opd").opd_nm, optic, opd_nm)``. The light
+    To replace a map in V2/V3, change ``inputs.ote_opd_nm`` before building the
+    optic. The map in the ``ote_opd`` stage has already been turned. The light
     that the stop passes without the mask, which a zero point needs, is
     ``optic.passed_share(optic.path.stage("lyot_stop").placement)``.
 
     Args:
-        inputs: The prescription. Its ``si_opd_nm`` is taken as the same path at every
+        inputs: The prescription, including ``v3_idl_y_angle_deg`` from the exposure
+            or the aperture. Its ``si_opd_nm`` is taken as the same path at every
             wavelength, unless ``si_map`` is given. The band has to hold the one
             wavelength that it was measured at.
         band: Wavelengths that the optic accepts.
         basis_arcsec: The detector's pixel basis ``((a, b), (c, d))`` in arcsec, which
             maps steps in (column, row) to (x, y). Only the angle of its second column
-            from +y is used: the pupil, the maps and the mask are turned by it. The V3
-            axis of the telescope is ``V3IdlYAngle`` of the SIAF from there, at most
-            0.4 degrees for the masks, which is left out. Its
-            determinant is positive: on which side of north the detector shows east
-            is the parity of the pointing.
+            from +y sets the instrument axes. The telescope pattern turns clockwise
+            from them by the SIAF ``V3IdlYAngle``. The basis has positive determinant.
+            The pointing sets the parity on the sky.
         si_map: Path of the instrument as ``(wavelengths_nm, maps_nm)``, linear in
             wavelength between the measured ones. They have to span the band. The maps
             are in nm and positive where the light is late, so a path of STPSF, in
@@ -206,7 +205,8 @@ def nircam_optics(
         modes, as the detector sees them.
 
     Raises:
-        ValueError: If the basis mirrors the detector, if the instrument's path is not
+        ValueError: If the aperture angle is missing, if the basis mirrors the
+            detector, if the instrument's path is not
             measured over the whole band, if the response is missing or does not cover
             it, or if the curve of the wedge does not reach its mean.
     """
@@ -216,18 +216,33 @@ def nircam_optics(
             "pupil and the mask. If it says that east lies left of north, that "
             "handedness is the parity of the pointing, so leave the mirror out here"
         )
+    angle = inputs.v3_idl_y_angle_deg
+    if angle is None:
+        raise ValueError(
+            "give NIRCamInputs.v3_idl_y_angle_deg from the aperture or pass the "
+            "exposure header with V3I_YANG to NIRCamInputs.from_bundle"
+        )
     diameter_m, count = inputs.pupil_diameter_m, inputs.pupil_amplitude.shape[0]
     pupil = PixelGrid.pupil(count)
-    amplitude = as_float_leaf(inputs.pupil_amplitude)
-    entrance = Field(amplitude + 0j, pupil, PlaneKind.PUPIL)
-    if mirror is not None:
-        entrance = _placed(mirror, pupil, diameter_m)
-        amplitude = mirror.shares(pupil, pupil_diameter_m=diameter_m)
-    clock_rad = _pupil_clock(basis_arcsec)
+    if mirror is None:
+        amplitude = as_float_leaf(inputs.pupil_amplitude)
+        if angle:
+            # Linear interpolation keeps the pupil weights nonnegative at gaps.
+            amplitude = resample_flux(amplitude, 1.0, 1.0, pupil.shape, angle, order=1)
+        entrance = Field(amplitude + 0j, pupil, PlaneKind.PUPIL)
+    else:
+        entrance = _placed(mirror, pupil, diameter_m, clock_rad=angle * deg2rad)
+        amplitude = mirror.shares(
+            pupil, entrance.placement, pupil_diameter_m=diameter_m
+        )
+    clock_rad = _instrument_clock(basis_arcsec)
 
     stages = []
-    if inputs.ote_opd_nm is not None:
-        stages.append(Stage("ote_opd", SampledPhaseScreen(inputs.ote_opd_nm, pupil)))
+    opd = inputs.ote_opd_nm
+    if opd is not None:
+        if angle:
+            opd = resample_flux(opd, 1.0, 1.0, pupil.shape, angle, order=3)
+        stages.append(Stage("ote_opd", SampledPhaseScreen(opd, pupil)))
     stages.append(Stage("inversion", CoordinateInversion(pupil, axis="y")))
     if inputs.focal_mask is not None:
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
@@ -256,7 +271,12 @@ def nircam_optics(
         screen = PhaseScreen(si_modes, pupil, wavelength_nm=band.center_nm)
         stages.append(Stage("si_modes", screen))
 
-    modes = _modes("ote", n_ote_modes, np.asarray(amplitude), pupil, diameter_m)
+    # Evaluate the polynomials at each sample's original V2/V3 coordinates.
+    ote_grid = pupil
+    if angle and n_ote_modes > _TILTS:
+        basis = np.asarray(ccw_rotation_matrix(-angle)) @ pupil.basis
+        ote_grid = replace(pupil, basis=basis)
+    modes = _modes("ote", n_ote_modes, np.asarray(amplitude), ote_grid, diameter_m)
     if modes is not None:
         modes = eqx.tree_at(lambda m: m.B, modes, modes.B[:, ::-1])
     path = OpticalPath(tuple(stages))
@@ -271,10 +291,10 @@ def nircam_optics(
     )
 
 
-def _placed(outline, pupil, diameter_m) -> PlacedStop:
-    """Return a mirror or a stop where it was drawn, with an offset for each name."""
+def _placed(outline, pupil, diameter_m, *, clock_rad=0.0) -> PlacedStop:
+    """Place a mirror or stop with an offset for each edge name."""
     offset_m = dict.fromkeys(outline.names, 0.0) or 0.0
-    place = Placement(frame=outline.frame)
+    place = Placement(frame=outline.frame, clock_rad=clock_rad)
     return PlacedStop(outline, place, pupil, offset_m, pupil_diameter_m=diameter_m)
 
 
@@ -328,8 +348,8 @@ def _modes(name, last, weight, pupil, diameter_m) -> ModeBasis | None:
     )
 
 
-def _pupil_clock(basis_arcsec):
-    """Return the turn of the pupil on a detector with these pixel axes, in radians.
+def _instrument_clock(basis_arcsec):
+    """Return the turn of the instrument axes on the detector grid, in radians.
 
     It is the angle of the second pixel axis from +y, ``atan2(-b, d)`` for the basis
     ``((a, b), (c, d))``. In the SIAF the ideal y axis of an aperture is that axis

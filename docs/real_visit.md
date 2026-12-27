@@ -31,7 +31,7 @@ files = [open_nircam_file(path) for path in paths]  # (planes, header) per file
 header = files[0][1]
 
 # The optic: prescription, wavefront of the date, response.
-inputs = nircam.NIRCamInputs.from_bundle(bundle)
+inputs = nircam.NIRCamInputs.from_bundle(bundle, header=header)
 side = inputs.pupil_amplitude.shape[0]
 wavefront = nircam.read_wss_wavefront(
     fits.open(wss_path),
