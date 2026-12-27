@@ -85,6 +85,7 @@ A camera of optixstuff reads the NIRCam optic directly, as described on the
 :hidden:
 
 instruments
+layout
 real_visit
 validation
 ```

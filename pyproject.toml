@@ -36,7 +36,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pre-commit>=3.7.0"]
+viz = ["eyepiece>=2.0.0", "matplotlib>=3.11.0", "hwostyle>=1.4.0"]
 docs = [
+    "eyepiece>=2.0.0",
+    "hwostyle>=1.4.0",
     "sphinx>=8.2.3",
     "myst-nb>=1.2.0",
     "sphinx-book-theme>=1.1.4",
@@ -46,6 +49,9 @@ docs = [
     "matplotlib>=3.11.0",
 ]
 test = [
+    # The views of a layout are tested in the quick tier.
+    "eyepiece>=2.0.0",
+    "matplotlib>=3.11.0",
     "ineedvalidation>=1.1.0",
     "pytest>=9.0",
     "hypothesis>=6.79.1",
