@@ -7,15 +7,20 @@ from astropy.table import Table
 from optixstuff.spectral import Band
 
 from instrumentarium.nircam_files import (
+    _nearest_segment,
     nircam_dither_offset,
     nircam_response,
     read_wss_wavefront,
 )
 
 WIDTH_M = 6.603464
-# The files of 2022-07-28 and 30 are lit from column 9 to column 245 of 256, and so have
-# their middle in cell 127. The camera's map has it in side / 2.
-LIT_COLUMNS = slice(9, 246)
+# The files have the axis of the telescope in cell 127 of 256, the map of the camera
+# has it in side / 2.
+# The segments by their labels, as (V2, V3) in halves of their spacing of 1.32 m: A1 on
+# top, then clockwise as seen on the pupil, with V2 to the right.
+INNER = [(0, 2), (2, 1), (2, -1), (0, -2), (-2, -1), (-2, 1)]
+OUTER = [(0, 4), (2, 3), (4, 2), (4, 0), (4, -2), (2, -3)]
+OUTER += [(-x, -y) for x, y in OUTER]
 SENSING = (69.555354, -515.813010)  # NRCA3_FP1
 SCIENCE = (107.370063, -405.069029)  # NRCA5_MASK335R
 N, PIXEL_M = 64, 6.6 / 64
@@ -26,14 +31,26 @@ def _map(side, function, middle):
     return function(*np.meshgrid(x, x))
 
 
-def _wss(function, aperture="NRCA3_FP1"):
+def _labels(x, y, flat_m=1.30):
+    """The segment of every place, 0 in the gaps, beyond the rim and on a strut."""
+    out = np.zeros(np.shape(x), dtype=int)
+    for label, (right, up) in enumerate(INNER + OUTER, 1):
+        dx, dy = x - right * 0.66 * np.sqrt(0.75), y - up * 0.66
+        sides = [abs(dy), abs(np.sqrt(0.75) * dx + dy / 2)]
+        sides.append(abs(np.sqrt(0.75) * dx - dy / 2))
+        out[np.max(sides, axis=0) < flat_m / 2] = label
+    return np.where((abs(x) < 0.07) & (y > 0), 0, out)
+
+
+def _wss(function, aperture="NRCA3_FP1", steps_um=0.0):
+    """A file of a smooth path plus one step for each segment."""
     primary = fits.PrimaryHDU()
     primary.header["APERNAME"] = aperture
     primary.header["DATE-OBS"] = "2030-01-02T03:04:05"
-    whole = _map(256, function, middle=127)
-    seen = np.zeros_like(whole)
-    seen[:, LIT_COLUMNS] = whole[:, LIT_COLUMNS]
-    return fits.HDUList([primary, fits.ImageHDU(seen, name="RESULT_PHASE")])
+    labels = _map(256, _labels, middle=127)
+    seen = _map(256, function, middle=127) + np.r_[0.0, steps_um * np.ones(18)][labels]
+    maps = {"RESULT_PHASE": np.where(labels > 0, seen, 0.0), "PUPIL_MASK": labels}
+    return fits.HDUList([primary, *(fits.ImageHDU(v, name=k) for k, v in maps.items())])
 
 
 def _camera(function, unit="micron"):
@@ -84,6 +101,8 @@ def _read(wss, camera, table, v2v3=SCIENCE):
 def test_the_wavefront_of_a_date():
     """Fails if a sign, a unit or a term is wrong, or a map is half a cell off.
 
+    Or if a segment takes path from its neighbor, or lies in the wrong place.
+
     Or if the camera's error of another or an unnamed sensing point is taken off.
     """
 
@@ -94,7 +113,9 @@ def test_the_wavefront_of_a_date():
         return 0.03 * x
 
     defocus = (40.0, 70.0)
-    out = _read(_wss(telescope), _camera(camera), _field_table(defocus))
+    steps_um = 0.1 * np.cos(np.arange(18) ** 2)
+    wss = _wss(telescope, steps_um=steps_um)
+    out = _read(wss, _camera(camera), _field_table(defocus))
     x = (np.arange(N) - (N - 1) / 2) * PIXEL_M
     xx, yy = np.meshgrid(x, x)
     rho = np.hypot(xx, yy) / (WIDTH_M / 2)
@@ -105,10 +126,13 @@ def test_the_wavefront_of_a_date():
     )
     moved = (defocus[0] * step_x + defocus[1] * step_y) * np.sqrt(3) * (2 * rho**2 - 1)
     path_nm = -1e3 * (telescope(xx, yy) - camera(xx, yy)) - moved
-    inside = rho < 0.88
-    np.testing.assert_allclose(out.opd_nm[inside], path_nm[inside], atol=0.05)
+    # Every sample on the mirror, up to the edges of the segments.
+    segment = _labels(xx, yy)
+    path_nm = path_nm - 1e3 * np.r_[0.0, steps_um][segment]
+    lit = segment > 0
+    np.testing.assert_allclose(out.opd_nm[lit], path_nm[lit], atol=0.05)
     assert (out.date_obs, out.aperture) == ("2030-01-02T03:04:05", "NRCA3_FP1")
-    assert out.reader == "read_wss_wavefront 2"
+    assert out.reader == "read_wss_wavefront 3"
     with pytest.raises(ValueError, match="sensing point"):
         _read(_wss(telescope, "NRCB1_FP1"), _camera(camera), _field_table(defocus))
     with pytest.raises(ValueError, match="unit None"):
@@ -119,20 +143,43 @@ def test_the_wavefront_of_a_date():
         _read(_wss(telescope), other, _field_table(defocus))
     second = _wss(telescope, "NRCA1_FP6")
     match = _read(second, other, _field_table(defocus))
-    assert (match.aperture, match.reader) == ("NRCA1_FP6", "read_wss_wavefront 2")
+    assert (match.aperture, match.reader) == ("NRCA1_FP6", "read_wss_wavefront 3")
     del second[0].header["APERNAME"]
     with pytest.raises(ValueError, match="APERNAME"):
         _read(second, other, _field_table(defocus))
     del other[0].header["APERNAME"]
     with pytest.raises(ValueError, match="does not say in APERNAME"):
         _read(_wss(telescope), other, _field_table(defocus))
-    mirrored = _wss(telescope)
-    mirrored["RESULT_PHASE"].data = mirrored["RESULT_PHASE"].data[:, ::-1]
-    with pytest.raises(ValueError, match="10 to 246"):
-        _read(mirrored, _camera(camera), _field_table(defocus))
+    changes = {
+        "belong to the segment there": [np.flipud, np.fliplr, np.transpose],
+        r"moved by \(0, 1\) cells": [lambda a: np.roll(a, 1, axis=1)],
+        r"moved by \(-1, 0\) cells": [lambda a: np.roll(a, -1, axis=0)],
+    }
+    for match, change in ((m, c) for m, some in changes.items() for c in some):
+        wrong = _wss(telescope)
+        for hdu in wrong[1:]:
+            hdu.data = change(hdu.data)
+        with pytest.raises(ValueError, match=match):
+            _read(wrong, _camera(camera), _field_table(defocus))
+    wrong = _wss(telescope)  # only the path is reversed, up to down
+    wrong["RESULT_PHASE"].data = wrong["RESULT_PHASE"].data[::-1]
+    with pytest.raises(ValueError, match="path outside the segments"):
+        _read(wrong, _camera(camera), _field_table(defocus))
     for v2 in (-601.0, 601.0):  # the table ends at 10 arcmin on both sides
         with pytest.raises(ValueError, match=r"outside \[-600.0, 600.0\]"):
             _read(_wss(telescope), _camera(camera), _field_table(defocus), (v2, -400.0))
+
+
+def test_the_gap_around_a_corner_segment_lies_nearer_to_it():
+    """Fails if samples beside the gap from A1 to C1 take the path of the other one.
+
+    In the published pupil that gap goes from 2 mm before halfway to 6 mm behind it, and
+    the one from A1 to B1 lies halfway.
+    """
+    beside_m = np.array([-2.5e-3, 0.5e-3, 5e-3])
+    x, y = 0.33 * np.sqrt(3) + beside_m * np.sqrt(0.75), 1.65 + beside_m / 2
+    np.testing.assert_array_equal(_nearest_segment(x, y), [1, 1, 8])
+    np.testing.assert_array_equal(_nearest_segment(0 * x, 1.98 + beside_m), [1, 7, 7])
 
 
 def test_the_response_is_the_line_through_the_product_of_the_tables():

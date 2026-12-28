@@ -46,9 +46,24 @@ _SENSING_V2V3 = {
     "NRCA3_FP1": (69.555354, -515.813010),
     "NRCA1_FP6": (95.449438, -503.021867),
 }
+# Centers of the mirror's segments in (V2, V3), in halves of the spacing: A1 to A6, then
+# B1, C1, B2, C2 and so on, which is the order of the labels 1 to 18 in PUPIL_MASK.
+_SPACING_M = 1.32
+_INNER = [(0, 2), (2, 1), (2, -1), (0, -2), (-2, -1), (-2, 1)]
+_OUTER = [(0, 4), (2, 3), (4, 2), (4, 0), (4, -2), (2, -3)]
+_CENTERS = np.array([*_INNER, *_OUTER, *(-np.array(_OUTER))]) * (
+    _SPACING_M / 2 * np.array([np.sqrt(3) / 2, 1])
+)
+# Seen along the light the segments at the corners, C1 to C6, are a little smaller. The
+# gaps around them lie 2 to 3.5 mm nearer to their centers than halfway.
+_IS_CORNER = np.isin(np.arange(1, len(_CENTERS) + 1), (8, 10, 12, 14, 16, 18))
+_CORNER_GAP_M = 0.0025
+# Of the cells of the known files 99 in 100 carry the label of the nearest center, and
+# at most 21 in 100 if the array is reversed or transposed.
+_LABELS_AGREE = 0.95  # tol: geometry, share of the cells
 # Goes up when the same files give another map. A value learned with maps of one version
 # does not fit those of another.
-_WSS_READER = "read_wss_wavefront 2"
+_WSS_READER = "read_wss_wavefront 3"
 _ARCSEC_PER = {"degrees": deg2arcsec, "arcmin": arcmin2arcsec, "arcsec": 1.0}
 _METERS_PER = {"m": 1.0, "meter": 1.0, "um": um2m, "micron": um2m, "nm": nm2m}
 
@@ -81,7 +96,8 @@ class WssWavefront(NamedTuple):
     Attributes:
         opd_nm: Accumulated optical path on the pupil grid, in the convention of
             ``NIRCamInputs``. Without the camera, which ``NIRCamInputs.si_opd_nm``
-            holds.
+            holds. Each segment goes on past its edges, so the map can be turned or
+            sampled again. Only the amplitude of the pupil says where the mirror is.
         date_obs: When the measurement was taken, DATE-OBS of the file.
         aperture: The field point that measured it.
         reader: What made it from the files, with a version. ``read_wss_wavefront``
@@ -106,9 +122,15 @@ def read_wss_wavefront(
 ) -> WssWavefront:
     """Read a measured wavefront and move it to the field point of an observation.
 
+    The path of the mirror steps from one segment to the next. Every sample is
+    interpolated within the segment that it lies on, so the steps stay sharp. Readers
+    before version 3 smoothed them, and their maps differ from this one by a few nm rms,
+    nearly all of it in the samples beside the gaps.
+
     Args:
         wss: The HDU list of a wavefront file of MAST
-            (``R<date>-NRCA3_FP1-<n>.fits``), for the date of the observation.
+            (``R<date>-NRCA3_FP1-<n>.fits``), for the date of the observation. Its
+            ``PUPIL_MASK`` says which segment a cell belongs to.
         camera_at_sensing: The HDU list of the camera's own error at the sensing
             point, the target phase map that STPSF ships, in the unit of its
             ``BUNIT``. There is one for each sensing point, and it has to name its own
@@ -125,10 +147,10 @@ def read_wss_wavefront(
 
     Raises:
         ValueError: The sensing point of the file is not one of the two that are
-            known, the lit cells of the map lie elsewhere than in the files that are
-            known, as in one that was mirrored, the camera's map is that of another
-            point or does not name its point or a known unit, or the field table has a
-            basis that is not read here.
+            known, the labels of the segments lie elsewhere than on the mirror, as in a
+            file that was mirrored, there is path outside of them, the camera's map is
+            that of another point or does not name its point or a known unit, or the
+            field table has a basis that is not read here.
     """
     primary = wss[0].header
     aperture = primary.get("APERNAME")
@@ -148,49 +170,89 @@ def read_wss_wavefront(
     x = (np.arange(n_pupil) - (n_pupil - 1) / 2) * pixel_m
     xx, yy = np.meshgrid(x, x)
     result = np.asarray(wss["RESULT_PHASE"].data)
+    labels = np.asarray(wss["PUPIL_MASK"].data)
     camera = np.asarray(camera_at_sensing[0].data)
     middle = _measured_middle(len(result))
-    _require_place(result != 0, middle)
-    measured = _sample(_filled(result), x, middle) * um2m
+    _require_place(result, labels, middle)
+    measured = np.zeros_like(xx)
+    segment = _nearest_segment(xx, yy)
+    for label in range(1, len(_CENTERS) + 1):
+        here = segment == label
+        surface = _continued(result, labels == label)
+        measured[here] = _sample(surface, x, middle, here) * um2m
     camera = (
         _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
     )
     field = _field_term_m(field_table, v2v3_arcsec, xx, yy) - _field_term_m(
         field_table, _SENSING_V2V3[aperture], xx, yy
     )
-    lit = _sample(np.float64(result != 0), x, middle) > 0
-    opd_m = np.where(lit, measured - camera + field, 0.0)
-    opd_nm = np.asarray(_stpsf_opd_m_to_nm(opd_m))
+    opd_nm = np.asarray(_stpsf_opd_m_to_nm(measured - camera + field))
     return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture, _WSS_READER)
 
 
-def _require_place(lit, middle):
-    """Refuse a map whose lit columns are not the same on both sides of its middle."""
-    columns = np.flatnonzero(lit.any(axis=0))
-    if not columns.size or abs((columns[0] + columns[-1]) / 2 - middle) > 0.25:
-        found = f"{columns[0]} to {columns[-1]}" if columns.size else "none"
+def _nearest_segment(x_m, y_m):
+    """Return the label of the segment whose center is nearest, 1 to 18."""
+    handicap = 2 * _SPACING_M * _CORNER_GAP_M * _IS_CORNER
+    away = [
+        (x_m - v2) ** 2 + (y_m - v3) ** 2 + more
+        for (v2, v3), more in zip(_CENTERS, handicap, strict=True)
+    ]
+    return np.argmin(away, axis=0) + 1
+
+
+def _require_place(result, labels, middle):
+    """Refuse a map whose segments do not lie where those of the mirror do."""
+    rows, columns = np.nonzero(labels)
+    cell = _MAP_WIDTH_M / len(labels)
+
+    def agreement(up, right):
+        near = _nearest_segment(
+            (columns - middle - right) * cell, (rows - middle - up) * cell
+        )
+        return np.mean(near == labels[rows, columns])
+
+    moves = [(0, 0), *((a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b)]
+    shares = [agreement(*move) for move in moves] if rows.size else [0.0]
+    if not shares[0] > _LABELS_AGREE or np.argmax(shares):
         raise ValueError(
-            f"the lit columns of the measured map are {found}, and in the files that "
-            f"are known their middle is {middle:g}: this one was mirrored, cut or "
-            "sampled again, so nobody knows where it lies on the pupil"
+            f"{shares[0]:.0%} of the labels in PUPIL_MASK belong to the segment there, "
+            f"and most of them with the map moved by {moves[np.argmax(shares)]} cells: "
+            "this file was mirrored, cut or sampled again"
+        )
+    if np.any(np.asarray(result)[labels == 0]):
+        raise ValueError(
+            "RESULT_PHASE has path outside the segments of PUPIL_MASK, so one of the "
+            "two was mirrored or moved"
         )
 
 
-def _sample(array, x_m, middle):
+def _sample(array, x_m, middle, where=...):
     """Cubic interpolation of a map at ``x_m`` from its middle on both axes."""
     at = x_m / (_MAP_WIDTH_M / array.shape[0]) + middle
     rows, columns = np.meshgrid(at, at, indexing="ij")
     return np.asarray(
-        map_coordinates(np.float64(array), (rows, columns), order=3, mode="nearest"),
+        map_coordinates(
+            np.float64(array), (rows[where], columns[where]), order=3, mode="nearest"
+        ),
         dtype=np.float64,
     )
 
 
-def _filled(opd, passes=3):
-    """Give the dark cells around the segments the mean of their lit neighbours."""
-    opd, known = np.float64(opd), np.asarray(opd) != 0
+def _continued(opd, own, passes=3):
+    """Carry the surface of one segment past its cells.
+
+    That is the plane through them, and in the next cells also the mean of what the
+    neighbors have above it.
+    """
+    rows, columns = np.indices(own.shape)
+    terms = np.stack([np.ones(own.shape), rows, columns], axis=-1)
+    surface = terms @ np.linalg.lstsq(terms[own], np.float64(opd[own]), rcond=None)[0]
+    lit = np.nonzero(own)
+    box = tuple(slice(max(i.min() - passes, 0), i.max() + passes + 1) for i in lit)
+    known = own[box]
+    rest = np.where(known, opd[box] - surface[box], 0.0)
     for _ in range(passes):
-        padded, weight = (np.pad(a, 1) for a in (np.where(known, opd, 0.0), known * 1))
+        padded, weight = (np.pad(a, 1) for a in (rest, known * 1))
         total, count = (
             sum(np.roll(a, (dy, dx), (0, 1)) for dy in (-1, 0, 1) for dx in (-1, 0, 1))[
                 1:-1, 1:-1
@@ -198,9 +260,10 @@ def _filled(opd, passes=3):
             for a in (padded, weight)
         )
         new = ~known & (count > 0)
-        opd = np.where(new, total / np.maximum(count, 1), opd)
+        rest = np.where(new, total / np.maximum(count, 1), rest)
         known = known | new
-    return opd
+    surface[box] += rest
+    return surface
 
 
 def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
