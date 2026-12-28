@@ -28,6 +28,8 @@ __all__ = [
     "dither_offset",
     "open_slope_file",
     "pixel_basis",
+    "read_ote_opd_nm",
+    "read_pupil",
     "read_wss_wavefront",
     "roll_deg",
 ]
@@ -63,6 +65,11 @@ _WSS_READER = "read_wss_wavefront 3"
 _ARCSEC_PER = {"degrees": deg2arcsec, "arcmin": arcmin2arcsec, "arcsec": 1.0}
 _METERS_PER = {"m": 1.0, "meter": 1.0, "um": um2m, "micron": um2m, "nm": nm2m}
 
+# Mean focus of the telescope over the field of each camera, which was set at its best
+# focus (STPSF 2.1.0, ``OTE_Linear_Model_WSS``). In the sign of the field tables.
+_FOCUS_NM = {"nircam": -11.399957391866572, "niriss": -31.412664805859624}
+_PUPIL_SCALE_RTOL = 1e-10  # tol: algorithm, rounding in PUPLSCAL times NAXIS1
+
 
 def _stpsf_disk_diameter(npup):
     """POPPY spans the disk between the first and last sample centers."""
@@ -72,6 +79,68 @@ def _stpsf_disk_diameter(npup):
 def _stpsf_opd_m_to_nm(opd_m):
     """Convert STPSF-sign OPD in meters to accumulated optical path in nanometers."""
     return jnp.asarray(-m2nm * opd_m)
+
+
+def _pupil_array(hdu):
+    """Return the array of a file on the square around the primary mirror."""
+    data = np.asarray(hdu.data, dtype=np.float64)
+    if data.ndim != 2 or data.shape[0] != data.shape[1] or not np.isfinite(data).all():
+        raise ValueError("expected a finite square pupil array")
+    if not np.isclose(
+        hdu.header["PUPLSCAL"] * len(data), _MAP_WIDTH_M, rtol=_PUPIL_SCALE_RTOL, atol=0
+    ):
+        raise ValueError("expected the JWST pupil scale")
+    return data
+
+
+def read_pupil(hdu) -> np.ndarray:
+    """Return the transmission of the telescope, with +x along V2 and +y along V3.
+
+    Args:
+        hdu: The primary HDU of a pupil that STPSF ships, such as
+            ``jwst_pupil_RevW_npix1024``. A cell holds its open share, or in some files
+            the number of its open parts, ``OVERSAMP`` squared of them.
+
+    Returns:
+        The open share of every cell.
+
+    Raises:
+        ValueError: The file is not a pupil of JWST, or has values that are no shares.
+    """
+    data = _pupil_array(hdu)
+    if hdu.header["CONTENTS"] != "JWST Pupil":
+        raise ValueError(f"expected a pupil of JWST, not {hdu.header['CONTENTS']!r}")
+    if data.max() > 1:
+        data = data / hdu.header["OVERSAMP"] ** 2
+    if data.min() < 0 or not 0 < data.max() <= 1:
+        raise ValueError("the pupil has values that are no shares of a cell")
+    return data
+
+
+def read_ote_opd_nm(hdu, *, field_table, v2v3_arcsec) -> np.ndarray:
+    """Read the path of the telescope from a file of STPSF, for one field point.
+
+    Such a file is without the field of any camera, unlike the measurement of a date,
+    which :func:`read_wss_wavefront` reads.
+
+    Args:
+        hdu: The primary HDU, for example of
+            ``JWST_OTE_OPD_cycle1_example_2022-07-30.fits``, with its ``BUNIT``.
+        field_table: The HDU list of the camera, such as
+            ``field_dep_table_niriss.fits``.
+        v2v3_arcsec: Field point of the observation: V2Ref and V3Ref of its aperture
+            in the SIAF.
+
+    Returns:
+        Accumulated path in nm, with +x along V2 and +y along V3.
+    """
+    path = _pupil_array(hdu) * _METERS_PER[hdu.header["BUNIT"]]
+    # The unit disk of the file ends in the middle of its outermost cells.
+    axis = np.linspace(-_MAP_WIDTH_M / 2, _MAP_WIDTH_M / 2, len(path))
+    path += _field_term_m(
+        field_table, v2v3_arcsec, *np.meshgrid(axis, axis), refocus=True
+    )
+    return np.asarray(_stpsf_opd_m_to_nm(path))
 
 
 def _measured_middle(side):
@@ -125,6 +194,7 @@ def read_wss_wavefront(
     v2v3_arcsec: tuple[float, float],
     n_pupil: int,
     pixel_m: float,
+    sensing_field_table: Any = None,
 ) -> WssWavefront:
     """Read a measured wavefront and move it to the field point of an observation.
 
@@ -142,11 +212,16 @@ def read_wss_wavefront(
             ``BUNIT``. There is one for each sensing point, and it has to name its own
             in ``APERNAME``.
         field_table: The HDU list of ``field_dep_table_nircam.fits`` of STPSF, the
-            dependence of the telescope on the field point.
+            dependence of the telescope on the field point. For NIRISS that of
+            ``field_dep_table_niriss.fits``.
         v2v3_arcsec: Field point of the observation: V2Ref and V3Ref of its aperture
             in the SIAF.
-        n_pupil: Side of the pupil grid of ``NIRCamInputs``.
+        n_pupil: Side of the pupil grid of the camera's inputs.
         pixel_m: Pixel of that grid. The grid is centered on the pupil.
+        sensing_field_table: The table of NIRCam, if ``field_table`` is that of another
+            camera, because NIRCam senses the wavefront. Each camera is then taken as
+            set at the mean focus of its own field. That holds to the accuracy of the
+            setting, so leave the focus free in a fit.
 
     Returns:
         The wavefront. Read its four fields by name, including ``reader``.
@@ -189,9 +264,13 @@ def read_wss_wavefront(
     camera = (
         _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
     )
-    field = _field_term_m(field_table, v2v3_arcsec, xx, yy) - _field_term_m(
-        field_table, _SENSING_V2V3[aperture], xx, yy
-    )
+    between = sensing_field_table is not None
+    sensing = sensing_field_table if between else field_table
+    if between and sensing[0].header["INSTR"].lower() != "nircam":
+        raise ValueError("NIRCam senses the wavefront, so its table is needed for that")
+    field = _field_term_m(
+        field_table, v2v3_arcsec, xx, yy, refocus=between
+    ) - _field_term_m(sensing, _SENSING_V2V3[aperture], xx, yy, refocus=between)
     opd_nm = np.asarray(_stpsf_opd_m_to_nm(measured - camera + field))
     return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture, _WSS_READER)
 
@@ -272,8 +351,10 @@ def _continued(opd, own, passes=3):
     return surface
 
 
-def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
+def _field_term_m(table, v2v3_arcsec, xx_m, yy_m, *, refocus=False):
     """The telescope's own wavefront at a field point, in m, without piston and tilt.
+
+    With ``refocus`` the mean focus over the field of its camera is taken off.
 
     The table holds, for each Noll mode, the coefficients of a Legendre series in the
     two field angles (STPSF, ``OTE_Linear_Model_WSS``).
@@ -307,6 +388,9 @@ def _field_term_m(table, v2v3_arcsec, xx_m, yy_m):
     total = np.zeros_like(rho)
     for z in range(3, int(header["NCOEFWF"])):
         coefficient = np.dot(data.field(z)[:n_field], terms[:n_field])
+        if z == 3 and refocus:
+            focus = _FOCUS_NM[header["INSTR"].lower()] * nm2m
+            coefficient -= focus / _METERS_PER[header["OPDUNIT"]]
         total += coefficient * noll_zernike(z + 1, rho, theta)
     return np.where(rho <= 1, total, 0.0) * _METERS_PER[header["OPDUNIT"]]
 

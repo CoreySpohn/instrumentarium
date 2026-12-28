@@ -5,7 +5,7 @@
   <a href="https://github.com/CoreySpohn/instrumentarium/blob/main/pyproject.toml"><img src="https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python" alt="Python 3.12+"/></a>
 </p>
 
-NIRCam and Roman Coronagraph optical-path models for the HWO direct-imaging
+NIRCam, NIRISS and Roman Coronagraph optical-path models for the HWO direct-imaging
 simulation suite, built on [physicaloptix](https://github.com/CoreySpohn/physicaloptix).
 
 ## What instrumentarium is
@@ -18,6 +18,9 @@ be compared with that calculation:
   bundle. It is compared with STPSF. `nircam_detector` and `nircam_zero_point`
   give its detector and zero point, and `read_nircam_frame` reads the files of the
   JWST pipeline.
+- **NIRISS.** `niriss_optics` builds the optic for imaging and for the mask with seven
+  holes, from the public data of STPSF, and is compared with STPSF. `niriss_detector`
+  gives the slope of a simulated ramp.
 - **Roman Coronagraph.** `RomanCompact` is the compact train and `RomanFull`
   runs a PROPER-style full train compiled by `compile_train`, both matched to
   the Roman preflight PROPER prescription.

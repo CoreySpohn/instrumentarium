@@ -175,10 +175,12 @@ def relay(
     )
 
 
-def placed(outline, pupil, diameter_m, *, clock_rad=0.0) -> PlacedStop:
+def placed(
+    outline, pupil, diameter_m, *, clock_rad=0.0, shift_m=(0.0, 0.0)
+) -> PlacedStop:
     """Place a mirror or stop with an offset for each edge name."""
     offset_m = dict.fromkeys(outline.names, 0.0) or 0.0
-    place = Placement(frame=outline.frame, clock_rad=clock_rad)
+    place = Placement(frame=outline.frame, clock_rad=clock_rad, shift_m=shift_m)
     return PlacedStop(outline, place, pupil, offset_m, pupil_diameter_m=diameter_m)
 
 

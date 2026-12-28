@@ -3,9 +3,9 @@
 `instrumentarium` holds narrow models of one real instrument each, built from an
 exported optical prescription. There is no generic instrument registry: each model
 follows the plane sequence of one reference calculation, so the two codes can be
-compared. There are two: JWST NIRCam imaging and round-mask coronagraphy, compared
-with STPSF, and the Roman Coronagraph trains, built to match the Roman preflight
-PROPER prescription.
+compared. There are three: JWST NIRCam imaging and round-mask coronagraphy and
+[JWST NIRISS](niriss.md), compared with STPSF, and the Roman Coronagraph trains, built to
+match the Roman preflight PROPER prescription.
 
 ## The NIRCam camera
 

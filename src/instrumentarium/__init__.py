@@ -1,4 +1,4 @@
-"""NIRCam and Roman Coronagraph optical-path models built on physicaloptix."""
+"""NIRCam, NIRISS and Roman Coronagraph optical-path models built on physicaloptix."""
 
 from instrumentarium.nircam import NIRCamInputs
 from instrumentarium.nircam_files import (
@@ -27,6 +27,17 @@ from instrumentarium.nircam_readout import (
     estimate_read_offsets,
     ramp_readout,
 )
+from instrumentarium.niriss_optics import (
+    NIRISSInputs,
+    niriss_response,
+    read_niriss_inputs,
+)
+from instrumentarium.niriss_readout import (
+    NIS_AMI1,
+    NIS_CEN,
+    NIRISSAperture,
+    niriss_detector,
+)
 from instrumentarium.roman import RomanCompact
 from instrumentarium.roman_full import RomanFull, compile_train
 from instrumentarium.wavefront_prior import (
@@ -41,6 +52,8 @@ from instrumentarium.wavefront_prior import (
 
 __all__ = [
     "NIRCAM_READ_PATTERNS",
+    "NIS_AMI1",
+    "NIS_CEN",
     "NRCALONG_F444W_MASK335R_HEADER",
     "SUB320A335R",
     "AlignmentTerm",
@@ -48,6 +61,8 @@ __all__ = [
     "NIRCamHeader",
     "NIRCamInputs",
     "NIRCamSubarray",
+    "NIRISSAperture",
+    "NIRISSInputs",
     "ReadNoiseCalibration",
     "ReadOffsetRms",
     "RomanCompact",
@@ -67,9 +82,12 @@ __all__ = [
     "nircam_pixel_basis",
     "nircam_response",
     "nircam_zero_point",
+    "niriss_detector",
+    "niriss_response",
     "open_nircam_file",
     "ramp_readout",
     "read_nircam_frame",
+    "read_niriss_inputs",
     "read_wss_wavefront",
     "si_sigmas_nm",
 ]

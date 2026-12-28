@@ -44,6 +44,8 @@ def test_public_names_are_the_instrument_exports():
     """The optical models are package exports."""
     assert instrumentarium.__all__ == [
         "NIRCAM_READ_PATTERNS",
+        "NIS_AMI1",
+        "NIS_CEN",
         "NRCALONG_F444W_MASK335R_HEADER",
         "SUB320A335R",
         "AlignmentTerm",
@@ -51,6 +53,8 @@ def test_public_names_are_the_instrument_exports():
         "NIRCamHeader",
         "NIRCamInputs",
         "NIRCamSubarray",
+        "NIRISSAperture",
+        "NIRISSInputs",
         "ReadNoiseCalibration",
         "ReadOffsetRms",
         "RomanCompact",
@@ -70,9 +74,12 @@ def test_public_names_are_the_instrument_exports():
         "nircam_pixel_basis",
         "nircam_response",
         "nircam_zero_point",
+        "niriss_detector",
+        "niriss_response",
         "open_nircam_file",
         "ramp_readout",
         "read_nircam_frame",
+        "read_niriss_inputs",
         "read_wss_wavefront",
         "si_sigmas_nm",
     ]

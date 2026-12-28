@@ -1,14 +1,15 @@
 # instrumentarium
 
-NIRCam and Roman Coronagraph optical-path models built on
+NIRCam, NIRISS and Roman Coronagraph optical-path models built on
 {mod}`physicaloptix`. The package holds the instrument-specific optical
 prescriptions that physicaloptix, the propagation engine, does not: it owns the
-NIRCam and Roman constants, and physicaloptix owns the generic optics they
+constants of each instrument, and physicaloptix owns the generic optics they
 share.
 
 | Model | Entry points | Reference |
 |-------|--------------|-----------|
 | JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.nircam_optics.nircam_optics` | STPSF |
+| JWST NIRISS imaging and aperture masking | {func}`~instrumentarium.niriss_optics.niriss_optics` | STPSF |
 | Roman Coronagraph compact train | {class}`~instrumentarium.RomanCompact` | Roman preflight PROPER, compact prescription |
 | Roman Coronagraph full train | {class}`~instrumentarium.RomanFull`, {func}`~instrumentarium.compile_train` | Roman preflight PROPER |
 
@@ -85,6 +86,7 @@ A camera of optixstuff reads the NIRCam optic directly, as described on the
 :hidden:
 
 instruments
+niriss
 layout
 real_visit
 validation
