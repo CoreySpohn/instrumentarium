@@ -206,6 +206,14 @@ def test_si_prior_coefficients_have_the_signs_of_their_noll_modes(tmp_path):
     assert np.all(np.diag(shares) > 0)
 
 
+@pytest.mark.parametrize("side, noll", [(17, (4, 4)), (4, (4, 5, 6, 7, 8))])
+def test_si_prior_refuses_modes_that_are_alike(tmp_path, side, noll):
+    """Fails if a mode given twice, or a fifth one on four samples, gets a width."""
+    table = _si_table(tmp_path / "si.fits", np.full(len(SI_NOLL), 9.0))
+    with pytest.raises(ValueError, match="not independent"):
+        build_si_mode_prior(np.ones((side, side)), table, noll=noll)
+
+
 @pytest.mark.medium(reason="QR of 18 modes on the native 1023-sample STPSF disk")
 def test_si_prior_coma_on_stpsf_disk(tmp_path):
     """Fails if the SI prior uses the entrance support or a 1018-sample disk.
