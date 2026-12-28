@@ -6,8 +6,8 @@ from astropy.io import fits
 from astropy.table import Table
 from optixstuff.spectral import Band
 
+from instrumentarium.jwst_files import _nearest_segment
 from instrumentarium.nircam_files import (
-    _nearest_segment,
     nircam_dither_offset,
     nircam_response,
     read_wss_wavefront,

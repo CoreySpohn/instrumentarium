@@ -11,26 +11,28 @@ from collections.abc import Iterable, Mapping
 from itertools import combinations_with_replacement
 from typing import Any
 
-import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from chargedup import CoaddedReadout, InterpixelCapacitance
-from chargedup import IntegratingDetector as Hardware
+from chargedup import CoaddedReadout
 from chargedup.integration import IntegratingDetector
-from chargedup.response import ChargeResponse
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.observatory import ZeroPoint
-from hwoutils.constants import deg2arcsec, rad2arcsec
+from hwoutils.constants import rad2arcsec
 from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
-from jaxtyping import Array, ArrayLike
+from jaxtyping import ArrayLike
 from optixstuff import FramePlan, Placement, Pointing
 from optixstuff.light import Pose
 from optixstuff.spectral import Transmission
 from packaging.version import Version
-from priorities import GridNoise, ReadOffsets
 
+from instrumentarium.h2rg import PIXEL_PITCH_UM, h2rg_detector
+from instrumentarium.jwst_files import _NO_SHEAR, _sides, _sky_matrix
+from instrumentarium.jwst_files import open_slope_file as open_nircam_file
+from instrumentarium.jwst_files import pixel_basis as nircam_pixel_basis
+from instrumentarium.jwst_files import roll_deg as _roll_deg
+from instrumentarium.jwst_slopes import SlopeNoise, _slope_factors
 from instrumentarium.nircam_flags import NIRCAM_FLAGS, NIRCAM_UNKNOWN_FLAGS
 from instrumentarium.nircam_readout import (
     NIRCAM_FILTER_SHIFTS_PX,
@@ -54,23 +56,12 @@ __all__ = [
     "read_nircam_frame",
 ]
 
-# NIRCam pixel pitch of the H2RG sensor chip assemblies, in micrometres.
-PIXEL_PITCH_UM = 18.0
 # STPSF 2.2.0 long-wavelength charge-diffusion width and plate scale, in arcseconds
 # (stpsf/constants.py, INSTRUMENT_DETECTOR_CHARGE_DIFFUSION_DEFAULT_PARAMETERS).
 STPSF_DIFFUSION_ARCSEC_LW = 0.018
 PLATE_SCALE_ARCSEC_LW = 0.063
 
-# The largest diffusion width that a fit may try, over the width of the header. It
-# sizes the margin of real light around the pixels.
-_DIFFUSION_ROOM = 1.5
-
 _LOSES_GROUPS = ("SATURATED", "JUMP_DET", "AD_FLOOR", "CHARGELOSS")
-
-# Exponent of the weights |group - middle|^P of a slope, against the signal to noise of
-# the difference between the last and the first group of the piece.
-_POWERS = (0.0, 0.4, 1.0, 3.0, 6.0, 10.0)
-_POWER_STARTS_AT = (5.0, 10.0, 20.0, 50.0, 100.0)
 
 # A ramp in more pieces than this is matched to the nearest one with fewer.
 _MAX_PIECES = 3
@@ -83,7 +74,6 @@ _ONE_ARRAY_PX = 0.01  # tol: algorithm, pixels, files of one array and one apert
 # A square pixel of the mean area is off by 4e-3 to 9e-3 in a side.
 _SIDE_AGREES = 1e-3  # tol: geometry, relative, a side of a pixel
 _SHEAR_AGREES = 5e-4  # tol: geometry, cosine of the angle between the pixel axes
-_NO_SHEAR = 1e-6  # tol: algorithm, a matrix made of two scales and a rotation
 _ROLL_AGREES_DEG = 0.5  # tol: geometry, degrees, 0.7 pixel at 5 arcsec from the mask
 
 
@@ -171,29 +161,6 @@ NRCALONG_F444W_MASK335R_HEADER = NIRCamHeader(
 )
 
 
-def open_nircam_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """Read the arrays and the header values of a slope image.
-
-    Args:
-        path: A ``rateints`` or ``calints`` file.
-
-    Returns:
-        The planes and the header that ``read_nircam_frame`` takes. The keywords of the
-        SCI extension are added to those of the primary header. ``var_flat`` is among
-        the planes if the file has it.
-    """
-    from astropy.io import fits
-
-    with fits.open(path) as file:
-        header = {**file[0].header, **file["SCI"].header}
-        planes = {
-            name.lower(): np.array(file[name].data)
-            for name in ("SCI", "DQ", "VAR_POISSON", "VAR_RNOISE", "VAR_FLAT")
-            if name != "VAR_FLAT" or name in file
-        }
-    return planes, header
-
-
 def nircam_detector(
     calibration: NIRCamHeader,
     subarray: NIRCamSubarray,
@@ -261,32 +228,24 @@ def nircam_detector(
     if flat is not None:
         flat, support, mean = _relative_flat(flat, subarray.shape)
         gain = gain * mean / _relative_area(basis, calibration)
-    width = calibration.diffusion_sigma_um
-    if max_diffusion_sigma_um is None:
-        max_diffusion_sigma_um = _DIFFUSION_ROOM * width
-    hardware = Hardware(
-        pixel_scale_arcsec=rad2arcsec * np.sqrt(calibration.pixar_sr),
-        shape=tuple(subarray.shape),
-        qe=1.0,
-        response=ChargeResponse(width, max_sigma_um=max_diffusion_sigma_um),
-        pixel_pitch_um=(calibration.pixel_pitch_um, calibration.pixel_pitch_um),
-        ipc=InterpixelCapacitance.from_kernel(calibration.coupling_kernel()),
-        gain_e_per_dn=gain,
-        readout=CoaddedReadout(),
-        read_noise_e_rms=0.0,
-        dark_current_e_per_pixel_s=0.0,
-        read_time_s=subarray.frame_time_s,
-        flat=flat,
-        flat_support=support,
-        full_well_e=full_well_e,
-    )
-    return IntegratingDetector(
-        hardware,
-        oversample,
+    return h2rg_detector(
+        array_shape=subarray.shape,
+        scale_arcsec=rad2arcsec * np.sqrt(calibration.pixar_sr),
+        basis_arcsec=basis,
+        crpix=crpix,
+        oversample=oversample,
         origin_yx=origin_yx,
         shape=shape,
-        axis_xy=(crpix[0] - 1, crpix[1] - 1),
-        basis_arcsec=basis,
+        diffusion_sigma_um=calibration.diffusion_sigma_um,
+        max_diffusion_sigma_um=max_diffusion_sigma_um,
+        pixel_pitch_um=calibration.pixel_pitch_um,
+        coupling=calibration.coupling_kernel(),
+        gain_e_per_dn=gain,
+        readout=CoaddedReadout(),
+        read_time_s=subarray.frame_time_s,
+        full_well_e=full_well_e,
+        flat=flat,
+        flat_support=support,
     )
 
 
@@ -353,68 +312,6 @@ def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
 def _relative_area(basis, calibration):
     """Return the area of a pixel over the one that PIXAR_SR turns into flux."""
     return abs(np.linalg.det(basis)) / (rad2arcsec**2 * calibration.pixar_sr)
-
-
-def nircam_pixel_basis(header: Mapping[str, Any]):
-    """Read the sides and the angle of a pixel from the world coordinates of a file.
-
-    The matrix of the file (``CDi_j``, or ``PCi_j`` with ``CDELTi``, in degrees) turns
-    pixels into east and north. Its rotation belongs to the pointing. What remains are
-    the lengths of the two pixel axes and the angle between them.
-
-    Args:
-        header: Values by FITS keyword, with those of the SCI header.
-
-    Returns:
-        ``((a, b), (c, d))`` in arcsec, with the second pixel axis on +y. None if the
-        header has no matrix, or if its axes are at a right angle: the pipeline writes
-        such a one from the two scales of the aperture, without the angle between
-        them, until it fits the distortion. ``nircam_detector`` then takes the
-        published pixel.
-
-    Raises:
-        ValueError: If the matrix is singular or not finite.
-    """
-    matrix = _sky_matrix(header)
-    if matrix is None:
-        return None
-    width, height, cosine = _sides(matrix)
-    if abs(cosine) < _NO_SHEAR:
-        return None
-    return (
-        (float(width * np.sqrt(1 - cosine**2)), 0.0),
-        (float(width * cosine), float(height)),
-    )
-
-
-def _sky_matrix(header):
-    """Return the arcsec to east and north per column and row of a file, or None."""
-    places = [f"{i}_{j}" for i in (1, 2) for j in (1, 2)]
-    if any(f"CD{at}" in header for at in places):
-        matrix = np.reshape([header.get(f"CD{at}", 0.0) for at in places], (2, 2))
-    elif "CDELT1" in header:
-        steps = np.array([header["CDELT1"], header["CDELT2"]], dtype=np.float64)
-        one = dict(zip(places, (1.0, 0.0, 0.0, 1.0), strict=True))
-        matrix = np.reshape([header.get(f"PC{at}", one[at]) for at in places], (2, 2))
-        if np.allclose(matrix @ matrix.T, np.eye(2), rtol=0, atol=_NO_SHEAR):
-            # Before the distortion is fitted, the pipeline writes the rotation and
-            # the scales of the two pixel axes. The standard would scale the axes of
-            # the sky by them, which at most rolls gives a pixel of another shape.
-            matrix = np.sign(steps)[:, None] * matrix * abs(steps)
-        else:
-            matrix = matrix * steps[:, None]
-    else:
-        return None
-    if not 0 < abs(np.linalg.det(matrix)) < np.inf:
-        raise ValueError(f"the matrix of the file, {matrix.tolist()}, is singular")
-    return deg2arcsec * matrix
-
-
-def _sides(matrix):
-    """Return the two sides of a pixel and the cosine of the angle between them."""
-    columns = np.asarray(matrix, dtype=np.float64).T
-    width, height = np.linalg.norm(columns, axis=1)
-    return width, height, columns[0] @ columns[1] / (width * height)
 
 
 def _pixel_basis(basis, subarray):
@@ -510,139 +407,6 @@ def _check_place(header, detector):
             f"{sides[2]:.5f} between the axes, and of the detector {held[0]:.6f} by "
             f"{held[1]:.6f} with {held[2]:.5f}"
         )
-
-
-def _roll_deg(header):
-    """Return the angle of the rows of a file, east of north."""
-    return float(header["ROLL_REF"]) + float(header["V3I_YANG"])
-
-
-class SlopeNoise(eqx.Module):
-    """How the slopes of one frame scatter around the light that made them.
-
-    A compiled function of it serves every frame of one shape. Arrays with the axes
-    (y, x) lie on ``detector.charge_grid``.
-
-    Attributes:
-        pieces: Groups in each unbroken piece of the ramps, 0 for none, integers of
-            shape (integrations, pieces, y, x). A pixel without a slope counts as
-            unbroken, because its charge still reaches its neighbors.
-        read_variance_e2: Variance of the read noise of one group, (y, x).
-        dark_e_per_s: Dark current that the pipeline subtracted.
-        offsets_e_per_s: Standard deviations of the offsets that pixels share, in the
-            slope of one unbroken faint ramp, by their names in ``ReadOffsets``: row,
-            column, alternating, and level and part if they were measured. Or None.
-        group_time_s: Time from one group to the next.
-        photon_factors: Photon variance of a slope times the group time, over the rate,
-            by groups in the piece and by power of the weights, (n_groups + 1, 6).
-        read_factors: Read variance of a slope times the group time squared, over that
-            of one group, same shape.
-        photons_share_pieces: Whether the pipeline weighted the pieces of a ramp by
-            their photon noise too, as it did before version 3.0.0.
-        read_couples: Whether the read noise passes the coupling of the detector. Noise
-            that arises in a pixel before its charge couples does, such as that of its
-            dark current and of its charge traps, and noise of the amplifier does not.
-            It was measured on the long-wavelength detector in F444W with two stars.
-        flat_error: Standard deviation of the flat over the flat, (y, x), or None. It
-            is the same in every integration and every dither, so averaging does not
-            reduce it. Frames are given it one by one, as if it were their own.
-    """
-
-    pieces: Array
-    read_variance_e2: Array
-    dark_e_per_s: Array
-    offsets_e_per_s: dict[str, Array] | None
-    group_time_s: Array
-    photon_factors: Array
-    read_factors: Array
-    photons_share_pieces: bool = eqx.field(static=True)
-    read_couples: bool = eqx.field(static=True, default=False)
-    flat_error: Array | None = None
-
-    def __call__(
-        self, detector: IntegratingDetector, charge_e: Array, plan: FramePlan
-    ) -> GridNoise:
-        """Return the noise of the frame for a given light, as a set of one exposure.
-
-        The photon noise is that of ``charge_e`` and never of the recorded value. The
-        charge of a pixel carries the weights of that pixel to its neighbors, which
-        beside a star that saturates overstates the variance of an aperture by about 1
-        percent.
-
-        With offsets the variance of each pixel is exact, and so is its covariance with
-        a faint pixel that lost nothing. Two pixels of a line that lost different
-        integrations are given the covariance of two whole ones, where the truth is a
-        part of it, or none if they have no integration in common.
-
-        Args:
-            detector: The detector of the frame. A fit may have moved its values.
-            charge_e: Electrons that light leaves in each pixel in the time of the plan,
-                before coupling, as ``detector.gather`` returns them.
-            plan: The plan of the exposure.
-
-        Returns:
-            Variances of shape (1, y, x) in electrons squared, the first with the margin
-            of the coupling, with the kernel and the offsets.
-        """
-        time_s = plan.live_time_s
-        dark = detector.dark_charge(plan) + self.dark_e_per_s * time_s
-        charge = jnp.where(charge_e < 0, 0.0, charge_e) + dark
-        groups = time_s / self.group_time_s
-
-        m = self.pieces
-        steps, cubes = jnp.maximum(m - 1, 0), m**3 - m
-        read, per_group = self.read_variance_e2, charge / groups
-        ipc = detector.hardware.ipc
-        # The pipeline takes the power from the signal that it reads, after coupling.
-        signal = (per_group if ipc is None else ipc.couple(per_group)) * steps
-        ratio = signal / jnp.sqrt(jnp.where(signal + read > 0, signal + read, 1.0))
-        power = jnp.searchsorted(jnp.array(_POWER_STARTS_AT), ratio, side="right")
-
-        weight = cubes * 1.0
-        if self.photons_share_pieces:
-            used = cubes > 0
-            some_steps, some_cubes = (jnp.where(used, x, 1) for x in (steps, cubes))
-            variance = 12 * read / some_cubes + per_group / some_steps
-            weight = jnp.where(used, 1 / jnp.where(used, variance, 1.0), 0.0)
-        planes = _normalized(jnp.sum(cubes, axis=1), axis=0)
-        share = planes[:, None] * _normalized(weight, axis=1)
-        photon = jnp.sum(share**2 * self.photon_factors[m, power], axis=(0, 1))
-        spread = jnp.sum(share**2 * self.read_factors[m, power], axis=(0, 1))
-
-        before, after = charge * photon * groups, read * spread * groups**2
-        if self.read_couples and ipc is not None:
-            # Each pixel keeps its variance: the coupling takes this share of it away.
-            before, after = before + after / jnp.sum(ipc.kernel**2), 0 * after
-        after = detector.recorded(after)
-        if self.flat_error is not None:
-            flat = self.flat_error * jnp.maximum(charge_e, 0)
-            after = after + detector.recorded(flat) ** 2
-        offsets = None
-        if self.offsets_e_per_s is not None:
-            # One set of offsets stands for the average of those of all integrations.
-            shared = 1 / len(self.pieces)
-            widths = {name: rms * time_s for name, rms in self.offsets_e_per_s.items()}
-            # An offset is a rate that lasts an integration, so any weights on its
-            # groups take it up alike. A pixel that lost integrations averages fewer
-            # of them than the whole frame does.
-            own = detector.recorded(jnp.sum(planes**2, axis=0))
-            total = sum(width**2 for width in widths.values())
-            # Equal weights minimize the sum of squares. Roundoff can move
-            # it below that bound and invalidate an otherwise exact read.
-            after = after + jnp.maximum(own - shared, 0.0) * total
-            scaled = {k: (v * jnp.sqrt(shared))[None] for k, v in widths.items()}
-            offsets = ReadOffsets(**scaled, part_columns=PART_COLUMNS)
-        return GridNoise(
-            before[None],
-            after[None],
-            None if ipc is None else ipc.kernel,
-            offsets,
-        )
-
-
-def _normalized(weights, axis):
-    total = jnp.sum(weights, axis=axis, keepdims=True)
-    return weights / jnp.where(total > 0, total, 1)
 
 
 def read_nircam_frame(
@@ -782,6 +546,7 @@ def read_nircam_frame(
         flat_error = np.nan_to_num(flat_error)
     photon_factors, read_factors = _slope_factors(n_groups, n_frames, step)
     noise = SlopeNoise(
+        part_columns=PART_COLUMNS,
         pieces=jnp.asarray(_cut(pieces, detector)),
         read_variance_e2=as_float_leaf(scale * _cut(read, detector)),
         dark_e_per_s=as_float_leaf(dark_e_per_s),
@@ -931,28 +696,6 @@ def _widths(calibration, header, subarray, flat_gain):
         widths["part"] = offsets.part_rms
     scale = flat_gain / calibration.gain_e_per_dn
     return {name: as_float_leaf(rms * scale) for name, rms in widths.items()}
-
-
-def _slope_factors(n_groups, n_frames, step):
-    """Variances of the slope of one piece, by its groups and the power of its weights.
-
-    The slope is a sum over the differences between groups. A difference holds all the
-    electrons between two groups and, because each group averages ``n_frames`` reads, a
-    part of those within them, which two differences share.
-    """
-    photon = np.zeros((n_groups + 1, len(_POWERS)))
-    read = np.zeros_like(photon)
-    shared = (n_frames**2 - 1) / (6 * n_frames * step)
-    for m in range(2, n_groups + 1):
-        x = np.arange(m) - (m - 1) / 2
-        for k, power in enumerate(_POWERS):
-            weights = np.abs(x) ** power * x
-            weights /= weights @ x
-            differences = np.cumsum(weights[::-1])[::-1][1:]
-            photon[m, k] = (1 - 2 * shared) * differences @ differences
-            photon[m, k] += 2 * shared * differences[1:] @ differences[:-1]
-            read[m, k] = weights @ weights
-    return photon, read
 
 
 def _ways_to_lose_groups(n_groups):

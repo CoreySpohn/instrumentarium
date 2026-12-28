@@ -26,59 +26,40 @@ detector sees them, so they include the reflection too.
 
 import math
 from collections.abc import Sequence
-from dataclasses import replace
 
-import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import deg2rad, nm2um
+from hwoutils.constants import nm2um
 from hwoutils.leaves import as_float_leaf
-from hwoutils.transforms import ccw_rotation_matrix, resample_flux
 from jaxtyping import ArrayLike
-from optixstuff import Outline, Placement
-from optixstuff.grids import Frame, PixelGrid
+from optixstuff import Outline
+from optixstuff.grids import Frame
 from optixstuff.spectral import Band, Transmission
-from physicaloptix.core import Field, PlaneKind
+from physicaloptix.core import PlaneKind
 from physicaloptix.elements import (
     AngularMask,
-    CoordinateInversion,
-    ModeBasis,
-    PhaseScreen,
-    PlacedStop,
     SampledOptic,
     SampledPhaseScreen,
     TabulatedPhaseScreen,
-    tilt_free_basis,
-    zernike_basis,
 )
 from physicaloptix.live import LiveOptics
-from physicaloptix.path import OpticalPath, Stage
+from physicaloptix.path import Stage
 from physicaloptix.transforms import FullBandFraunhofer
 
-from instrumentarium.nircam import (
-    _WAVELENGTH_MATCH_RTOL,
-    NIRCamInputs,
-    _stpsf_disk_diameter,
+from instrumentarium.jwst_files import _MAP_WIDTH_M
+from instrumentarium.jwst_optics import (
+    mirror_outline,
+    placed,
+    relay,
+    sampled_outline,
+    telescope,
 )
+from instrumentarium.nircam import _WAVELENGTH_MATCH_RTOL, NIRCamInputs
 
 __all__ = ["lyot_outline", "mirror_outline", "nircam_optics"]
 
-# Names of the frames of the two outlines: the telescope's pupil, with +x along V2 and
-# +y along V3, and the exit pupil behind the mask.
-MIRROR_FRAME = "ote"
+# Name of the frame of the stop, the exit pupil behind the mask.
 LYOT_FRAME = "lyot_exit"
-
-# An edge of the mirror that faces another one is on a gap, or on a strut, if the dark
-# between the two is narrower than this. The gaps of JWST are 7 mm wide and its struts
-# 0.1 to 0.2 m, and the segment that is missing in the middle is 1.3 m wide.
-_WIDEST_GAP_M = 0.03
-_WIDEST_STRUT_M = 0.4
-_ALONG = 1e-12  # tol: algorithm, of an edge across a ray that runs along it, in m
-_AWAY_M = 1e-9  # tol: algorithm, of the next edge from the one that a ray leaves
-
-# Diameter of the circle around the telescope's pupil, the unit disk of STPSF's modes.
-_TELESCOPE_DIAMETER_M = 6.603464
-
 
 # Tilt by the wedge of the round and bar masks, for the short and the long channel: the
 # range in nm that the source gives for the curve, and the coefficients of Noll mode 3
@@ -90,8 +71,6 @@ _WEDGE_CURVES_NM = (
     # Fitted up to 4500 nm. STPSF uses it for F460M and F480M too, and so does this.
     ((2500.0, 5000.0), (-134.9596, 1939.0256, -8683.2786, 12515.1242)),
 )
-
-_TILTS = 3  # Noll modes 1 to 3 are piston, tip and tilt.
 
 
 def nircam_optics(
@@ -210,53 +189,35 @@ def nircam_optics(
             measured over the whole band, if the response is missing or does not cover
             it, or if the curve of the wedge does not reach its mean.
     """
-    if not np.linalg.det(np.asarray(basis_arcsec, dtype=float)) > 0:
-        raise ValueError(
-            "the pixel basis needs a positive determinant; a negative one mirrors the "
-            "pupil and the mask. If it says that east lies left of north, that "
-            "handedness is the parity of the pointing, so leave the mirror out here"
-        )
     angle = inputs.v3_idl_y_angle_deg
     if angle is None:
         raise ValueError(
             "give NIRCamInputs.v3_idl_y_angle_deg from the aperture or pass the "
             "exposure header with V3I_YANG to NIRCamInputs.from_bundle"
         )
-    diameter_m, count = inputs.pupil_diameter_m, inputs.pupil_amplitude.shape[0]
-    pupil = PixelGrid.pupil(count)
-    if mirror is None:
-        amplitude = as_float_leaf(inputs.pupil_amplitude)
-        if angle:
-            # Linear interpolation keeps the pupil weights nonnegative at gaps.
-            amplitude = resample_flux(amplitude, 1.0, 1.0, pupil.shape, angle, order=1)
-        entrance = Field(amplitude + 0j, pupil, PlaneKind.PUPIL)
-    else:
-        entrance = _placed(mirror, pupil, diameter_m, clock_rad=angle * deg2rad)
-        amplitude = mirror.shares(
-            pupil, entrance.placement, pupil_diameter_m=diameter_m
-        )
-    clock_rad = _instrument_clock(basis_arcsec)
-
-    stages = []
-    opd = inputs.ote_opd_nm
-    if opd is not None:
-        if angle:
-            opd = resample_flux(opd, 1.0, 1.0, pupil.shape, angle, order=3)
-        stages.append(Stage("ote_opd", SampledPhaseScreen(opd, pupil)))
-    stages.append(Stage("inversion", CoordinateInversion(pupil, axis="y")))
+    diameter_m = inputs.pupil_diameter_m
+    front = telescope(
+        inputs.pupil_amplitude,
+        diameter_m,
+        inputs.ote_opd_nm,
+        angle,
+        basis_arcsec,
+        mirror,
+    )
+    pupil, stages = front.entrance.grid, []
     if inputs.focal_mask is not None:
         frame = Frame(band.low_nm, diameter_m, "circumscribed")
         window = FullBandFraunhofer(pupil, frame, mask_oversample)
         stages.append(Stage("focal_mask", AngularMask(inputs.focal_mask, window)))
     # The light on the instrument's modes: what the stop passes, or else the pupil.
-    passed = np.asarray(amplitude)[::-1]
+    passed = np.asarray(front.amplitude)[::-1]
     if stop is not None:
-        stages.append(Stage("lyot_stop", _placed(stop, pupil, diameter_m)))
+        stages.append(Stage("lyot_stop", placed(stop, pupil, diameter_m)))
         passed = np.asarray(stop.shares(pupil, pupil_diameter_m=diameter_m))
     elif inputs.lyot_amplitude is not None:
         passed = np.asarray(inputs.lyot_amplitude)
         stop = lyot_outline(passed, diameter_m)
-        stages.append(Stage("lyot_stop", _placed(stop, pupil, diameter_m)))
+        stages.append(Stage("lyot_stop", placed(stop, pupil, diameter_m)))
     if inputs.si_support is not None:
         passed = passed * np.asarray(inputs.si_support)
         support = as_float_leaf(inputs.si_support)
@@ -266,36 +227,16 @@ def nircam_optics(
     surface = _si_surface(inputs, band, pupil, si_map, si_tilt_reference_nm, response)
     if surface is not None:
         stages.append(Stage("si_opd", surface))
-    si_modes = _modes(si_prefix, n_si_modes, passed, pupil, diameter_m)
-    if si_modes is not None:
-        screen = PhaseScreen(si_modes, pupil, wavelength_nm=band.center_nm)
-        stages.append(Stage("si_modes", screen))
-
-    # Evaluate the polynomials at each sample's original V2/V3 coordinates.
-    ote_grid = pupil
-    if angle and n_ote_modes > _TILTS:
-        basis = np.asarray(ccw_rotation_matrix(-angle)) @ pupil.basis
-        ote_grid = replace(pupil, basis=basis)
-    modes = _modes("ote", n_ote_modes, np.asarray(amplitude), ote_grid, diameter_m)
-    if modes is not None:
-        modes = eqx.tree_at(lambda m: m.B, modes, modes.B[:, ::-1])
-    path = OpticalPath(tuple(stages))
-    return LiveOptics(
-        entrance,
-        path,
+    return relay(
+        front,
+        stages,
+        passed,
         band,
-        diameter_m,
-        modes,
-        clock_rad,
+        n_ote_modes=n_ote_modes,
+        n_si_modes=n_si_modes,
+        si_prefix=si_prefix,
         point_star_arcsec=point_star_arcsec,
     )
-
-
-def _placed(outline, pupil, diameter_m, *, clock_rad=0.0) -> PlacedStop:
-    """Place a mirror or stop with an offset for each edge name."""
-    offset_m = dict.fromkeys(outline.names, 0.0) or 0.0
-    place = Placement(frame=outline.frame, clock_rad=clock_rad)
-    return PlacedStop(outline, place, pupil, offset_m, pupil_diameter_m=diameter_m)
 
 
 def _si_surface(inputs, band, pupil, si_map, reference_nm, response):
@@ -334,31 +275,6 @@ def _si_surface(inputs, band, pupil, si_map, reference_nm, response):
     return TabulatedPhaseScreen(maps + tilt, wavelengths, pupil)
 
 
-def _modes(name, last, weight, pupil, diameter_m) -> ModeBasis | None:
-    """Return named Noll modes that are free of tilt under a pupil weight."""
-    if last <= _TILTS:
-        return None
-    count = pupil.shape[0]
-    noll = zernike_basis(pupil, last, diameter=_stpsf_disk_diameter(count)).B[_TILTS:]
-    xy_m = diameter_m * np.stack([np.asarray(axis) for axis in pupil.coordinates()])
-    free = tilt_free_basis(noll, weight, xy_m)
-    names = tuple(f"{name}_z{j}" for j in range(_TILTS + 1, last + 1))
-    return ModeBasis(
-        free.B, jnp.zeros(len(names)), weight_digest=free.weight_digest, names=names
-    )
-
-
-def _instrument_clock(basis_arcsec):
-    """Return the turn of the instrument axes on the detector grid, in radians.
-
-    It is the angle of the second pixel axis from +y, ``atan2(-b, d)`` for the basis
-    ``((a, b), (c, d))``. In the SIAF the ideal y axis of an aperture is that axis
-    (V3IdlYAngle equals V3SciYAngle), and the pixels are slanted along the first.
-    """
-    (_, along), (_, up) = basis_arcsec
-    return math.atan2(-float(along), float(up))
-
-
 def lyot_outline(lyot_amplitude, pupil_diameter_m, *, straight_px=0.0) -> Outline:
     """The stop outline of a Lyot raster: its level-one-half contour, in meters.
 
@@ -381,66 +297,7 @@ def lyot_outline(lyot_amplitude, pupil_diameter_m, *, straight_px=0.0) -> Outlin
     Raises:
         ValueError: The raster is not square or holds no contour.
     """
-    return _outline(lyot_amplitude, pupil_diameter_m, LYOT_FRAME, straight_px)
-
-
-def _outline(raster, pupil_diameter_m, frame, straight_px):
-    raster = np.asarray(raster, dtype=np.float64)
-    return Outline.from_sampled(
-        raster,
-        PixelGrid.pupil(len(raster)),
-        frame=frame,
-        pupil_diameter_m=float(pupil_diameter_m),
-        straight_px=straight_px,
-    )
-
-
-def mirror_outline(pupil_amplitude, pupil_diameter_m, *, straight_px=1.0) -> Outline:
-    """The outline of a segmented mirror from a raster, with the names of its edges.
-
-    An edge is called ``"gap"`` if less than 30 mm of dark lie between it and the next
-    edge, ``"strut"`` if it is less than 0.4 m, and ``"rim"`` otherwise, which holds for
-    the hole in the middle too. Each name can have an offset of its own.
-
-    The gaps need a raster in which they are several samples wide. The file
-    ``jwst_pupil_RevW_npix4096`` of STPSF has samples of 1.6 mm, and its gaps of 7 mm
-    are right to about one of them.
-
-    Args:
-        pupil_amplitude: Host-readable array ``(n, n)`` of the transmission of the
-            telescope, with +x along V2 and +y along V3.
-        pupil_diameter_m: Extent of the raster in meters.
-        straight_px: Join points of the contour into straight edges while they lie
-            within this many samples of them.
-
-    Returns:
-        The ``optixstuff.Outline`` in meters, in the ``"ote"`` frame.
-
-    Raises:
-        ValueError: The raster is not square or holds no contour.
-    """
-    outline = _outline(pupil_amplitude, pupil_diameter_m, MIRROR_FRAME, straight_px)
-    dark_m = _dark_beside_m(outline)
-    names = np.where(dark_m < _WIDEST_STRUT_M, "strut", "rim")
-    names = np.where(dark_m < _WIDEST_GAP_M, "gap", names)
-    return replace(outline, names=tuple(names.tolist()))
-
-
-def _dark_beside_m(outline):
-    """Distance from the middle of every edge, straight into the dark, to the next."""
-    start = outline.vertices.values
-    loops = np.split(start, np.cumsum(outline.loop_sizes)[:-1])
-    way = np.concatenate([np.roll(p, -1, axis=0) - p for p in loops])
-    middle = start + way / 2
-    out = np.stack((way[:, 1], -way[:, 0]), axis=1) / np.hypot(*way.T)[:, None]
-    # Where the ray middle + s out meets the line start + t way of every other edge.
-    gap = start[None] - middle[:, None]
-    turn = out[:, None, 0] * way[None, :, 1] - out[:, None, 1] * way[None, :, 0]
-    turn = np.where(np.abs(turn) < _ALONG, np.nan, turn)
-    s = (gap[..., 0] * way[None, :, 1] - gap[..., 1] * way[None, :, 0]) / turn
-    t = (gap[..., 0] * out[:, None, 1] - gap[..., 1] * out[:, None, 0]) / turn
-    met = (t >= 0) & (t <= 1) & (s > _AWAY_M)
-    return np.where(met, s, np.inf).min(axis=1)
+    return sampled_outline(lyot_amplitude, pupil_diameter_m, LYOT_FRAME, straight_px)
 
 
 def _si_wedge_correction_nm(pupil, diameter_m, reference_nm, band, response):
@@ -482,5 +339,5 @@ def _si_wedge_correction_nm(pupil, diameter_m, reference_nm, band, response):
     # The imported path has the opposite sign to STPSF. Noll mode 3 is 2 y on the unit
     # disk, and a wedge has no edge there. The frame is the detector's, behind the
     # reflection.
-    y = np.asarray(pupil.coordinates()[1]) * diameter_m / (_TELESCOPE_DIAMETER_M / 2)
+    y = np.asarray(pupil.coordinates()[1]) * diameter_m / (_MAP_WIDTH_M / 2)
     return (mean - ref) * 2 * y

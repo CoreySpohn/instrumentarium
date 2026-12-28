@@ -31,7 +31,7 @@ from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from physicaloptix.elements.modes import zernike_basis
 
-from instrumentarium.nircam import _stpsf_disk_diameter
+from instrumentarium.jwst_files import _stpsf_disk_diameter
 
 ALIGNMENT_NOLL = tuple(range(4, 12))
 # Adopted alignment width in nm rms per mode.
