@@ -831,7 +831,12 @@ def _read_noise_choice(choice):
 
 def _timing(header, detector, subarray):
     """Return the timing of a group, if the file is one of this detector."""
-    for key, ours in (("SUBARRAY", subarray.name), ("DETECTOR", subarray.detector)):
+    for key, ours in (
+        ("SUBARRAY", subarray.name),
+        ("DETECTOR", subarray.detector),
+        ("SUBSTRT1", subarray.origin[0]),
+        ("SUBSTRT2", subarray.origin[1]),
+    ):
         if header.get(key, ours) != ours:
             raise ValueError(f"{key} is {header[key]} and the detector is {ours}")
     n_frames, gap = pattern = int(header["NFRAMES"]), int(header["GROUPGAP"])
