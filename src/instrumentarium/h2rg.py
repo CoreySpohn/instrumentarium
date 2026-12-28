@@ -1,7 +1,6 @@
 """The HAWAII-2RG arrays of JWST, on a pixel grid of straight axes."""
 
-from chargedup import IntegratingDetector as Hardware
-from chargedup import InterpixelCapacitance
+from chargedup import DetectorHardware, InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from chargedup.response import ChargeResponse
 
@@ -52,14 +51,14 @@ def h2rg_detector(
         max_diffusion_sigma_um: Largest width that a fit may try. None allows half more
             than ``diffusion_sigma_um``.
         pixel_pitch_um: Side of a pixel on the chip.
-        **hardware: Further fields of ``chargedup.IntegratingDetector``.
+        **hardware: Further fields of ``chargedup.DetectorHardware``.
 
     Returns:
         The detector on its grid.
     """
     if max_diffusion_sigma_um is None:
         max_diffusion_sigma_um = _DIFFUSION_ROOM * diffusion_sigma_um
-    array = Hardware(
+    array = DetectorHardware(
         pixel_scale_arcsec=scale_arcsec,
         shape=tuple(array_shape),
         qe=1.0,

@@ -44,9 +44,7 @@ with (
     telescope = read_ote_opd_nm(
         file[0], field_table=table, v2v3_arcsec=NIS_AMI1.v2v3_arcsec
     )
-inputs = read_niriss_inputs(
-    root, "NRM", NIS_AMI1, ote_opd_nm=telescope, outside="edge"
-)
+inputs = read_niriss_inputs(root, "NRM", NIS_AMI1, ote_opd_nm=telescope, outside="edge")
 detector = niriss_detector(NIS_AMI1, n_groups=3, origin_yx=(30, 35), shape=(21, 21))
 optic = niriss_optics(
     inputs, Band(response.low_nm, response.high_nm), detector.grid.basis
