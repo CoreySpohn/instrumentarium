@@ -451,6 +451,9 @@ def build_si_mode_prior(
 
     Returns:
         A ``SiModePrior`` and a dictionary of its calibration settings.
+
+    Raises:
+        ValueError: The disk cannot tell the modes apart.
     """
     noll = tuple(noll)
     modes = np.asarray(_zernike_modes(pupil_amplitude, noll, diameter_samples), float)
@@ -458,6 +461,11 @@ def build_si_mode_prior(
     x, y = np.meshgrid(*grid.regular_axes())
     index = np.flatnonzero(np.hypot(x, y) <= diameter / 2)
     q, r = np.linalg.qr(modes.reshape(len(noll), -1)[:, index].T)
+    if np.linalg.matrix_rank(r) < len(noll):
+        raise ValueError(
+            f"the modes {noll} are not independent on a disk of {index.size} samples: "
+            "leave out what repeats, or take a finer pupil"
+        )
     # The factorization leaves the sign of a column open, and LAPACK makes many
     # of them negative.
     q = q * np.sign(np.diag(r))

@@ -945,6 +945,9 @@ def test_refusals():
         ("TFRAME is", planes, detector, full, {}),
         ("SUBARRAY is", planes, detector, {"SUBARRAY": "SUB320A430R"}, {}),
         ("DETECTOR is", planes, detector, {"DETECTOR": "NRCA2"}, {}),
+        # A flat that was cut at the origin of the subarray is that of other pixels.
+        ("SUBSTRT1 is", planes, detector, {"SUBSTRT1": 493}, {}),
+        ("SUBSTRT2 is", planes, detector, {"SUBSTRT2": 1}, {}),
         ("build it with crpix", planes, detector, {"CRPIX1": CRPIX[0] + 0.1}, {}),
         ("frames and gap", planes, detector, {"NFRAMES": 7, "GROUPGAP": -2}, {}),
         ("frames and gap", planes, detector, {"READPATT": "DEEP8"}, {}),
