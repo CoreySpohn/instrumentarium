@@ -54,6 +54,34 @@ supplies its integrated count once. The result is expected electrons.
 Apply gain and duration separately for DN/s. Pass the images to a
 detector for background, bad pixels and noise.
 
+### Comparing native rates
+
+Use the charge from one exposure, before pixel coupling, and its
+duration. Apply the detector response before masking or cropping.
+For a cutout include a margin of half the kernel size. Use a unit-sum
+kernel in detector row and column order, or `[[1.0]]` if the prediction
+already includes the response.
+
+```python notest
+from instrumentarium.nirspec_rates import predicted_rate, rate_pixels
+
+rate, weight, header = rate_pixels(rate_path)
+charge = images[header["DETECTOR"]]
+model = predicted_rate(charge, exposure_s, gain_e_per_dn, kernel)
+```
+
+Both images are in DN/s. The weights use the sum of the photon and
+read variances and ignore covariance between pixels. A zero photon
+variance can come from a negative estimate. Such pixels and invalid
+measurements have zero weight and zero returned rate.
+
+An early slope can survive a later saturation or jump. The default
+`RATE_REJECT` excludes DO_NOT_USE, NON_SCIENCE, DEAD, HOT, LOW_QE,
+NO_SAT_CHECK, UNRELIABLE_DARK, UNRELIABLE_SLOPE and REFERENCE_PIXEL.
+Set `reject_bits` to your own [JWST pixel mask](https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html#data-quality-flags).
+DO_NOT_USE always applies. To exclude saturation too, pass
+`reject_bits=RATE_REJECT | 2`.
+
 ## A star and a line companion
 
 Set `NIRSPEC_CRDS_DIR` to a directory containing the eleven public
