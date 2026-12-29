@@ -702,7 +702,16 @@ def test_electrons_are_the_recorded_ones(header):
         wanted = light / flat * area / CALIBRATION.pixar_sr
         np.testing.assert_allclose(even.data, wanted[y, x], rtol=1e-12)
     flat[5, 5], flat[6, 9] = 0, np.nan
-    _, frame = read(planes, detector_of(flat=flat), header)
+    detector = detector_of(flat=flat)
+    assert nircam_frames.nircam_timing(header, detector, SUBARRAY) == (
+        N_FRAMES,
+        N_FRAMES + GAP,
+        GROUP_TIME_S,
+        FRAME_TIME_S,
+    )
+    scale = nircam_frames.nircam_electron_rate_scale(header, detector, CALIBRATION)
+    np.testing.assert_allclose(counts * scale * TIME_S, light, rtol=1e-12)
+    _, frame = read(planes, detector, header)
     np.testing.assert_allclose(frame.data, light[y, x], rtol=1e-12)
 
 

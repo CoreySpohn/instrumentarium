@@ -466,8 +466,9 @@ class NIRCamInputs(eqx.Module):
         can be evaluated at any wavelength. The sampled file (``PIXUNIT =
         'arcsec/pix'``, zero angle at ``CENTERX = CENTERY = NPIX / 2``, header
         ``SIGMA`` and ``J1ZERO2``) is the mask as STPSF applied it on its own
-        grid; the analytic mask is re-evaluated on that grid and must
-        reproduce it to ``MASK_CHECK_ATOL``.
+        grid. Tiles share that origin (+x along columns, +y along rows).
+        The largest absolute amplitude error over all tiles is recorded and
+        must not exceed the larger of ``MASK_CHECK_ATOL`` and 64 machine epsilons.
 
         OPDs are converted once, here, from STPSF's convention to this
         library's (see the module docstring): ``opd_nm = -1e9 * opd_m``.
@@ -650,6 +651,9 @@ def mask_region(x_lo, x_hi, y_lo, y_hi, amplitude):
     return MaskRegion.box(*(float(e) * arcsec2mas for e in edges), amplitude)
 
 
+_MASK_TILE = 512
+
+
 def _read_focal_mask(read, entry):
     """Build the analytic round mask from a bundle entry and verify it.
 
@@ -702,12 +706,20 @@ def _read_focal_mask(read, entry):
             )
     step = float(header["PIXSCALE"])
     npix = sampled.shape[0]
+    if not npix:
+        raise ValueError("expected a nonempty focal mask")
     x = (np.arange(npix) - float(header["CENTERX"])) * step
     y = (np.arange(npix) - float(header["CENTERY"])) * step
-    analytic_values = mask.transmission(x[np.newaxis, :], y[:, np.newaxis])
-    diff = float(np.abs(np.asarray(analytic_values) - sampled).max())
-    # The profile evaluates at the working precision; the file check cannot be tighter.
-    atol = max(MASK_CHECK_ATOL, 64.0 * float(jnp.finfo(analytic_values.dtype).eps))
+    diff = 0.0
+    for row in range(0, npix, _MASK_TILE):
+        rows = slice(row, row + _MASK_TILE)
+        for col in range(0, npix, _MASK_TILE):
+            cols = slice(col, col + _MASK_TILE)
+            values = mask.transmission(x[None, cols], y[rows, None])
+            error = np.abs(np.asarray(values) - sampled[rows, cols]).max()
+            diff = float(np.maximum(diff, error))
+    # The profile evaluates at the working precision.
+    atol = max(MASK_CHECK_ATOL, 64.0 * float(jnp.finfo(values.dtype).eps))
     if not diff <= atol:
         raise ValueError(
             f"the analytic focal mask does not reproduce the sampled mask: "

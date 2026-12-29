@@ -49,8 +49,10 @@ __all__ = [
     "NIRCamHeader",
     "SlopeNoise",
     "nircam_detector",
+    "nircam_electron_rate_scale",
     "nircam_filter_pose",
     "nircam_pixel_basis",
+    "nircam_timing",
     "nircam_zero_point",
     "open_nircam_file",
     "read_nircam_frame",
@@ -474,7 +476,9 @@ def read_nircam_frame(
     from astropy.time import Time
 
     n_groups, n_integrations = int(header["NGROUPS"]), int(header["NINTS"])
-    n_frames, step, group_time_s, frame_time_s = _timing(header, detector, subarray)
+    n_frames, step, group_time_s, frame_time_s = nircam_timing(
+        header, detector, subarray
+    )
     _check_place(header, detector)
     calibration_of_noise, scale = _read_noise_choice(noise_calibration)
     if n_groups < 2:
@@ -594,8 +598,16 @@ def _read_noise_choice(choice):
     return choice, choice.rnoise_scale
 
 
-def _timing(header, detector, subarray):
-    """Return the timing of a group, if the file is one of this detector."""
+def nircam_timing(
+    header: Mapping[str, Any], detector: IntegratingDetector, subarray: NIRCamSubarray
+) -> tuple[int, int, float, float]:
+    """Check a slope header and return frames per group, step, group s, frame s.
+
+    Step counts frames including the skipped gap. Check the subarray name,
+    detector and 1-based (x, y) origin when recorded. Reject invalid counts,
+    disagreement with a known read pattern or times inconsistent with the
+    hardware. For an unknown pattern the header must give both counts.
+    """
     for key, ours in (
         ("SUBARRAY", subarray.name),
         ("DETECTOR", subarray.detector),
@@ -615,6 +627,32 @@ def _timing(header, detector, subarray):
     return n_frames, step, float(header["TGROUP"]), float(header["TFRAME"])
 
 
+def nircam_electron_rate_scale(
+    header: Mapping[str, Any], detector: IntegratingDetector, calibration: NIRCamHeader
+) -> np.ndarray:
+    """Return the multiplier from SCI to electrons/s on the full (y, x) subarray.
+
+    Supply the merged header, detector and its gain and area calibration.
+    Apply once to a slope or squared to a variance, before multiplying by
+    live time. A completed flat correction is undone with the detector flat
+    and pixel area. Otherwise the detector must include its flat.
+
+    Rejects units other than DN/s or MJy/sr. The latter requires a finite,
+    positive PHOTMJSR. A uniform scale still returns one value per pixel.
+    """
+    hardware = detector.hardware
+    unit = {"bunit": header["BUNIT"], "photmjsr": header.get("PHOTMJSR")}
+    if header.get("S_FLAT") != "COMPLETE":
+        # The detector applies its flat to the light, and here the file already has it.
+        if hardware.flat is None:
+            raise ValueError("the file still has its flat: give the detector one too")
+        scale = calibration.gain_e_per_dn / _dn_scale(unit)
+    else:
+        flat = 1.0 if hardware.flat is None else np.asarray(hardware.flat)
+        scale = _flat_gain(detector, calibration) * flat / _dn_scale(unit)
+    return np.broadcast_to(scale, hardware.shape)
+
+
 def _in_electrons(planes, header, detector, calibration):
     """Return slope, flags and variances of the subarray in electrons and seconds."""
     hardware = detector.hardware
@@ -626,15 +664,7 @@ def _in_electrons(planes, header, detector, calibration):
     shapes = {plane.shape for plane in (slope, dq, var_photon, var_read)}
     if len(shapes) > 1 or slope.shape[-2:] != hardware.shape or slope.ndim > 3:
         raise ValueError(f"expected planes of {hardware.shape}, got {sorted(shapes)}")
-    unit = {"bunit": header["BUNIT"], "photmjsr": header.get("PHOTMJSR")}
-    if header.get("S_FLAT") != "COMPLETE":
-        # The detector applies its flat to the light, and here the file already has it.
-        if hardware.flat is None:
-            raise ValueError("the file still has its flat: give the detector one too")
-        scale = calibration.gain_e_per_dn / _dn_scale(unit)
-    else:
-        flat = 1.0 if hardware.flat is None else np.asarray(hardware.flat)
-        scale = _flat_gain(detector, calibration) * flat / _dn_scale(unit)
+    scale = nircam_electron_rate_scale(header, detector, calibration)
     arrays = (slope * scale, dq, var_photon * scale**2, var_read * scale**2)
     return tuple(array.reshape(-1, *hardware.shape) for array in arrays)
 
