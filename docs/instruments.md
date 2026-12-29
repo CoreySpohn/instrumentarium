@@ -147,9 +147,11 @@ A filter moves where the mask appears on the detector, and CRPIX does not hold t
 `nircam_filter_pose` gives the shift as the `pose` of the instrument of that filter:
 
 ```python notest
+from coronagraphoto import Instrument
 from instrumentarium.nircam_frames import nircam_filter_pose
 
 pose = nircam_filter_pose("F444W", SUB320A335R)
+# Use the F444W optic, band rule and gain for this exposure.
 instrument = Instrument(optic, "long", rule, gain, pose=pose)
 ```
 

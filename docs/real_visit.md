@@ -6,6 +6,10 @@ MAST for its date, three throughput tables, and two data files of STPSF (the tar
 map of the sensing point and `field_dep_table_nircam.fits`).
 
 ```python notest
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np

@@ -81,6 +81,8 @@ degrees. Leave the `placement` of the stage free in a fit, once for each setting
 For an observation, take the wavefront that NIRCam measured nearest to its date:
 
 ```python notest
+from instrumentarium import read_wss_wavefront
+
 wavefront = read_wss_wavefront(
     fits.open(wss_path),
     camera_at_sensing=fits.open(target_phase_path),
