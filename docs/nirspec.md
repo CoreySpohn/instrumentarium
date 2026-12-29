@@ -190,17 +190,115 @@ clips the final image once. Subtract the booked gain when adding
 losses and balance to the recorded light. Gain above one part
 in a hundred million of the incident charge is refused.
 
-Fit wheel angles in radians, path coefficients and relative slice
-pistons in nm. Fix one piston for a reference. Use `eqx.tree_at`
-on the appropriate array. Pass changing values to `band_image`
-in `eqx.Partial` or an Equinox module. Keep function identity,
-shapes and dtypes fixed. The default work allowance of 640 MiB budgets the
-rolling tables and simultaneous transforms, including doubled
-Fourier axes. It excludes detector frames and the reverse tape.
-For large fits assemble the signed frame first, form one
-derivative on the final image and apply it to disjoint sections
-with the same six-color stencils.
+## Fitting the detector images
 
-For four simultaneous sources, set `work_bytes=2432 << 20` on a
-24 GB GPU. The allocation is a working estimate. The compiler and
-its allocator determine peak resident memory.
+Use a fixed spectral grid and a fixed plan for one optimization. Allow
+for the largest pupil delay over the intended offsets and path range.
+The plan check still runs at each new optical state. An error about
+coverage or spacing means the plan needs rebuilding. Keep one reflected
+piston fixed or impose a zero mean. Adding the same path to all mirrors
+changes no image. Fit angles in radians and path lengths in nm.
+
+### Change all parameters
+
+The loss takes a dictionary of the two complete, clipped images and
+returns one scalar. In this example the first pointing supplies synthetic
+data with a variance equal to the expected counts plus 25 electrons
+squared. The spectra are independent incident electron counts, even
+for a bin whose initial count is zero.
+
+```python notest
+import jax
+import jax.numpy as jnp
+
+nm = np.array([3440., 4630.])
+points = [star, planet]
+offset = jnp.array([.004, -.003])
+options = dict(lines=True, plan=plan, pointing_arcsec=offset)
+data, _ = instrument.expose(optics, points, nm, lines=True)
+
+def chi(prediction):
+    return sum(jnp.sum((im - data[k])**2 / (data[k] + 25.))
+               for k, im in prediction.items())
+
+(value, prediction, losses), slopes = instrument.value_and_grad(
+    chi, optics, points, nm, **options
+)
+pointing, modes, wheel, pistons, electrons = slopes
+```
+
+The five slopes follow the two pointing components, the coefficients
+in `optics[1].modes.coeffs` (or None without modes), the four angles in
+`camera.geometry.wheel_rad`, the 30 paths in
+`camera.relay.slice_piston_nm` and a (bins, points) count array.
+Use `eqx.tree_at` on the corresponding optical leaves for a new point.
+For a source flux scale, contract its count column with its spectral
+weights. A new loss gets one detector derivative, shared by all sources
+and wavelengths. The reverse pass holds five preceding profiles and
+five outstanding profile derivatives per active chip for one source.
+Use this method for a long band. Differentiating an entire `expose`
+call directly can retain the history of the band.
+
+### Change spectra only
+
+```python notest
+import equinox as eqx
+
+response = instrument.response(optics, points, nm, **options)
+counts = jnp.stack([p.flux * p.spectral_weights for p in points], axis=1)
+
+def spectral_loss(e):
+    trial = [eqx.tree_at(lambda p: (p.flux, p.spectral_weights), p,
+                         (jnp.ones_like(p.flux), e[:, j]))
+             for j, p in enumerate(points)]
+    frames, _ = instrument.expose(optics, trial, nm, response=response, **options)
+    return chi(frames)
+
+value, gradient = jax.value_and_grad(spectral_loss)(counts)
+```
+
+The response stores signed patches per incident electron after pixel
+integration. A new spectrum weights those patches, accumulates the
+light on both chips and checks the same losses as a fresh propagation.
+The instrument, aligned optics, relative positions in source order,
+wavelengths and plan must agree. A changed pointing with fixed sources
+therefore requires a new response. Keep the response immutable and pass
+the current model and sources on each call.
+
+For 8050 bins including 131 in the overlap, one source requires about
+2.91 GB in float64, or 1.45 GB with `storage="float32"`. The latter
+rounds the projected patches once. It leaves optical calculations, power
+sums and image accumulation in float64. Use double storage for precise
+derivatives. Set `max_bytes` explicitly for large responses. It defaults
+to 2 GiB and excludes build workspace and the model. The independent
+`work_bytes` setting limits simultaneous transforms and rolling tables.
+For four points and both chips try `work_bytes=1536 << 20` when building
+the instrument. Leave extra memory for compilation, gradients and frames.
+
+### Try a small optical displacement
+
+One direction has the units and shapes of the first four slopes. For
+example, use a one milliarcsecond change in the first pointing axis.
+Zero entries below can be replaced by correlated path or angle changes.
+
+```python notest
+direction = (jnp.array([.001, 0.]), jnp.zeros_like(modes),
+             jnp.zeros_like(wheel), jnp.zeros_like(pistons))
+local = instrument.response(optics, points, nm, directions=(direction,), **options)
+trial, diagnostics = instrument.expose(
+    optics, points, nm, response=local, steps=jnp.array([.1]), **options
+)
+print(diagnostics["trial_sigma"])
+```
+
+Use the base optics and base pointing here. Each coefficient multiplies
+a direction. You can change the spectra at the same time. Each direction
+adds two sets of patches, the first and second directional derivatives.
+The trial uses the first derivative. The reported `trial_sigma` sums the
+absolute half-curvature corrections by direction, region and source in
+each pixel, then takes the largest ratio to the square root of the
+predicted electrons with a one-electron floor. It omits mixed derivatives
+and higher orders. A change of patch ownership or of the illuminated
+chips can invalidate a linear prediction. Treat 0.1 as a reason to shorten
+the step or rebuild. Check an accepted point with a fresh propagation,
+including the actual wheel and piston values, before using its likelihood.
