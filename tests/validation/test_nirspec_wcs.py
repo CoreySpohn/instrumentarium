@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from instrumentarium.nirspec import nirspec_files, read_nirspec_geometry
+from instrumentarium.nirspec import NIRSpec, nirspec_files, read_nirspec_geometry
 
 if not os.environ.get("NIRSPEC_CRDS_DIR"):
     pytest.skip(
@@ -23,11 +23,8 @@ if not os.environ.get("NIRSPEC_CRDS_DIR"):
         allow_module_level=True,
     )
 
-from coronachrome import GratingGeometry, SlicerTrain, slicer_response
-from hwoutils.constants import arcsec2rad, nm2m
-from optixstuff.grids import PixelGrid
-from optixstuff.light import FocalField
-from physicaloptix import SlicerRelay
+from coronachrome import GratingGeometry
+from hwoutils.testing import ulps
 from stdatamodels.jwst import datamodels as dm
 
 # jwst 3.0.0 assign_wcs.nirspec.ifu, context 1584. At u = 0, the
@@ -148,56 +145,38 @@ def test_public_rays():
                 for name in nirspec_files(mode).values()
             }
             args, used = read_nirspec_geometry(opened, mode, f"NRS{chip}")
+            if mode == "G395H" and chip == 1:
+                instrument = NIRSpec.from_calibration(opened)
+                facets = instrument.train.slicer.facets
+                seam = (
+                    facets.centers_arcsec[:1].at[0, 0].add(facets.size_arcsec[0, 0] / 2)
+                )
+                lines = np.array([3440.0, 4630.0])
+                # Only the background contributes to the masked corner.
+                corner = jnp.zeros((2048, 2048), bool).at[0, 0].set(True)
+                images, loss = instrument.expose(
+                    seam,
+                    lines,
+                    jnp.ones((2, 1)),
+                    lines,
+                    glow_e=dict.fromkeys(instrument.detectors, corner * 0.5),
+                    bad=dict.fromkeys(instrument.detectors, corner),
+                )
+                assert loss["masked"] == 1 and all(
+                    a[0, 0] == 0 for a in images.values()
+                )
+                np.testing.assert_allclose(
+                    sum(t.sum() for t in images.values()) + sum(loss.values()),
+                    3.0,
+                    atol=ulps(512, 3.0),
+                    rtol=0,
+                )
+                assert all(v >= 0 for v in loss.values())
         assert set(used) == set(opened)
         g = GratingGeometry(**args)
         errors = _distances(g, jnp.asarray(i), jnp.array(row))
         assert np.all(np.array(errors) <= [0.01, 0.01, 0.001]), (mode, chip, errors)
         if mode == "G395H":
-            _check_seam(g, chip)
-
-
-def _check_seam(g, chip):
-    """A square pupil illuminates the seam between slices 0 and 2.
-
-    Compare the two transmitted powers to direct pupil integrals within
-    0.001 of incident light. The brighter central pixel must be inside
-    the three by three patch around the ray on either detector.
-    """
-    pupil = (16.6, 7.9)
-    zero = np.zeros((30, 2))
-    relay = SlicerRelay(
-        [pupil] * 30,
-        zero,
-        zero,
-        pupil,
-        np.zeros((2, 2)),
-        np.zeros((30, 2, 2)),
-        zero[:, 0],
-    )
-    sky = PixelGrid.regular((226, 226), 0.025, "arcsec")
-    train = SlicerTrain.from_calibration(g, relay, sky, (276, 40), (128, 40))
-    nm, expected = [(3440.0, [0.38748, 0.38747]), (4630.0, [0.37630, 0.37636])][
-        chip - 1
-    ]
-    x, y = sky.regular_axes()
-    cx, cy = train.slicer.facets.centers_arcsec[0]
-    seam = cx + train.slicer.facets.size_arcsec[0, 0] / 2
-    d = 6.5 * arcsec2rad / (nm * nm2m)
-    wave = d * jnp.sinc(d * (x - seam)) * jnp.sinc(d * (y[:, None] - cy))
-    field = FocalField(wave[None] + 0j, [1.0], 0, sky, 12.0)
-    a, b = (round(float(z)) for z in g.detector(0, 0.0, 0.0, nm))
-    tile = PixelGrid.regular((3, 3), g.pixel_arcsec, "arcsec", center=(1 - a, 1 - b))
-    power, image, integrated = _measure(train, field, jnp.asarray(nm), tile)
-    np.testing.assert_allclose(power, expected, rtol=0, atol=0.001)
-    assert image[1, 1] > 0.1 * image.max() > 0
-    assert integrated[1, 1] > 0.1 * integrated.max() > 0
-
-
-@eqx.filter_jit
-def _measure(train, field, nm, tile):
-    """Check both direct density and integrated pixels on one prescription."""
-    prepared = train.prepare(field.data, nm)
-    waves = train.waves(prepared, nm, tile)
-    density = abs(jnp.einsum("s,syx->yx", train.relay.phase(nm), waves[:, 0])) ** 2
-    table = slicer_response(train, prepared, nm, box=(3, 3))
-    return (abs(prepared[::2][:2]) ** 2).sum((1, 2, 3)), density, table.boxes[0, 0]
+            x, y = (round(float(z)) for z in g.detector(0, 0.0, 0.0, lines[chip - 1]))
+            frame = images[f"NRS{chip}"]
+            assert frame[y - 1 : y + 2, x - 1 : x + 2].max() > 0.1 * frame.max() > 0

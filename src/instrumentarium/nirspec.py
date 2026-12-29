@@ -10,16 +10,21 @@ of incident rays at each slit admits a much lower order expansion than a
 direct polynomial in detector position and wavelength.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import equinox as eqx
+import jax.numpy as jnp
 import numpy as np
-from hwoutils.constants import deg2rad, m2nm, nm2m
-from hwoutils.leaves import as_float64
+from coronachrome import GratingGeometry, SlicerTrain, slicer_image
+from hwoutils.constants import arcsec2rad, deg2rad, m2nm, nm2m, two_pi
+from hwoutils.leaves import as_float64, refuse_if
+from jaxtyping import Array
+from optixstuff.grids import PixelGrid
+from physicaloptix import SlicerRelay
 from physicaloptix.coatings import sellmeier
 
-__all__ = ["nirspec_files", "read_nirspec_geometry"]
+__all__ = ["NIRSpec", "nirspec_files", "read_nirspec_geometry"]
 
 # NRS_IFU science branch from 2023-07-24, CRDS jwst_1584.pmap.
 # The earlier jwst_1321.pmap used 0015/0016 and had no chromcorr.
@@ -218,3 +223,149 @@ def read_nirspec_geometry(
     else:
         args["dispersion_per_nm"] = -ranges.order[k] * d.groovedensity * nm2m
     return args, tuple(names.values())
+
+
+class NIRSpec(eqx.Module):
+    """A G395H IFU with a shared entrance, relay, wheel and one or two chips.
+
+    The reference files specify geometry. The default projected rectangular
+    stops (16.6 by 7.9 m), equal strip delays, clear geometric slits and
+    square pupil are modeling assumptions. Replace the relay or supply
+    measured entrance fields for a different optical prescription.
+    """
+
+    train: SlicerTrain
+    detectors: tuple[str, ...] = eqx.field(static=True)
+    second_camera: Array | None = None
+
+    def __check_init__(self):
+        """Pair each science name with exactly one camera prescription."""
+        if (
+            len(self.detectors) != 1 + (self.second_camera is not None)
+            or len(set(self.detectors)) != len(self.detectors)
+            or not set(self.detectors) <= {"NRS1", "NRS2"}
+        ):
+            raise ValueError("choose one camera per distinct detector")
+
+    @classmethod
+    def from_calibration(
+        cls,
+        files: Mapping[str, Any],
+        grating: str = "G395H",
+        *,
+        detectors: tuple[str, ...] = ("NRS1", "NRS2"),
+        context: int = 1584,
+    ):
+        """Read open models by basename, in the requested detector order."""
+        if grating != "G395H":
+            raise ValueError("the projected grating sampling requires G395H")
+        if not detectors or len(set(detectors)) != len(detectors):
+            raise ValueError("choose distinct detectors")
+        geometries = [
+            GratingGeometry(
+                **read_nirspec_geometry(files, grating, d, context=context)[0]
+            )
+            for d in detectors
+        ]
+        widths = (16.6, 7.9)
+        zero = np.zeros((30, 2))
+        relay = SlicerRelay(
+            [widths] * 30,
+            zero,
+            zero,
+            widths,
+            np.zeros((2, 2)),
+            np.zeros((30, 2, 2)),
+            np.zeros(30),
+        )
+        grid = PixelGrid.regular((226, 226), 0.025, "arcsec")
+        train = SlicerTrain.from_calibration(
+            geometries[0], relay, grid, (276, 40), (128, 40)
+        )
+        return cls(
+            train,
+            tuple(detectors),
+            geometries[1].camera if len(detectors) > 1 else None,
+        )
+
+    def expose(
+        self,
+        places_arcsec: Array,
+        wavelengths_nm: np.ndarray,
+        counts_e: Array,
+        nodes_nm: np.ndarray,
+        *,
+        half_path_nm: float = 0.0,
+        field_at: Callable[[PixelGrid, Array, Array], Array] | None = None,
+        box: tuple[int, int] = (51, 29),
+        samples: int = 5,
+        glow_e: Mapping[str, Array] | None = None,
+        bad: Mapping[str, Array] | None = None,
+    ) -> tuple[dict[str, Array], dict[str, Array]]:
+        """Return science images and losses in expected electrons.
+
+        Give rectified (across, along) positions (points, 2) and integrated
+        counts (bins, points) before the modeled apertures. Include collecting
+        area, efficiency and exposure time. Each bin lands at its supplied
+        wavelength. Optical nodes alone must sample chromatic changes in
+        the response. Both wavelength grids are fixed host arrays.
+
+        The 6.5 m square pupil has opposite paths on its two halves. To
+        replace it, pass field_at(grid, wavelength_nm, places_arcsec)
+        returning one complex unit field per point in inverse arcsec.
+        Optional maps glow_e (detected background) and bad (boolean)
+        are keyed by detector. Masked pixels return zero.
+
+        Aperture loss includes the entrance and reimaging through the
+        slits. Unrecorded light includes diffraction at the grating,
+        truncation, the chip gap and all unselected silicon. Its signed
+        balance also includes integration error. Neither loss includes
+        the additive background.
+        """
+        t = self.train
+        if counts_e.ndim != 2 or places_arcsec.shape != (counts_e.shape[1], 2):
+            raise ValueError("give a pair of angles per point")
+
+        def incident(nm):
+            if field_at is not None:
+                return field_at(t.cells(), nm, places_arcsec)
+            x, y = t.cells().regular_axes()
+            a, b = places_arcsec.T[:, :, None]
+            d = 6.5 * arcsec2rad / (nm * nm2m)
+            u = d * (x - a)
+            across = d * jnp.sinc(u / 2) * jnp.cos(two_pi * (half_path_nm / nm - u / 4))
+            return across[:, None] * jnp.sinc(d * (y - b))[:, :, None] + 0j
+
+        frames = {}
+        recorded = masked = 0.0
+        for i, name in enumerate(self.detectors):
+            if i:
+                t = eqx.tree_at(lambda m: m.geometry.camera, t, self.second_camera)
+            image, through = slicer_image(
+                t,
+                incident,
+                nodes_nm,
+                wavelengths_nm,
+                counts_e,
+                box=box,
+                samples=samples,
+            )
+            recorded += image.sum()
+            if glow_e is not None:
+                glow = jnp.asarray(glow_e[name])
+                if glow.shape not in ((), image.shape):
+                    raise ValueError("give a scalar or one background per pixel")
+                image += refuse_if(
+                    (glow < 0) | ~jnp.isfinite(glow), glow, "invalid glow"
+                )
+            if bad is not None:
+                if bad[name].dtype != jnp.bool_ or bad[name].shape != image.shape:
+                    raise ValueError("give a boolean chip mask")
+                masked += jnp.where(bad[name], image, 0).sum()
+                image = jnp.where(bad[name], 0, image)
+            frames[name] = image
+        return frames, dict(
+            apertures=counts_e.sum() - through,
+            unrecorded=through - recorded,
+            masked=jnp.asarray(masked),
+        )

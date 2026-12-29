@@ -9,6 +9,7 @@ share.
 | Model | Entry points | Reference |
 |-------|--------------|-----------|
 | JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.nircam_optics.nircam_optics` | STPSF |
+| JWST NIRSpec G395H IFU | {class}`~instrumentarium.nirspec.NIRSpec` | CRDS |
 | JWST NIRISS imaging and aperture masking | {func}`~instrumentarium.niriss_optics.niriss_optics` | STPSF |
 | Roman Coronagraph compact train | {class}`~instrumentarium.RomanCompact` | Roman preflight PROPER, compact prescription |
 | Roman Coronagraph full train | {class}`~instrumentarium.RomanFull`, {func}`~instrumentarium.compile_train` | Roman preflight PROPER |
@@ -87,6 +88,7 @@ A camera of optixstuff reads the NIRCam optic directly, as described on the
 
 instruments
 niriss
+nirspec
 layout
 real_visit
 validation

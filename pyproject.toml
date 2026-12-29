@@ -21,6 +21,7 @@ dependencies = [
     "astropy>=6.1",
     "chargedup>=0.1.0",
     "coronagraphoto>=8.0.0",
+    "coronachrome>=2.0.0",
     "equinox>=0.13.3",
     "hwoutils[jax]>=4.0.0",
     "jax>=0.12.1",
