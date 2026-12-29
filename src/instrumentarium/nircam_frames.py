@@ -95,11 +95,6 @@ class NIRCamHeader:
         pixel_pitch_um: Physical pixel pitch in micrometres.
         read_noise_couples: Whether the read noise passes the coupling of the pixels as
             their charge does, so that neighbors share a part of it.
-        read_noise_e_rms: Read noise in electrons per read. Not used: the read noise
-            comes from VAR_RNOISE and the ``noise_calibration`` of
-            ``read_nircam_frame``.
-        dark_current_e_per_pixel_s: Dark current in electrons per pixel per second.
-            Not used: the dark current is ``dark_e_per_s`` of ``read_nircam_frame``.
         bunit: Unit of the data, ``"MJy/sr"`` for a calibrated image. Not used: the
             unit is BUNIT of the file.
         provenance: ``(key, source)`` pairs naming where each value came from.
@@ -113,8 +108,6 @@ class NIRCamHeader:
     diffusion_sigma_um: float
     pixel_pitch_um: float = PIXEL_PITCH_UM
     read_noise_couples: bool = False
-    read_noise_e_rms: float = 0.0
-    dark_current_e_per_pixel_s: float = 0.0
     bunit: str = "MJy/sr"
     provenance: tuple = ()
 
@@ -163,8 +156,6 @@ NRCALONG_F444W_MASK335R_HEADER = NIRCamHeader(
             "more than those further on, where the light alone would give 0.3 and 0.1, "
             "and all the noise 0.8 and 0.7",
         ),
-        ("read_noise_e_rms", "not modelled: zero"),
-        ("dark_current_e_per_pixel_s", "not modelled: zero"),
     ),
 )
 

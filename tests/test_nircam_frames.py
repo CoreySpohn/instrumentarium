@@ -971,6 +971,9 @@ def test_the_read_noise_has_no_default():
     planes = one_file(flag_map())
     with pytest.raises(TypeError, match="noise_calibration"):
         read_nircam_frame(planes, HEADER, detector, CALIBRATION, SUBARRAY, **NAMES)
+    for name in ("read_noise_e_rms", "dark_current_e_per_pixel_s"):
+        with pytest.raises(TypeError, match=name):
+            dataclasses.replace(CALIBRATION, **{name: 1.0})
 
 
 def test_the_error_of_the_flat_enters_the_variance():
