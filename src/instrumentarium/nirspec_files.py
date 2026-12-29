@@ -76,7 +76,7 @@ def _incident(models, apertures_m, band_m):
     return np.array(terms)
 
 
-def _field(models, apertures_m, band_m):
+def _sky_map(models, apertures_m, band_m):
     """Keep the common chromatic shift separate from spatial distortion.
 
     Fit the two reference directions independently at midband. The
@@ -90,7 +90,7 @@ def _field(models, apertures_m, band_m):
     mid = band_m.mean()
     half = 0.5 * np.ptp(band_m)
 
-    def field(x, y, wave):
+    def direction(x, y, wave):
         a, b = entrance(*slicer(x, y), wave)
         p, q = fore(a, b, wave)
         p, q, _ = chrom(p, q, wave)
@@ -98,14 +98,14 @@ def _field(models, apertures_m, band_m):
 
     t = np.polynomial.chebyshev.chebpts1(17)
     drift = np.polynomial.polynomial.polyfit(
-        t, np.column_stack(field(t * 0, t * 0, mid + half * t)), 6
+        t, np.column_stack(direction(t * 0, t * 0, mid + half * t)), 6
     )
     centers = apertures_m[:, :2]
     extent = np.max(abs(centers) + apertures_m[:, 2:] / 2, axis=0)
     grid = np.linspace(-1, 1, 9)
     x, y = (a.ravel() for a in np.meshgrid(grid * extent[0], grid * extent[1]))
     wave = np.full_like(x, mid)
-    p, q = field(x, y, wave)
+    p, q = direction(x, y, wave)
     a, b = ote.inverse(p, q)
     a, b = chrom.inverse(a, b, wave)[:2]
     a, b = fore.inverse(a, b, wave)
@@ -120,7 +120,6 @@ def read_nirspec_geometry(
 ) -> TraceGeometry:
     """Fit both chips from open models keyed by basename, with zero sensor offsets.
 
-    The usable ranges include the G395H window overhang at the chip gap.
     The entrance fits are independent of the choice of chip.
     """
     models = {key: files[name] for key, name in nirspec_files().items()}
@@ -139,18 +138,18 @@ def read_nirspec_geometry(
     apertures = np.column_stack(
         [table[key] for key in ("XC", "YC", "SIZEX", "SIZEY")]
     ).astype(np.float64)
-    field, drift = _field(models, apertures, band)
+    direction, drift = _sky_map(models, apertures, band)
     full = Band(*(band * m2nm))
     chips = (
-        Chip(_camera(models, "NRS1"), 0.1, (2048, 2048), Band(full.low_nm, 4120.0)),
-        Chip(_camera(models, "NRS2"), 0.1, (2048, 2048), Band(4060.0, full.high_nm)),
+        Chip(_camera(models, "NRS1"), 0.1, (2048, 2048)),
+        Chip(_camera(models, "NRS2"), 0.1, (2048, 2048)),
     )
     return TraceGeometry(
         apertures,
         full,
         np.array([d.theta_x, d.theta_y, d.theta_z, d.tilt_y]) * deg2rad,
         _incident(models, apertures, band),
-        field,
+        direction,
         drift,
         d.groovedensity * nm2m,
         int(ranges.order[k]),

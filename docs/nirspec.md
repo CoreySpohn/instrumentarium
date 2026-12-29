@@ -4,8 +4,7 @@ A point illuminates several slices. At a given wavelength the grating
 adds their complex fields. Independent points and wavelengths add in
 power. This scalar model uses a rectangular pupil mirror per slice,
 clear slits and equal initial beam delays. Mirror and grating widths
-project to 16.6 by 7.9 m on the primary by assumption. Supply the
-telescope separately. The example uses a uniform test pupil.
+project to 16.6 by 7.9 m on the primary by assumption. The example uses a uniform square test pupil.
 
 ## Coordinates and units
 
@@ -17,7 +16,17 @@ so positive pointing moves the source in the negative direction.
 rectified coordinates across and along the slices. The reference
 moves by up to 12.32 mas from midband in the calibration below.
 The projection follows it at every optical wavelength. Give the
-telescope on the rectified axes.
+telescope amplitude and path with +x toward V2 and +y toward V3.
+The builder pads the pupil, turns it by 138.974 degrees and reflects
+its y axis. It derives the angle from the along-slice direction at
+midband. The across and along axes have negative parity in V2,V3.
+The rotation preserves the direction of the slit. The sky projection
+also includes the small shear between the two rectified axes.
+
+The slit plane uses the collimated beam direction, measured in
+sky-equivalent arcsec. Subtract the mean incident tangent and divide
+by the mean change in tangent per rectified arcsec on each axis.
+Grating pitch, slit offsets and diffraction distances use that plane.
 
 Each science image has 2048 rows and columns numbered from zero.
 Columns increase with wavelength on both chips. The reference reader
@@ -51,7 +60,6 @@ from pathlib import Path
 import numpy as np
 from hwoutils.files import save
 from hwoutils.precision import enable_x64
-from instrumentarium.jwst_optics import relay, telescope
 from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files
 from physicaloptix import PointSource
@@ -64,15 +72,12 @@ with ExitStack() as stack:
         name: stack.enter_context(datamodels.open(str(root / name)))
         for name in nirspec_files().values()
     }
-    instrument = NIRSpec.from_calibration(files, table_bytes=145 << 20)
+    instrument = NIRSpec.from_calibration(files, work_bytes=384 << 20)
 
 camera = instrument.camera
 save("g395h.hwo", camera.geometry)
 pupil = np.ones((128, 128))
-primary = telescope(pupil, 6.5, None, 0., np.eye(2))
-optics = relay(primary, [], pupil, camera.geometry.band,
-               n_ote_modes=13, n_si_modes=0, si_prefix="ifu",
-               point_star_arcsec=0.)
+optics = instrument.telescope(pupil, 6.5, n_ote_modes=13)
 star = PointSource([0., 0.], spectral_weights=[1e6, 8e5])
 planet = PointSource([-.328, .377], spectral_weights=[0., 4e4])
 images, budget = instrument.expose(
@@ -92,56 +97,105 @@ once. This prevents beads along a continuum. In this geometry the
 largest spectral gap rises from 0.125 nm at 2900 nm to 0.223 nm at
 5200 nm. The discrete-line option makes no claim about a continuum.
 
-The independent optical sampling follows relative phase on a patch
-that moves with each central ray. The camera estimates the longest
-effective delay and chooses the number of intervals in reciprocal
-wavelength. The default `tolerance=0.001` targets one part in a
-thousand of local light. Check convergence with a smaller tolerance
-for different pupils, large paths or deep minima.
-The separate dimensionless `midpoint_fraction` in the budget estimates
-the first half-step error for a unit sinusoid at that delay.
-Include sharp spectral structure in the counts.
+For a fit, the camera needs a second grid for interpolating the
+moving optical response. Take the plan once, outside the fit. In
+the following example the pointing is a telescope displacement.
+Keep the light fixed on the sky when changing it.
 
-The budget records loss through the openings, rejection at the
-grating, light on the finite grating image outside the tapered
-windows, and light beside the silicon. A window tapers as a squared
-sine over one pixel. Neighboring windows pass their union only once.
-The positive `clipped` term measures the gain from clipping negative
-unit responses. Subtract it when adding the losses to recorded light.
-The signed `balance` includes the diffraction tail beyond the grating
-grid. Increase `grating_shape` for those wings and `box` for the recorded
-wings. The default detector mesh has five samples per pixel. Set
-`samples` at construction. A telescope field must retain at least
-95 percent of its unit power on the finite entrance grid.
+```python notest
+positions = np.array([[0., 0.], [-.328, .377]]) - [.004, -.003]
+delay = instrument.pupil_delay_nm(optics[1], positions)
+print(camera.design(delay))
+plan = camera.plan(np.array([3440., 4630.]), delay)
+print(plan)
+```
 
-## Fitting
+The plan lists the active chips, exclusive end bin and interval
+count per region. Pass it as `plan=plan` to `expose`. The camera
+tests the traces on **both** chips for every bin. A change of
+illumination outside the plan or a larger delay than it supports
+requires a fresh plan. The camera recomputes the openings and
+projection from the current geometry. Rebuild the telescope if
+the calibration changes its orientation.
 
-Fit one wheel angle with `eqx.tree_at(lambda c: c.geometry.wheel_rad, ...)`
-using a new four-vector of radians. The relay's `slice_ramp_nm` stores
-path increments on equal mirror intervals. Its mean path is zero.
-Fit `camera.relay.slice_piston_nm` with one slice fixed. The grating
-widths are `camera.geometry.grating_width_m`. Rebuild after a change
-that requires finer sampling. The optics must be recomputed when
-the pointing or paths move.
+### Meshes
 
-For fixed optics use `jax.linearize` on counts and
-`jax.linear_transpose` to obtain every bin derivative. In reverse
-mode form one residual after all sections have contributed to both
-chips. Apply that residual to each section and sum the resulting
-gradients. Keep the same optical rule and disjoint bins, with five
-neighboring samples retained across each optical batch.
-`table_bytes` budgets the optical tables alone. Allow additional
-memory for Fourier transforms, the detector and differentiation.
+The settings are in `camera.sampling`. Override them as keywords
+to `NIRSpec.from_calibration`. Shapes count rows then columns.
+A field has half the bandwidth of its intensity.
 
-## Execution time
+| Mesh and default | Unit | Cutoff or integration rule | Refusal |
+| --- | --- | --- | --- |
+| Entrance, 226 by 226 | 0.025 rectified arcsec | 0.2 cycles per field sample, 14 weights, margin 9 | Excess cutoff, uncovered opening, missing power over 5 percent or inconsistent normalization |
+| Slice and slit, 276 by 40 and 128 by 40 | Local rectified arcsec | Tensor Gauss, mirror and grating bandwidths | Unresolved coordinates, Fourier Gram bound above roundoff or folded slits |
+| Grating, 5376 by 240 | Pitch (0.02, 0.04) beam arcsec in x,y | Deposit 112 by 40, read 224 by 160, 0.29 cycles per field sample, margin 8 | Either stencil too coarse or out of room |
+| Inverse detector map | Detector pixels | Six Chebyshev nodes on each axis | Nonfinite ray or unsupported projected cutoff |
+| Camera field | Three samples per pixel | 0.29 cycles per field sample, 12 weights, margin 8 | Projected field bandwidth too high |
+| Intensity | Five samples per pixel | 0.34 cycles per sample, 14 weights, margin 9 | Projected intensity bandwidth too high |
+| Pixel and window | Detector pixels | Eight Gauss nodes per axis, 51 by 29 pixels, one-pixel taper | Triple overlap in row or one window reaching two chips |
+| Optical interpolation | Inverse nm | Six consecutive colors, tolerance 0.001 | Excess delay, insufficient work space or a short inexact stencil |
+| Spectral counts | nm | Half a cycle of motion and path difference | Continuum gaps above the local limit |
 
-A four-thread Mac CPU took 1,027 s after a change of pointing for
-four synthetic points, 8,050 discrete bins over 2900 to 5200 nm and
-two 2048 by 2048 frames, at the default optical tolerance. This is
-the sum of 24 synchronized sections including any compilation on
-that run. The peak resident size was 1,550 MiB. The benchmark used
-analytical fields from a split square pupil at fixed rectified offsets,
-with the sources displaced by (+4, -3) mas. Telescope propagation and
-fitting the calibration are separate costs. For one wavelength in the
-overlap, the median over four changes of pointing was 0.55 s jointly
-and 0.65 s if each chip recomputed the grating.
+### What sets the optical spacing
+
+For reciprocal wavelength step $h$ and differential path $D$ in nm,
+the sixth derivative of a unit sinusoid has magnitude at most
+$(2\pi D)^6$. The product of distances to six unit-spaced nodes is
+below 17 throughout the stencil, including both ends. Thus the camera
+takes enough intervals to make $17(2\pi D h)^6/720$ at most the
+tolerance. A region with fewer than six lines uses their exact colors.
+
+The pupil contribution uses the illuminated support in the directions
+of the field corners relative to the source, including chromatic motion.
+The mirror contributes its full width times the possible distance between
+input and output, plus the effects of off-center pupils, walk, path ramps
+and relative pistons. The grating sees the whole curved slit. At fixed
+pixel offset from the moving trace, a beam displacement $p(\lambda)$
+contributes $p-\lambda\,dp/d\lambda$ to the phase slope, projected
+onto the rectangular grating. This includes the motion of the inverse
+camera map. The model samples the extrema, including the extra half pixel of
+quadrature reach, and adds one percent to the moving window term.
+
+The normal plan resolves tails from slit centers up to two slit lengths
+away. All slits interfere in the propagated field, including the more
+distant ones. Use `all_slits=True` to include every end of every slit
+in the delay calculation. The default is an effective delay. Even
+the full delay controls the error of a single sinusoid. In a dark
+pixel the relative error can be much larger. Compare with direct
+`disperse` at selected wavelengths. Its `offset_px` locates a
+quadrature point inside the pixel while retaining the pixel's taper.
+
+### Light and slopes
+
+Entrance-grid loss is measured against an independent propagation
+of the exit pupil on a larger focal grid. The opening loss extends
+from the entrance grid through the pupil mirrors to the exit slits.
+The grating projector gives the transmitted power including its
+diffracted tails. Its difference from the sampled grating power
+is the grating-grid loss. Compare that sampled power with the
+integrated patches **before** the window. Their signed difference
+is the balance. It must stay within the fractional tolerance.
+A source near an end of a slit at the red edge may need more room.
+For example, at 5198 nm a square test pupil required
+`box=(55, 37)` and `read=ShortRead(0.29, (224, 192), points=8, margin=8)`.
+The taper loss and the light beside the chips are separate.
+Overlapping patches read the same coherent sum, so each pixel
+has just one owner. The camera adds signed contributions and
+clips the final image once. Subtract the booked gain when adding
+losses and balance to the recorded light. Gain above one part
+in a hundred million of the incident charge is refused.
+
+Fit wheel angles in radians, path coefficients and relative slice
+pistons in nm. Fix one piston for a reference. Use `eqx.tree_at`
+on the appropriate array. Pass changing values to `band_image`
+in `eqx.Partial` or an Equinox module. Keep function identity,
+shapes and dtypes fixed. The default work allowance of 640 MiB budgets the
+rolling tables and simultaneous transforms, including doubled
+Fourier axes. It excludes detector frames and the reverse tape.
+For large fits assemble the signed frame first, form one
+derivative on the final image and apply it to disjoint sections
+with the same six-color stencils.
+
+For four simultaneous sources, set `work_bytes=2432 << 20` on a
+24 GB GPU. The allocation is a working estimate. The compiler and
+its allocator determine peak resident memory.

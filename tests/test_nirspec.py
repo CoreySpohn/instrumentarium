@@ -69,7 +69,7 @@ def test_entrance_and_camera():
     )
     opened = {names[k]: value for k, value in refs.items()}
     g = read_nirspec_geometry(opened)
-    assert g.groove_density_per_nm == 12000 * nm2m and g.order == -1
+    assert g.groove_density_per_nm == 12000 * nm2m and g.diffraction_order == -1
     np.testing.assert_array_max_ulp(
         g.wheel_rad, np.array([1.0, -2.0, 0.0, 0.5]) * deg2rad
     )

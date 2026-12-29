@@ -8,15 +8,16 @@ needed. This cross-package validation is separate from the unit suite.
 
 import os
 from contextlib import ExitStack
-from dataclasses import replace
 from pathlib import Path
 
+import equinox as eqx
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from physicaloptix import PointSource
 
-from instrumentarium.jwst_optics import relay, telescope
-from instrumentarium.nirspec import NIRSpec
+from instrumentarium.nirspec import NIRSpec, _incident
 from instrumentarium.nirspec_files import nirspec_files
 
 
@@ -40,12 +41,6 @@ def test_public_rays():
         instrument = NIRSpec.from_calibration(files)
     c = instrument.camera
     g = c.geometry
-    # The shorter grid undersamples the one-sided stencil at the blue end.
-    assert 152 < c._intervals <= 304
-    with pytest.raises(ValueError, match="optical delay"):
-        replace(c, _intervals=152).band_image(
-            None, np.array([3000.0]), np.ones((1, 1)), lines=True
-        )
     rays = [
         (0, -0.45, 2965.32535343, 429.55553109, 823.65671371),
         (14, 0.225, 4954.32261051, 1155.80729225, 453.05434162),
@@ -54,26 +49,49 @@ def test_public_rays():
         np.testing.assert_allclose(
             g.slit_to_pixel(chip, s, 0.0, v, nm), [x, y], atol=0.01, rtol=0
         )
-    sky = np.zeros(2)
-    offset = c.sky_to_slicer(sky, 5200.0) - c.sky_to_slicer(sky, 2900.0)
-    assert np.linalg.norm(offset) > 0.01
-    pupil = np.ones((128, 128))
-    ota = telescope(pupil, 6.5, None, 0.0, np.eye(2))
-    optics = relay(
-        ota,
-        [],
-        pupil,
-        g.band,
-        n_ote_modes=0,
-        n_si_modes=0,
-        si_prefix="ifu",
-        point_star_arcsec=0.0,
-    )
+    # jwst 3.0.0 slicer_to_msa | ifu_msa_to_oteip | oteip_to_chromcorr
+    # | oteip_to_v23, inverted at the 4.07 um reference plus (1,0).
+    # Symmetric 1 mas differences give negative parity and -41.0262 deg
+    # toward V2 from V3 along the slit. Its opposite is SIAF NRS_FULL_IFU
+    # V3IdlYAngle (138.97165 deg, PRDOPSSOC-073). Allow 0.1 deg.
+    sky = np.array([1.0, 0.0])
+    angle, ota = instrument.telescope(np.ones((128, 128)), 6.5)
+    assert abs(angle - 138.97165) < 0.1
+    for nm, xy in [
+        (2900.0, [-0.75848465, -0.65791228]),
+        (5200.0, [-0.76873948, -0.67569264]),
+    ]:
+        at = c.sky_to_slicer(sky, nm)
+        moved = c.sky_to_slicer(sky - [0.004, -0.003], nm)
+        np.testing.assert_allclose(at, xy, rtol=0, atol=0.0005)
+        np.testing.assert_allclose(
+            moved - at, [0.0010565, 0.0048995], rtol=0, atol=0.00001
+        )
+
+    # A three percent field error was once mistaken for finite coverage.
+    def dim(nm):
+        field, tail = _incident(c, ota, jnp.asarray([sky]), nm)
+        return eqx.tree_at(lambda f: f.data, field, field.data * 0.97), tail
+
+    with pytest.raises(eqx.EquinoxRuntimeError, match="unit power"):
+        jax.block_until_ready(
+            c.band_image(dim, np.array([3440.0]), jnp.ones((1, 1)), lines=True)
+        )
     frames, budget = instrument.expose(
-        optics,
+        (angle, ota),
         [PointSource(sky, spectral_weights=[1.0, 1.0])],
         np.array([3440.0, 4630.0]),
         lines=True,
     )
     assert all(image.sum() > 0.5 for image in frames.values())
-    assert abs(budget["balance"]) < 0.002
+    shift = np.array([0.004, -0.003])
+    same, _ = instrument.expose(
+        (angle, ota),
+        [PointSource(sky + shift, spectral_weights=[1.0, 1.0])],
+        np.array([3440.0, 4630.0]),
+        pointing_arcsec=shift,
+        lines=True,
+    )
+    for name in frames:
+        np.testing.assert_allclose(frames[name], same[name], atol=1.0e-10, rtol=0)
+    assert abs(budget["balance"]) < 0.002 and 0 < budget["entrance_grid"] < 0.1
