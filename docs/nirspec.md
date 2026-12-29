@@ -78,11 +78,14 @@ camera = instrument.camera
 save("g395h.hwo", camera.geometry)
 pupil = np.ones((128, 128))
 optics = instrument.telescope(pupil, 6.5, n_ote_modes=13)
-star = PointSource([0., 0.], spectral_weights=[1e6, 8e5])
-planet = PointSource([-.328, .377], spectral_weights=[0., 4e4])
+star = PointSource([0.0, 0.0], spectral_weights=[1e6, 8e5])
+planet = PointSource([-0.328, 0.377], spectral_weights=[0.0, 4e4])
 images, budget = instrument.expose(
-    optics, [star, planet], np.array([3440., 4630.]),
-    pointing_arcsec=(.004, -.003), lines=True,
+    optics,
+    [star, planet],
+    np.array([3440.0, 4630.0]),
+    pointing_arcsec=(0.004, -0.003),
+    lines=True,
 )
 print({name: float(image.sum()) for name, image in images.items()}, budget)
 ```
@@ -103,10 +106,10 @@ the following example the pointing is a telescope displacement.
 Keep the light fixed on the sky when changing it.
 
 ```python notest
-positions = np.array([[0., 0.], [-.328, .377]]) - [.004, -.003]
+positions = np.array([[0.0, 0.0], [-0.328, 0.377]]) - [0.004, -0.003]
 delay = instrument.pupil_delay_nm(optics[1], positions)
 print(camera.design(delay))
-plan = camera.plan(np.array([3440., 4630.]), delay)
+plan = camera.plan(np.array([3440.0, 4630.0]), delay)
 print(plan)
 ```
 
@@ -219,15 +222,18 @@ for a bin whose initial count is zero.
 import jax
 import jax.numpy as jnp
 
-nm = np.array([3440., 4630.])
+nm = np.array([3440.0, 4630.0])
 points = [star, planet]
-offset = jnp.array([.004, -.003])
+offset = jnp.array([0.004, -0.003])
 options = dict(lines=True, plan=plan, pointing_arcsec=offset)
 data, _ = instrument.expose(optics, points, nm, lines=True)
 
+
 def chi(prediction):
-    return sum(jnp.sum((im - data[k])**2 / (data[k] + 25.))
-               for k, im in prediction.items())
+    return sum(
+        jnp.sum((im - data[k]) ** 2 / (data[k] + 25.0)) for k, im in prediction.items()
+    )
+
 
 (value, prediction, losses), slopes = instrument.value_and_grad(
     chi, optics, points, nm, **options
@@ -255,12 +261,17 @@ import equinox as eqx
 response = instrument.response(optics, points, nm, **options)
 counts = jnp.stack([p.flux * p.spectral_weights for p in points], axis=1)
 
+
 def spectral_loss(e):
-    trial = [eqx.tree_at(lambda p: (p.flux, p.spectral_weights), p,
-                         (jnp.ones_like(p.flux), e[:, j]))
-             for j, p in enumerate(points)]
+    trial = [
+        eqx.tree_at(
+            lambda p: (p.flux, p.spectral_weights), p, (jnp.ones_like(p.flux), e[:, j])
+        )
+        for j, p in enumerate(points)
+    ]
     frames, _ = instrument.expose(optics, trial, nm, response=response, **options)
     return chi(frames)
+
 
 value, gradient = jax.value_and_grad(spectral_loss)(counts)
 ```
@@ -291,11 +302,15 @@ example, use a one milliarcsecond change in the first pointing axis.
 Zero entries below can be replaced by correlated path or angle changes.
 
 ```python notest
-direction = (jnp.array([.001, 0.]), jnp.zeros_like(modes),
-             jnp.zeros_like(wheel), jnp.zeros_like(pistons))
+direction = (
+    jnp.array([0.001, 0.0]),
+    jnp.zeros_like(modes),
+    jnp.zeros_like(wheel),
+    jnp.zeros_like(pistons),
+)
 local = instrument.response(optics, points, nm, directions=(direction,), **options)
 trial, diagnostics = instrument.expose(
-    optics, points, nm, response=local, steps=jnp.array([.1]), **options
+    optics, points, nm, response=local, steps=jnp.array([0.1]), **options
 )
 print(diagnostics["trial_sigma"])
 ```
