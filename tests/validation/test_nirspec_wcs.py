@@ -23,11 +23,10 @@ if not os.environ.get("NIRSPEC_CRDS_DIR"):
         allow_module_level=True,
     )
 
-from coronachrome import GratingGeometry, SlicerTrain, Spectrograph
+from coronachrome import GratingGeometry, SlicerTrain, slicer_response
 from hwoutils.constants import arcsec2rad, nm2m
 from optixstuff.grids import PixelGrid
 from optixstuff.light import FocalField
-from optixstuff.spectral import Band
 from physicaloptix import SlicerRelay
 from stdatamodels.jwst import datamodels as dm
 
@@ -177,7 +176,6 @@ def _check_seam(g, chip):
     )
     sky = PixelGrid.regular((226, 226), 0.025, "arcsec")
     train = SlicerTrain.from_calibration(g, relay, sky, (276, 40), (128, 40))
-    camera = Spectrograph(Band(*g.band_nm), train)
     nm, expected = [(3440.0, [0.38748, 0.38747]), (4630.0, [0.37630, 0.37636])][
         chip - 1
     ]
@@ -189,15 +187,17 @@ def _check_seam(g, chip):
     field = FocalField(wave[None] + 0j, [1.0], 0, sky, 12.0)
     a, b = (round(float(z)) for z in g.detector(0, 0.0, 0.0, nm))
     tile = PixelGrid.regular((3, 3), g.pixel_arcsec, "arcsec", center=(1 - a, 1 - b))
-    power, image = _measure(camera, field, jnp.asarray(nm), tile)
+    power, image, integrated = _measure(train, field, jnp.asarray(nm), tile)
     np.testing.assert_allclose(power, expected, rtol=0, atol=0.001)
     assert image[1, 1] > 0.1 * image.max() > 0
+    assert integrated[1, 1] > 0.1 * integrated.max() > 0
 
 
 @eqx.filter_jit
-def _measure(camera, field, nm, tile):
-    """Keep the power ledger and detector on one optical prescription."""
-    prepared = camera.train.prepare(field.data, nm)
-    return (abs(prepared[::2][:2]) ** 2).sum((1, 2, 3)), camera.disperse(
-        field, nm, tile
-    ).data
+def _measure(train, field, nm, tile):
+    """Check both direct density and integrated pixels on one prescription."""
+    prepared = train.prepare(field.data, nm)
+    waves = train.waves(prepared, nm, tile)
+    density = abs(jnp.einsum("s,syx->yx", train.relay.phase(nm), waves[:, 0])) ** 2
+    table = slicer_response(train, prepared, nm, box=(3, 3))
+    return (abs(prepared[::2][:2]) ** 2).sum((1, 2, 3)), density, table.boxes[0, 0]
