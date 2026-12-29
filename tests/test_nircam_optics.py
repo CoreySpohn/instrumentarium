@@ -678,8 +678,8 @@ def test_the_standard_star_saw_the_same_mirror():
 
 
 @vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
-def test_the_wedge_belongs_to_the_mask_and_the_channel():
-    """Fails if a channel gets the wedge of the other one, or an imager any.
+def test_the_wedge_belongs_to_the_stop_and_the_channel():
+    """Fails if a channel gets the wedge of the other one, or the mask takes it along.
 
     The published curves are 3240.7584 - 1620.3792 um in the short channel and a cubic
     in the long one, in nm of Noll mode 3. That mode rises by four times its size over
@@ -693,6 +693,8 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
     sloped = Band(4204.5, 4654.5), dict(si_tilt_reference_nm=3350.0), 268.80491
     whole = _channel()
     camera = dataclasses.replace(whole, focal_mask=None, lyot_amplitude=None)
+    # The wedge is in the stop, so it stays when only the mask is taken out.
+    unmasked = dataclasses.replace(whole, focal_mask=None)
     maps = np.stack([_si_maps()[0]] * 2)
 
     def path(inputs, band, response=(1.0, 1.0), **options):
@@ -711,9 +713,10 @@ def test_the_wedge_belongs_to_the_mask_and_the_channel():
     y_m = DIAMETER_M * np.asarray(PixelGrid.pupil(NPUP).coordinates()[1])
     for band, options, size_nm in (short, long):
         expected = np.broadcast_to(size_nm * 4 * y_m / 6.603464, maps.shape)
-        np.testing.assert_allclose(
-            path(whole, band, **options), expected, rtol=0, atol=1e-3
-        )
+        for inputs in (whole, unmasked):
+            np.testing.assert_allclose(
+                path(inputs, band, **options), expected, rtol=0, atol=1e-3
+            )
         np.testing.assert_array_equal(path(camera, band, **options), 0)
     # The one map of the inputs gets the same tilt as a table of maps.
     band, options, size_nm = long

@@ -61,7 +61,7 @@ __all__ = ["lyot_outline", "mirror_outline", "nircam_optics"]
 # Name of the frame of the stop, the exit pupil behind the mask.
 LYOT_FRAME = "lyot_exit"
 
-# Tilt by the wedge of the round and bar masks, for the short and the long channel: the
+# Tilt by the wedge of the coronagraph's stops, for the short and the long channel: the
 # range in nm that the source gives for the curve, and the coefficients of Noll mode 3
 # in nm against micrometers, highest power first. From ctilt_short and ctilt_long of
 # NIRCamFieldAndWavelengthDependentAberration in
@@ -91,7 +91,9 @@ def nircam_optics(
 ) -> LiveOptics:
     """Build the optic of one NIRCam channel over one band.
 
-    The stages of its path, each there if ``inputs`` or ``si_map`` has it:
+    The stages of its path. A stage is there if ``inputs`` has its array, and
+    ``lyot_stop`` also with ``stop``, ``si_opd`` also with ``si_map``. ``inversion`` is
+    always there, and ``si_modes`` unless ``n_si_modes`` is 3 or less:
 
     ==============  ==========================================================
     ``ote_opd``     the telescope's calibrated path
@@ -145,8 +147,8 @@ def nircam_optics(
             because maps that still hold the tilt and maps without it look alike. The
             tilt at the mean wavelength of ``response`` is what the observatory takes
             out by pointing, so the maps are referred to that one.
-            None for maps that already are, or for a path without the wedge. Without a
-            focal mask there is no wedge, and this is not used.
+            None for maps that already are, or for a path without the wedge. The wedge
+            is in the stop, so an optic without a stop has none, and this is not used.
         response: Relative number of electrons per photon over the whole band, for that
             mean.
         n_ote_modes: Highest Noll mode of the telescope. Three or less gives none.
@@ -224,7 +226,8 @@ def nircam_optics(
         stages.append(
             Stage("si_support", SampledOptic(support, pupil, PlaneKind.PUPIL))
         )
-    surface = _si_surface(inputs, band, pupil, si_map, si_tilt_reference_nm, response)
+    reference_nm = None if stop is None else si_tilt_reference_nm
+    surface = _si_surface(inputs, band, pupil, si_map, reference_nm, response)
     if surface is not None:
         stages.append(Stage("si_opd", surface))
     return relay(
@@ -255,7 +258,7 @@ def _si_surface(inputs, band, pupil, si_map, reference_nm, response):
             "si_map with maps that span the band"
         )
     tilt = 0.0
-    if reference_nm is not None and inputs.focal_mask is not None:
+    if reference_nm is not None:
         if response is None:
             raise ValueError(
                 "the tilt of the wedge needs the response, for the mean wavelength of "
