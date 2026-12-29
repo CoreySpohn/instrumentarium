@@ -138,3 +138,22 @@ def test_tilt_at_the_slicer():
     np.testing.assert_allclose(
         image((0.0, 0.0), path), source, rtol=0, atol=0.01 * source.max()
     )
+
+
+@pytest.mark.float64_only(reason="double precision optical reader")
+def test_wheel_sensor_angles():
+    """Fails for uncrossed axes, a full reflection angle or a raw sensor difference."""
+    files = _references()
+    wheel = files[nirspec_files()["disperser"]]
+    wheel.gwa_tiltx = SimpleNamespace(
+        tilt_model=models.Polynomial1D(2, c2=4), zeroreadings=[2.0]
+    )
+    wheel.gwa_tilty = SimpleNamespace(tilt_model=models.Scale(8), zeroreadings=[3.0])
+    instrument = NIRSpec.from_calibration(files, gwa_tilts=(3.0, 2.0))
+    # Reflected beam deflections are +20 and -8 arcsec, respectively.
+    nominal = np.array([1.0, -2.0, 0.0, 0.5]) * deg2rad
+    expected = nominal + np.array([-4, 10, 0, 0]) * arcsec2rad
+    np.testing.assert_array_max_ulp(instrument.camera.geometry.wheel_rad, expected)
+    np.testing.assert_array_max_ulp(read_nirspec_geometry(files).wheel_rad, nominal)
+    with pytest.raises(ValueError, match="two finite"):
+        read_nirspec_geometry(files, gwa_tilts=(np.nan, 0.0))

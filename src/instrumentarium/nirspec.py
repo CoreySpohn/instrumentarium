@@ -43,9 +43,16 @@ class NIRSpec(eqx.Module):
     camera: cc.SlicerSpectrograph
 
     @classmethod
-    def from_calibration(cls, files: Mapping[str, Any], **sampling):
-        """Build both chips from the open models listed in nirspec_files."""
-        return cls.from_geometry(read_nirspec_geometry(files), **sampling)
+    def from_calibration(
+        cls,
+        files: Mapping[str, Any],
+        *,
+        gwa_tilts: tuple[float, float] | None = None,
+        **sampling,
+    ):
+        """Build both chips from open models and optional (GWA_XTIL, GWA_YTIL)."""
+        geometry = read_nirspec_geometry(files, gwa_tilts=gwa_tilts)
+        return cls.from_geometry(geometry, **sampling)
 
     @classmethod
     def from_geometry(

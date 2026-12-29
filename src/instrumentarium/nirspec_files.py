@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from coronachrome import Chip, TraceGeometry
 from coronachrome.places import fit_plane
-from hwoutils.constants import deg2rad, m2nm, nm2m
+from hwoutils.constants import arcsec2rad, deg2rad, m2nm, nm2m
 from optixstuff.spectral import Band
 
 
@@ -116,11 +116,15 @@ def _sky_map(models, apertures_m, band_m):
 
 
 def read_nirspec_geometry(
-    files: Mapping[str, Any], grating_width_m: tuple[float, float] = (16.6, 7.9)
+    files: Mapping[str, Any],
+    grating_width_m: tuple[float, float] = (16.6, 7.9),
+    *,
+    gwa_tilts: tuple[float, float] | None = None,
 ) -> TraceGeometry:
-    """Fit both chips from open models keyed by basename, with zero sensor offsets.
+    """Fit both chips from open models keyed by basename.
 
-    The entrance fits are independent of the choice of chip.
+    Pass the exposure's (GWA_XTIL, GWA_YTIL) as ``gwa_tilts`` to correct the
+    grating angles. Omit the pair for the reference position.
     """
     models = {key: files[name] for key, name in nirspec_files().items()}
     d = models["disperser"]
@@ -129,6 +133,17 @@ def read_nirspec_geometry(
         or models["fore"].meta.instrument.filter != "F290LP"
     ):
         raise ValueError("expected G395H and F290LP")
+    wheel = np.array([d.theta_x, d.theta_y, d.theta_z, d.tilt_y]) * deg2rad
+    if gwa_tilts is not None:
+        readings = np.asarray(gwa_tilts, dtype=float)
+        if readings.shape != (2,) or not np.isfinite(readings).all():
+            raise ValueError("expected two finite grating wheel readings")
+        # jwst.assign_wcs.nirspec.correct_tilt: the sensors measure the
+        # reflected beam, with Y sensitive to rotation about X and vice versa.
+        for axis, sensor in enumerate((d.gwa_tilty, d.gwa_tiltx)):
+            angle = sensor.tilt_model
+            change = angle(readings[1 - axis]) - angle(sensor.zeroreadings[0])
+            wheel[axis] += 0.5 * change * arcsec2rad
     ranges = models["wavelengthrange"]
     k = ranges.waverange_selector.index("F290LP_G395H")
     band = np.asarray(ranges.wavelengthrange[k], dtype=np.float64)
@@ -147,7 +162,7 @@ def read_nirspec_geometry(
     return TraceGeometry(
         apertures,
         full,
-        np.array([d.theta_x, d.theta_y, d.theta_z, d.tilt_y]) * deg2rad,
+        wheel,
         _incident(models, apertures, band),
         direction,
         drift,

@@ -62,6 +62,12 @@ listed by `nirspec_files()`. The selection is G395H and F290LP in
 `jwst_1584.pmap`, science branch from July 24, 2023. This example
 requires those files and the JWST extensions of ASDF.
 
+For an exposure, pass `gwa_tilts=(header["GWA_XTIL"], header["GWA_YTIL"])`
+to `NIRSpec.from_calibration` or `read_nirspec_geometry`. As in the
+[JWST pipeline](https://jwst-pipeline.readthedocs.io/en/stable/_modules/jwst/assign_wcs/nirspec.html#correct_tilt),
+the calibrated X reading sets the rotation about Y and vice versa.
+Omit the pair to use the reference angles on both chips.
+
 ```python notest
 import os
 from contextlib import ExitStack
