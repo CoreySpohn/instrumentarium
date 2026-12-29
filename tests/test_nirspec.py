@@ -1,15 +1,28 @@
 """IFU geometry selection and optical signs in a unit-magnification relay."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from astropy.modeling import models
 from hwoutils.constants import arcsec2rad, deg2rad, m2nm, nm2m
 from hwoutils.testing import ulps
-from optixstuff import PixelGrid
+from optixstuff import Arc, Outline, PixelGrid
+from optixstuff.spectral import Band
+from physicaloptix import LiveOptics
+from physicaloptix.elements import (
+    DispersiveScreen,
+    ModeBasis,
+    PhaseScreen,
+    SampledPhaseScreen,
+    TabulatedPhaseScreen,
+)
+from physicaloptix.path import OpticalPath, Stage
 
+from instrumentarium.jwst_optics import telescope
 from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files, read_nirspec_geometry
 
@@ -157,3 +170,45 @@ def test_wheel_sensor_angles():
     np.testing.assert_array_max_ulp(read_nirspec_geometry(files).wheel_rad, nominal)
     with pytest.raises(ValueError, match="two finite"):
         read_nirspec_geometry(files, gwa_tilts=(np.nan, 0.0))
+
+
+@pytest.mark.float64_only(reason="live optical path")
+def test_pupil_delay():
+    """Fails if a mode, a placed entrance or a chromatic path loses its delay."""
+    camera = SimpleNamespace(pupil_extent_arcsec=lambda xy: jnp.ones(2))
+    instrument = NIRSpec(camera)
+    pupil = np.ones((8, 8))
+    ota = telescope(pupil, 1.0, None, 0.0, np.eye(2))
+    grid = ota.entrance.grid
+    ramp = np.eye(8)
+    modes = ModeBasis(jnp.asarray(ramp[None]), jnp.array([7.0]))
+    phase = PhaseScreen(modes, grid, wavelength_nm=4000.0)
+    band = Band(4000.0, 4100.0)
+    optics = LiveOptics(ota.entrance, OpticalPath(ota.stages), band, 1.0)
+    positions = jnp.zeros((1, 2))
+
+    def delay(screen):
+        path = OpticalPath((*ota.stages, Stage("screen", screen)))
+        return instrument.pupil_delay_nm(replace(optics, path=path), positions)
+
+    reference = delay(SampledPhaseScreen(7 * ramp, grid))
+    assert delay(phase) == reference
+    # Between these knots OPD = wavelength - 4000 nm on the diagonal.
+    table = TabulatedPhaseScreen(np.stack([0 * ramp, 100 * ramp]), [4000, 4100], grid)
+    assert delay(table) == delay(SampledPhaseScreen(4000 * ramp, grid))
+    kernel = 2j * np.pi * np.array([[0.0, 1.0]])
+    dispersive = DispersiveScreen(
+        modes, kernel, [4000.0, 4100.0], grid, wavelength_nm=4000.0
+    )
+    expected = delay(SampledPhaseScreen(7 * 4100**2 / 100 * ramp, grid))
+    np.testing.assert_allclose(
+        delay(dispersive), expected, rtol=0, atol=ulps(8, expected)
+    )
+    edge = (0.5, 0.0)
+    mirror = Outline.from_loops([[Arc(edge, edge, (0.0, 0.0))]], unit="m", frame="ote")
+    stop = telescope(pupil, 1.0, None, 0.0, np.eye(2), mirror=mirror).entrance
+    placed = replace(optics, entrance=stop)
+    assert 0 < instrument.pupil_delay_nm(placed, positions) < reference
+    unknown = eqx.tree_at(lambda o: o.path.stages[0].op, optics, object())
+    with pytest.raises(ValueError, match="inversion"):
+        instrument.pupil_delay_nm(unknown, positions)

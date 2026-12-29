@@ -173,4 +173,4 @@ What the caller still has to say, because no public file says it:
 
 Two things the law does not have. The image does not grow with wavelength by more than
 diffraction, and the loop that holds the noise at the charge of the last accepted step
-is the fit's (`noise_charge` of `visit.law`).
+is the fit's. Pass the charge images by exposure identity as `noise_charge` to `visit.law`.

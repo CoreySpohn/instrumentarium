@@ -24,10 +24,21 @@ from hwoutils.leaves import refuse_if
 from hwoutils.memory import DEFAULT_MAX_BYTES
 from hwoutils.numerics import roundoff
 from hwoutils.short_read import ShortRead
+from hwoutils.transforms import ccw_rotation_matrix
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule
 from physicaloptix import LiveOptics, PointSource, SlicerRelay
+from physicaloptix.core import Field
+from physicaloptix.elements import (
+    CoordinateInversion,
+    DispersiveScreen,
+    PhaseScreen,
+    PlacedStop,
+    SampledOptic,
+    SampledPhaseScreen,
+    TabulatedPhaseScreen,
+)
 
 from instrumentarium.jwst_optics import relay, telescope
 from instrumentarium.nirspec_files import read_nirspec_geometry
@@ -123,21 +134,55 @@ class NIRSpec(eqx.Module):
 
         The support of the pupil at each corner of the field of relative
         angles bounds every interior direction, even for a clipped pupil.
-        Include chromatic drift and its derivative in reciprocal wavelength.
+        Include chromatic drift and the range of the derivative of each
+        screen's phase in cycles with respect to reciprocal wavelength.
+        Refuse a relay whose wavelength dependence cannot be bounded.
         """
+        if optics.polarizations is not None or optics.size is not None:
+            raise ValueError(
+                "pupil delay needs scalar optics without extra magnification"
+            )
+        entrance = optics.entrance
+        if isinstance(entrance, PlacedStop):
+            entrance = entrance.lit()
+        if not isinstance(entrance, Field):
+            raise ValueError("pupil delay needs a Field or PlacedStop entrance")
         radius = self.camera.pupil_extent_arcsec(positions_arcsec)
+        if optics.clock_rad:
+            radius = abs(ccw_rotation_matrix(optics.clock_rad)) @ radius
         x, y = optics.pupil_axes_m()
         # Maximize over both signs of each angular coordinate. The
         # illuminated pupil can have a hole or be asymmetric.
         support = radius[0] * abs(x) + radius[1] * abs(y[:, None])
-        width = 2 * jnp.where(abs(optics.entrance.data) > 0, support, 0.0).max()
+        width = 2 * jnp.where(abs(entrance.data) > 0, support, 0.0).max()
         delay = arcsec_to_lambda_d(width, 1.0, 1.0)
         for stage in optics.path.stages:
-            if hasattr(stage.op, "opd_nm"):
-                delay += jnp.ptp(stage.op.opd_nm)
+            op = stage.op
+            if isinstance(op, (CoordinateInversion, PlacedStop, SampledOptic)):
+                continue
+            if isinstance(op, PhaseScreen):
+                delay += jnp.ptp(op.opd())
+            elif isinstance(op, SampledPhaseScreen):
+                delay += jnp.ptp(op.opd_nm)
+            elif isinstance(op, TabulatedPhaseScreen):
+                # On each interval OPD = a + b * wavelength. Only a adds delay.
+                nm = op.wavelengths_nm.values[:, None, None]
+                slope = jnp.diff(op.opd_nm, axis=0) / np.diff(nm, axis=0)
+                intercept = op.opd_nm[:-1] - nm[:-1] * slope
+                delay += jnp.ptp(intercept, axis=(1, 2)).max()
+            elif isinstance(op, DispersiveScreen):
+                # Phase is linear in wavelength. The largest derivative
+                # in reciprocal wavelength is at the red end of each interval.
+                nm = op.table_wavelengths_nm
+                slope = jnp.diff(op.kernel.imag, axis=1) / jnp.diff(nm)
+                cycles = slope.T * op.command / (2 * jnp.pi)
+                rate = jnp.tensordot(cycles, op.basis.B, axes=1)
+                delay += (nm[1:] ** 2 * jnp.ptp(rate, axis=(1, 2))).max()
+            else:
+                raise ValueError(f"cannot bound pupil delay of stage {stage.name!r}")
         if optics.modes is not None:
             delay += jnp.ptp(optics.modes.opd())
-        return delay
+        return refuse_if(~jnp.isfinite(delay), delay, "nonfinite pupil delay")
 
     def expose(
         self,

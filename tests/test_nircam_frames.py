@@ -492,6 +492,8 @@ def test_offsets_of_lines(light, monkeypatch):
     noise = exposure.noise
     quiet = dataclasses.replace(noise, offsets_e_per_s=None)
     charge = light * light_on(detector)
+    with pytest.raises(ValueError, match="part_columns"):
+        dataclasses.replace(noise, part_columns=0)(detector, charge, exposure.plan)
     ours, others = (dense(n(detector, charge, exposure.plan)) for n in (noise, quiet))
     y, x = np.indices(WINDOW).reshape(2, -1)
     signs = 1 - 2 * (x % 2)

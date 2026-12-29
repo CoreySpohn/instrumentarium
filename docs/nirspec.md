@@ -157,6 +157,12 @@ plan = camera.plan(np.array([3440.0, 4630.0]), delay)
 print(plan)
 ```
 
+The pupil delay includes the illuminated extent of a field or a placed stop,
+the entrance modes and each screen along the path. A tabulated phase or
+dispersion contributes its steepest differential phase slope in reciprocal
+wavelength. Use a scalar pupil relay with no extra magnification. A stage
+whose delay cannot be bounded stops the calculation.
+
 The plan lists the active chips, exclusive end bin and interval
 count per region. Pass it as `plan=plan` to `expose`. The camera
 tests the traces on **both** chips for every bin. A change of
