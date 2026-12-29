@@ -2,23 +2,19 @@
 
 from types import SimpleNamespace
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from astropy.modeling import models
-from hwoutils.constants import deg2rad, nm2m
+from hwoutils.constants import arcsec2rad, deg2rad, m2nm, nm2m
 from hwoutils.testing import ulps
+from optixstuff import PixelGrid
 
+from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files, read_nirspec_geometry
 
 
-@pytest.mark.float64_only(reason="double precision optical reader")
-def test_entrance_and_camera():
-    """Fails if the chip is reversed once, the filter is wrong, or units leak.
-
-    The synthetic focal plane maps (x,y) to (2x+1, 3y-4). Chip two
-    reverses both coordinates about the center of a 2048-square chip.
-    Identity fore optics leave the slice axes and sizes unchanged.
-    """
+def _references():
     names = nirspec_files()
     table = dict(
         NO=np.arange(30),
@@ -67,7 +63,18 @@ def test_entrance_and_camera():
             wavelengthrange=[[2.87e-6, 5.27e-6]],
         ),
     )
-    opened = {names[k]: value for k, value in refs.items()}
+    return {names[k]: value for k, value in refs.items()}
+
+
+@pytest.mark.float64_only(reason="double precision optical reader")
+def test_entrance_and_camera():
+    """Fails if the chip is reversed once, the filter is wrong, or units leak.
+
+    The synthetic focal plane maps (x,y) to (2x+1, 3y-4). Chip two
+    reverses both coordinates about the center of a 2048-square chip.
+    Identity fore optics leave the slice axes and sizes unchanged.
+    """
+    opened = _references()
     g = read_nirspec_geometry(opened)
     assert g.groove_density_per_nm == 12000 * nm2m and g.diffraction_order == -1
     np.testing.assert_array_max_ulp(
@@ -93,6 +100,41 @@ def test_entrance_and_camera():
         rtol=0,
         atol=1.0e-7,
     )
-    meta.instrument.filter = "F100LP"
+    opened[nirspec_files()["fore"]].meta.instrument.filter = "F100LP"
     with pytest.raises(ValueError, match="F290LP"):
         read_nirspec_geometry(opened)
+
+
+@pytest.mark.float64_only(reason="double precision optical reader")
+@pytest.mark.medium(reason="fit the IFU rays and propagate two pupil fields")
+def test_tilt_at_the_slicer():
+    """Fails if the pupil turns the wrong way or lands half a turn out.
+
+    A negative path gradient is a source in that sky direction. Allow 1% of
+    peak intensity for resampling the path at the edge of the pupil.
+    """
+    files = _references()
+    names = nirspec_files()
+    files[names["ifuslicer"]].data["XC"] -= 1.45
+    files[names["ote"]].model = models.AffineTransformation2D(
+        matrix=[[-0.8, -0.6], [-0.6, 0.8]]
+    )
+    instrument = NIRSpec.from_calibration(files)
+    camera = instrument.camera
+    nm = camera.geometry.band.center_nm
+    diameter_m = 6.5
+    x, y = np.asarray(PixelGrid.pupil(64).coordinates()) * diameter_m
+    pupil = (np.hypot(x, y) < 2.9).astype(float)
+
+    def image(offset, path=None):
+        _, optic = instrument.telescope(pupil, diameter_m, path)
+        xy = camera.sky_to_slicer(jnp.asarray(offset), nm)
+        field, _ = optic.slicer_field(xy, nm, camera.cells())
+        return np.einsum("c,cyx->yx", field.weights, abs(field.data) ** 2)
+
+    sky = (0.09, -0.04)
+    path = -(x * sky[0] + y * sky[1]) * arcsec2rad * m2nm
+    source = image(sky)
+    np.testing.assert_allclose(
+        image((0.0, 0.0), path), source, rtol=0, atol=0.01 * source.max()
+    )

@@ -80,8 +80,9 @@ class NIRSpec(eqx.Module):
         jac = jax.jacfwd(self.camera.sky_to_slicer)(jnp.zeros(2), mid)
         (a, b), (c, d) = jac
         det = a * d - b * c
-        # The second column of the inverse is (-b, a) / det.
-        angle = jnp.arctan2(b / det, -a / det) * rad2deg
+        # Along the slice, the sky direction is (-b, a) / det. Reflecting
+        # pupil y makes a negative path gradient along it image toward +y.
+        angle = jnp.arctan2(-b / det, a / det) * rad2deg
         return refuse_if(det >= 0, angle, "expected negative IFU parity")
 
     def telescope(self, pupil, diameter_m, opd_nm=None, *, n_ote_modes=0):

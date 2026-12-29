@@ -62,7 +62,7 @@ def test_public_rays(instrument):
     # V3IdlYAngle (138.97165 deg, PRDOPSSOC-073). Allow 0.1 deg.
     sky = np.array([1.0, 0.0])
     angle, ota = instrument.telescope(np.ones((128, 128)), 6.5)
-    assert abs(angle - 138.97165) < 0.1
+    assert abs(angle - (-41.0262)) < 0.1
     for nm, xy in [
         (2900.0, [-0.75848465, -0.65791228]),
         (5200.0, [-0.76873948, -0.67569264]),

@@ -1,8 +1,9 @@
 """The telescope of JWST in front of a camera, and the modes of both.
 
-The entrance pupil has +x along V2 and +y along V3, seen from the sky. Every camera sees
-it turned by the ``V3IdlYAngle`` of its aperture and reflected once in y. What stands in
-that image of the pupil, and between the two, belongs to the camera.
+The entrance pupil has +x along V2 and +y along V3, seen from the sky. The imagers see
+it turned by the ``V3IdlYAngle`` of its aperture and reflected once in y. The IFU uses
+the directed along-slice angle instead. Optics at the reimaged pupil and
+between the two pupils belong to the camera.
 """
 
 import math
@@ -78,7 +79,7 @@ def telescope(
         pupil_amplitude: Transmission of the mirror, with +x along V2 and +y along V3.
         diameter_m: Width of that array.
         ote_opd_nm: The path of the telescope on the same axes, or None.
-        angle_deg: ``V3IdlYAngle`` of the aperture.
+        angle_deg: Turn before reflection, ``V3IdlYAngle`` for an imager.
         basis_arcsec: The pixel basis. The angle of its second column from +y sets the
             axes of the camera.
         mirror: Outline of the mirror in place of the array, or None.

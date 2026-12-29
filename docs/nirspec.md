@@ -17,10 +17,12 @@ rectified coordinates across and along the slices. The reference
 moves by up to 12.32 mas from midband in the calibration below.
 The projection follows it at every optical wavelength. Give the
 telescope amplitude and path with +x toward V2 and +y toward V3.
-The builder pads the pupil, turns it by 138.974 degrees and reflects
+The builder pads the pupil, turns it by -41.026 degrees and reflects
 its y axis. It derives the angle from the along-slice direction at
 midband. The across and along axes have negative parity in V2,V3.
-The rotation preserves the direction of the slit. The sky projection
+For a source direction $s$ in radians, a path $-r \cdot s$ across
+the entrance pupil moves the image in the same direction as the
+source. The pupil follows the slit direction. The sky projection
 also includes the small shear between the two rectified axes.
 
 The slit plane uses the collimated beam direction, measured in
