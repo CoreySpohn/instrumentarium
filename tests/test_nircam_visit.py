@@ -127,7 +127,8 @@ def _draw(rng, detector, exposures, law):
     drawn = []
     flags = np.zeros((ramps.N_INTS, ramps.N_GROUPS, *ramps.SHAPE), dtype=int)
     widths = (*ramps.OFFSETS_E_PER_S, ramps.LEVEL_E_PER_S)
-    for (exposure, _), charge in zip(exposures, law.charge, strict=True):
+    for exposure, _ in exposures:
+        charge = law.charge[exposure.identity]
         light = _light(detector, charge, float(exposure.plan.live_time_s))
         groups = ramps.draw_ramps(rng, DRAWS, light, offsets=widths)
         files = []
