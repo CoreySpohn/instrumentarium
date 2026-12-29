@@ -77,11 +77,11 @@ class NIRSpec(eqx.Module):
         """Rotation from V2,V3 before the telescope's reflection of pupil y."""
         mid = self.camera.geometry.band.center_nm
         jac = jax.jacfwd(self.camera.sky_to_slicer)(jnp.zeros(2), mid)
-        along = jnp.linalg.inv(jac)[:, 1]
-        angle = jnp.arctan2(-along[0], -along[1]) * rad2deg
-        return refuse_if(
-            jnp.linalg.det(jac) >= 0, angle, "expected negative IFU parity"
-        )
+        (a, b), (c, d) = jac
+        det = a * d - b * c
+        # The second column of the inverse is (-b, a) / det.
+        angle = jnp.arctan2(b / det, -a / det) * rad2deg
+        return refuse_if(det >= 0, angle, "expected negative IFU parity")
 
     def telescope(self, pupil, diameter_m, opd_nm=None, *, n_ote_modes=0):
         """Orient a V2,V3 pupil and its path for expose, preserving all four corners.
