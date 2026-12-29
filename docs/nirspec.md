@@ -133,7 +133,7 @@ A field has half the bandwidth of its intensity.
 | Camera field | Three samples per pixel | 0.29 cycles per field sample, 12 weights, margin 8 | Projected field bandwidth too high |
 | Intensity | Five samples per pixel | 0.34 cycles per sample, 14 weights, margin 9 | Projected intensity bandwidth too high |
 | Pixel and window | Detector pixels | Eight Gauss nodes per axis, 51 by 29 pixels, one-pixel taper | Triple overlap in row or one window reaching two chips |
-| Optical interpolation | Inverse nm | Six consecutive colors, tolerance 0.001 | Excess delay, insufficient work space or a short inexact stencil |
+| Optical interpolation | Inverse nm | Six consecutive colors, `spectral_tolerance=0.001` | Excess delay, insufficient work space or a short inexact stencil |
 | Spectral counts | nm | Half a cycle of motion and path difference | Continuum gaps above the local limit |
 
 ### What sets the optical spacing
@@ -142,8 +142,13 @@ For reciprocal wavelength step $h$ and differential path $D$ in nm,
 the sixth derivative of a unit sinusoid has magnitude at most
 $(2\pi D)^6$. The product of distances to six unit-spaced nodes is
 below 17 throughout the stencil, including both ends. Thus the camera
-takes enough intervals to make $17(2\pi D h)^6/720$ at most the
-tolerance. A region with fewer than six lines uses their exact colors.
+takes enough intervals to make $17(2\pi D h)^6/720$ at most
+`spectral_tolerance`. A region with fewer than six lines uses their exact
+colors. The number of colors falls as the sixth root of the tolerance:
+`spectral_tolerance=0.064` halves the colors. On the least favorable
+detector column of the validation run the largest error then rises from
+0.00001 to 0.0005 of the local starlight, or from 0.0008 to 0.0024 of
+the photon noise.
 
 The pupil contribution uses the illuminated support in the directions
 of the field corners relative to the source, including chromatic motion.
@@ -174,7 +179,7 @@ The grating projector gives the transmitted power including its
 diffracted tails. Its difference from the sampled grating power
 is the grating-grid loss. Compare that sampled power with the
 integrated patches **before** the window. Their signed difference
-is the balance. It must stay within the fractional tolerance.
+is the balance. It must stay within the fraction `power_tolerance`.
 A source near an end of a slit at the red edge may need more room.
 For example, at 5198 nm a square test pupil required
 `box=(55, 37)` and `read=ShortRead(0.29, (224, 192), points=8, margin=8)`.
