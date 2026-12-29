@@ -60,6 +60,7 @@ def test_public_names_are_the_instrument_exports():
         "RomanCompact",
         "RomanFull",
         "SiModePrior",
+        "WssComponents",
         "WssWavefront",
         "WssWavefrontPrior",
         "build_si_mode_prior",
@@ -70,9 +71,11 @@ def test_public_names_are_the_instrument_exports():
         "mirror_outline",
         "nircam_detector",
         "nircam_dither_offset",
+        "nircam_electron_rate_scale",
         "nircam_filter_pose",
         "nircam_pixel_basis",
         "nircam_response",
+        "nircam_timing",
         "nircam_zero_point",
         "niriss_detector",
         "niriss_response",
@@ -82,6 +85,7 @@ def test_public_names_are_the_instrument_exports():
         "read_niriss_inputs",
         "read_wss_wavefront",
         "si_sigmas_nm",
+        "wss_components",
     ]
     assert all(hasattr(instrumentarium, name) for name in instrumentarium.__all__)
 

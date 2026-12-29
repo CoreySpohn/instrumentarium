@@ -5,6 +5,41 @@ prescription bundle, the rate images of the visit (`calints`), the wavefront fil
 MAST for its date, three throughput tables, and two data files of STPSF (the target phase
 map of the sensing point and `field_dep_table_nircam.fits`).
 
+## Check the files before building the exposure
+
+`NIRCamInputs.from_bundle` checks the sampled mask in tiles with the
+original angular origin. The file digest and maximum absolute amplitude
+error cover the whole grid. The rate scale applies to each (row, column)
+before multiplying by live time. The step includes the gap between groups.
+
+```python
+import instrumentarium as nircam
+
+def inspect_inputs(bundle, header, detector, calibration, subarray):
+    inputs = nircam.NIRCamInputs.from_bundle(bundle, header=header)
+    check = inputs.provenance["focal_mask_check"]
+    scale = nircam.nircam_electron_rate_scale(header, detector, calibration)
+    frames, step, group_s, frame_s = nircam.nircam_timing(header, detector, subarray)
+    return check, scale, frames, step, group_s, frame_s
+```
+
+Use `read_wss_wavefront` for a dated telescope map. To separate the sensing
+camera contribution, supply the same open files to `wss_components`.
+Here each segment extends independently. Both returned paths are positive
+for a delay and in nm. A custom continuation takes and returns the measured
+grid in microns and treats original zeros as gaps.
+
+```python
+def paths_at(wss, camera, table, v2v3_arcsec, side, pixel_m):
+    parts = nircam.wss_components(
+        wss, camera_at_sensing=camera, field_table=table,
+        v2v3_arcsec=v2v3_arcsec, n_pupil=side, pixel_m=pixel_m, continuation=None,
+    )
+    return parts.opd_nm, parts.with_camera_nm, parts.support
+```
+
+## Build the visit
+
 ```python notest
 import jax
 

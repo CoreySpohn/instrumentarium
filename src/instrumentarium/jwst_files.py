@@ -14,7 +14,7 @@ runs ahead. This library counts path, so the sign is turned over here, as for th
 of a bundle.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
 import jax.numpy as jnp
@@ -25,6 +25,7 @@ from hwoutils.map_coordinates import map_coordinates
 from physicaloptix.elements.modes import noll_zernike
 
 __all__ = [
+    "WssComponents",
     "WssWavefront",
     "dither_offset",
     "open_slope_file",
@@ -33,6 +34,7 @@ __all__ = [
     "read_pupil",
     "read_wss_wavefront",
     "roll_deg",
+    "wss_components",
 ]
 
 _NO_SHEAR = 1e-6  # tol: algorithm, a matrix made of two scales and a rotation
@@ -235,6 +237,78 @@ def read_wss_wavefront(
             that of another point or does not name its point or a known unit, or the
             field table has a basis that is not read here.
     """
+    parts = wss_components(
+        wss,
+        camera_at_sensing=camera_at_sensing,
+        field_table=field_table,
+        v2v3_arcsec=v2v3_arcsec,
+        n_pupil=n_pupil,
+        pixel_m=pixel_m,
+        sensing_field_table=sensing_field_table,
+        continuation=None,
+    )
+    primary = wss[0].header
+    return WssWavefront(
+        parts.opd_nm, str(primary["DATE-OBS"]), primary["APERNAME"], _WSS_READER
+    )
+
+
+class WssComponents(NamedTuple):
+    """Sampled paths in meters, positive for advance.
+
+    Arrays are (y, x) along (V3, V2). The field term is science minus sensing.
+    Combine before conversion to preserve precision. Both output paths are in
+    late-positive nm, zero outside the chosen continuation's support.
+    """
+
+    measured_m: np.ndarray
+    camera_m: np.ndarray
+    field_m: np.ndarray
+    support: np.ndarray
+
+    @property
+    def opd_nm(self) -> np.ndarray:
+        """Telescope alone, with the sensing camera subtracted."""
+        path = self.measured_m - self.camera_m + self.field_m
+        return np.asarray(_stpsf_opd_m_to_nm(np.where(self.support, path, 0.0)))
+
+    @property
+    def with_camera_nm(self) -> np.ndarray:
+        """Path retaining the sensing camera's contribution."""
+        path = self.measured_m + self.field_m
+        return np.asarray(_stpsf_opd_m_to_nm(np.where(self.support, path, 0.0)))
+
+
+def wss_components(
+    wss: Any,
+    *,
+    camera_at_sensing: Any,
+    field_table: Any,
+    v2v3_arcsec: tuple[float, float],
+    n_pupil: int,
+    pixel_m: float,
+    continuation: Callable[[np.ndarray], np.ndarray] | None,
+    sensing_field_table: Any = None,
+) -> WssComponents:
+    """Sample the paths of :func:`read_wss_wavefront` before combining them.
+
+    Supply the same HDUs and science (V2, V3) in arcsec. The centered square
+    needs a positive sample count n_pupil and positive finite pitch pixel_m
+    in meters. Columns increase
+    along V2, rows along V3. The same aperture, unit, label and basis checks
+    apply. Choose continuation explicitly.
+
+    None extends each segment separately over its nearest region, with
+    support everywhere as in the standard reader. A callable instead takes
+    RESULT_PHASE in microns and must return a finite filled array in microns
+    on that grid. In this convention zeros mark gaps. Support is where cubic
+    interpolation of the original nonzero indicator is positive. Use this
+    only for reductions in which a true zero is indistinguishable from a gap.
+    """
+    if n_pupil < 1 or not 0 < pixel_m < np.inf:
+        raise ValueError(
+            "expected a positive pupil size and finite positive pitch in m"
+        )
     primary = wss[0].header
     aperture = primary.get("APERNAME")
     if aperture not in _SENSING_V2V3:
@@ -262,20 +336,27 @@ def read_wss_wavefront(
     camera = np.asarray(camera_at_sensing[0].data)
     middle = _measured_middle(len(result))
     _require_place(result, labels, middle)
-    measured = np.zeros_like(xx)
-    segment = _nearest_segment(xx, yy)
-    for label in range(1, len(_CENTERS) + 1):
-        here = segment == label
-        surface = _continued(result, labels == label)
-        measured[here] = _sample(surface, x, middle, here) * um2m
+    if continuation is None:
+        measured = np.zeros_like(xx)
+        support = np.ones_like(xx, dtype=bool)
+        segment = _nearest_segment(xx, yy)
+        for label in range(1, len(_CENTERS) + 1):
+            here = segment == label
+            surface = _continued(result, labels == label)
+            measured[here] = _sample(surface, x, middle, here) * um2m
+    else:
+        support = _sample(np.float64(result != 0), x, middle) > 0
+        filled = np.asarray(continuation(result.copy()))
+        if filled.shape != result.shape or not np.isfinite(filled).all():
+            raise ValueError("expected finite continued phase on the RESULT_PHASE grid")
+        measured = _sample(filled, x, middle) * um2m
     camera = (
         _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
     )
     field = _field_term_m(
         field_table, v2v3_arcsec, xx, yy, refocus=between
     ) - _field_term_m(sensing, _SENSING_V2V3[aperture], xx, yy, refocus=between)
-    opd_nm = np.asarray(_stpsf_opd_m_to_nm(measured - camera + field))
-    return WssWavefront(opd_nm, str(primary["DATE-OBS"]), aperture, _WSS_READER)
+    return WssComponents(measured, camera, field, support)
 
 
 def _nearest_segment(x_m, y_m):

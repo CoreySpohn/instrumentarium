@@ -6,7 +6,7 @@ from astropy.io import fits
 from astropy.table import Table
 from optixstuff.spectral import Band
 
-from instrumentarium.jwst_files import _nearest_segment
+from instrumentarium.jwst_files import _nearest_segment, wss_components
 from instrumentarium.nircam_files import (
     nircam_dither_offset,
     nircam_response,
@@ -133,6 +133,20 @@ def test_the_wavefront_of_a_date():
     np.testing.assert_allclose(out.opd_nm[lit], path_nm[lit], atol=0.05)
     assert (out.date_obs, out.aperture) == ("2030-01-02T03:04:05", "NRCA3_FP1")
     assert out.reader == "read_wss_wavefront 3"
+    parts = wss_components(
+        wss,
+        camera_at_sensing=_camera(camera),
+        field_table=_field_table(defocus),
+        v2v3_arcsec=SCIENCE,
+        n_pupil=N,
+        pixel_m=PIXEL_M,
+        continuation=lambda phase: np.full_like(phase, 0.25),
+    )
+    expected = np.where(parts.support, -250 - np.where(rho <= 1, moved, 0), 0)
+    np.testing.assert_allclose(parts.with_camera_nm, expected, atol=0.05)
+    corrected = expected + np.where(parts.support, 1e3 * camera(xx, yy), 0)
+    np.testing.assert_allclose(parts.opd_nm, corrected, atol=0.05)
+    assert parts.support.any() and not parts.support.all()
     with pytest.raises(ValueError, match="sensing point"):
         _read(_wss(telescope, "NRCB1_FP1"), _camera(camera), _field_table(defocus))
     with pytest.raises(ValueError, match="unit None"):

@@ -584,14 +584,21 @@ def _write_masked_bundle(directory, *, sampled_mask=None, stop_scale=1.0):
 
 
 class TestFromBundleMasked:
-    def test_reads_mask_lyot_and_si(self, tmp_path):
-        """Two relative rounding steps cover the meter-to-nanometer conversion and
+    def test_reads_mask_lyot_and_si(self, tmp_path, monkeypatch):
+        """Fails if a partial tile resets the optical axis or loses the maximum.
+
+        Two relative rounding steps cover the meter-to-nanometer conversion and
         storage of the OPD.
 
         Args:
             tmp_path: Temporary directory for the generated files.
+            monkeypatch: Force partial tiles on the small mask.
         """
-        inputs = NIRCamInputs.from_bundle(_write_masked_bundle(tmp_path))
+        folder = _write_masked_bundle(tmp_path)
+        whole = NIRCamInputs.from_bundle(folder)
+        monkeypatch.setattr("instrumentarium.nircam._MASK_TILE", 23)
+        inputs = NIRCamInputs.from_bundle(folder)
+        assert inputs.provenance == whole.provenance
         np.testing.assert_array_equal(
             np.asarray(inputs.lyot_amplitude), _exit_lyot(NPUP)
         )
@@ -619,10 +626,11 @@ class TestFromBundleMasked:
         check = inputs.provenance["focal_mask_check"]
         assert check["max_abs_diff_analytic_vs_sampled"] <= float(ulps(64, 1.0))
 
-    def test_parts_that_disagree_fail(self, tmp_path):
+    def test_parts_that_disagree_fail(self, tmp_path, monkeypatch):
         """Fails if a mask beside its record, or a stop on another scale, is taken."""
+        monkeypatch.setattr("instrumentarium.nircam._MASK_TILE", 23)
         sampled = _sampled_mask()
-        sampled[10, 12] += 1e-5  # above the float32 profile tolerance, 8e-6
+        sampled[-2, -3] += 1e-5  # above the float32 profile tolerance, 8e-6
         for changes, why in (
             ({"sampled_mask": sampled}, "analytic"),
             ({"stop_scale": 1.01}, "lyot_stop grid does not match the pupil grid"),
