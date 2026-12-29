@@ -44,8 +44,8 @@ class SlopeNoise(eqx.Module):
         flat_error: Standard deviation of the flat over the flat, (y, x), or None. It
             is the same in every integration and every dither, so averaging does not
             reduce it. Frames are given it one by one, as if it were their own.
-        part_columns: Columns that share an offset of the name "part". None takes the
-            number of ``ReadOffsets``.
+        part_columns: Columns sharing each ``part`` offset. Required when
+            ``offsets_e_per_s`` includes ``part``.
     """
 
     pieces: Array
@@ -132,8 +132,7 @@ class SlopeNoise(eqx.Module):
             # it below that bound and invalidate an otherwise exact read.
             after = after + jnp.maximum(own - shared, 0.0) * total
             scaled = {k: (v * jnp.sqrt(shared))[None] for k, v in widths.items()}
-            part = self.part_columns
-            offsets = ReadOffsets(**scaled, **({"part_columns": part} if part else {}))
+            offsets = ReadOffsets(**scaled, part_columns=self.part_columns)
         return GridNoise(
             before[None],
             after[None],
