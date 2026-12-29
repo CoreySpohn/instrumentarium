@@ -12,39 +12,25 @@ once. Wavelength increases toward larger science columns on both chips.
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+import coronachrome as cc
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronachrome import Sampling, SlicerSpectrograph, TraceGeometry
-from coronachrome.slicer import _apply, _finish, _integrate, _Patches, _plans, _pullback
+from coronachrome import SlicerResponse
 from hwoutils.constants import rad2deg
 from hwoutils.conversions import arcsec_to_lambda_d
-from hwoutils.leaves import HostTable, as_float64, canonical, refuse_if
-from hwoutils.memory import DEFAULT_MAX_BYTES, admit
+from hwoutils.leaves import refuse_if
+from hwoutils.memory import DEFAULT_MAX_BYTES
 from hwoutils.numerics import roundoff
 from hwoutils.short_read import ShortRead
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
-from optixstuff.light import BandRule, FocalField
-from physicaloptix import PointSource, SlicerRelay
-from physicaloptix.live import LiveOptics
+from optixstuff.light import BandRule
+from physicaloptix import LiveOptics, PointSource, SlicerRelay
 
 from instrumentarium.jwst_optics import relay, telescope
 from instrumentarium.nirspec_files import read_nirspec_geometry
-
-
-class SlicerResponse(eqx.Module):
-    """Unit-count patches tied to a fixed optical state and spectral grid.
-
-    Build with NIRSpec.response. Each direction adds a slope and curvature
-    per patch. Only the spectra and trial coefficients may vary at use.
-    """
-
-    reference: tuple
-    bins_nm: HostTable = eqx.field(static=True)
-    plan: tuple = eqx.field(static=True)
-    sections: tuple
 
 
 class NIRSpec(eqx.Module):
@@ -54,7 +40,7 @@ class NIRSpec(eqx.Module):
     the mirror and grating widths are assumptions. Both can be fitted.
     """
 
-    camera: SlicerSpectrograph
+    camera: cc.SlicerSpectrograph
 
     @classmethod
     def from_calibration(cls, files: Mapping[str, Any], **sampling):
@@ -63,7 +49,7 @@ class NIRSpec(eqx.Module):
 
     @classmethod
     def from_geometry(
-        cls, geometry: TraceGeometry, *, mirror_width_m=(16.6, 7.9), **sampling
+        cls, geometry: cc.TraceGeometry, *, mirror_width_m=(16.6, 7.9), **sampling
     ):
         """Use a fitted geometry. Override any sampling choice by keyword."""
         zero = np.zeros((30, 2))
@@ -85,9 +71,8 @@ class NIRSpec(eqx.Module):
             box=(51, 29),
             samples=5,
         )
-        return cls(
-            SlicerSpectrograph(geometry, relay, Sampling(**(settings | sampling)))
-        )
+        mesh = cc.Sampling(**(settings | sampling))
+        return cls(cc.SlicerSpectrograph(geometry, relay, mesh))
 
     def pupil_angle_deg(self):
         """Rotation from V2,V3 before the telescope's reflection of pupil y."""
@@ -132,20 +117,7 @@ class NIRSpec(eqx.Module):
         angles bounds every interior direction, even for a clipped pupil.
         Include chromatic drift and its derivative in reciprocal wavelength.
         """
-        c = self.camera
-        b = c.geometry.band
-        centers, size, _ = c.geometry._layout()
-
-        def source(nm):
-            return jax.vmap(lambda xy: c.sky_to_slicer(xy, nm))(positions_arcsec)
-
-        def reach(nm):
-            at, speed = jax.jvp(source, (nm,), (jnp.ones_like(nm),))
-            return abs(at - nm * speed).max(0)
-
-        radius = (abs(centers) + size / 2).max(0) + jax.vmap(reach)(
-            jnp.linspace(b.low_nm, b.high_nm, 65)
-        ).max(0)
+        radius = self.camera.pupil_extent_arcsec(positions_arcsec)
         x, y = optics.pupil_axes_m()
         # Maximize over both signs of each angular coordinate. The
         # illuminated pupil can have a hole or be asymmetric.
@@ -173,37 +145,19 @@ class NIRSpec(eqx.Module):
     ):
         """Return expected electrons on NRS1 and NRS2 and the shared optical budget.
 
-        Build the pupil with this instrument's telescope method.
-        Each point's flux times spectral_weights gives electrons per bin
-        before the slicer. Include area, efficiency, duration and bin width
-        once. Supply a BandRule for continuous spectra or lines=True with
-        discrete wavelengths in nm. Background and pixel status belong
-        to the detector. A response replaces propagation for fixed optics.
-        With steps, add its directional derivatives and report the largest
-        estimated second-order correction in units of photon noise (one
-        electron floor). Mixed second derivatives are omitted.
+        Use telescope() for the oriented pupil. Flux times spectral_weights
+        includes area, efficiency, duration and bin width once. Supply a
+        continuum BandRule or wavelengths in nm with lines=True. With a
+        response, steps multiply the stored directions in order.
         """
-        positions, counts = self._inputs(optics, sources, pointing_arcsec)
-        if response is not None:
-            if plan is None:
-                plan = response.plan
-            bins, counts, plan = self.camera._spectrum(rule, counts, lines, 0, plan)
-            if plan != response.plan or HostTable(bins) != response.bins_nm:
-                raise ValueError("stale response for wavelength grid or plan")
-            same = eqx.tree_equal(response.reference, (self, optics[1], positions))
-            counts = refuse_if(jnp.logical_not(same), counts, "stale optical response")
-            return _reuse(self.camera, response, counts, steps)
-        if steps is not None:
-            raise ValueError("trial steps require a response")
-        fields = eqx.Partial(_incident, self.camera, optics[1], positions)
-        delay = self.pupil_delay_nm(optics[1], positions)
-        frames, budget = self.camera.band_image(
-            fields, rule, counts, lines=lines, pupil_delay_nm=delay, plan=plan
+        fit, counts = self._fit(optics, sources, pointing_arcsec, response)
+        frames, budget = fit.image(
+            rule, counts, lines=lines, plan=plan, response=response, steps=steps
         )
-        return dict(zip(("NRS1", "NRS2"), frames, strict=True)), budget
+        return _chips(frames), budget
 
-    def _inputs(self, optics, sources, pointing_arcsec):
-        angle, _ = optics
+    def _fit(self, optics, sources, pointing_arcsec, response=None):
+        angle, ota = optics
         if not sources or any(s.spectral_weights is None for s in sources):
             raise ValueError("supply the expected electrons in every spectral bin")
         positions = jnp.stack([s.position_arcsec for s in sources]) - jnp.asarray(
@@ -215,13 +169,12 @@ class NIRSpec(eqx.Module):
             counts,
             "reorient telescope after sky calibration change",
         )
-        return positions, as_float64(counts)
-
-    def _fit(self, optics, sources, rule, pointing_arcsec, lines, plan):
-        positions, counts = self._inputs(optics, sources, pointing_arcsec)
-        ota = optics[1]
-        delay = self.pupil_delay_nm(ota, positions)
-        bins, counts, plan = self.camera._spectrum(rule, counts, lines, delay, plan)
+        # The fit checks all three inputs to the delay before reusing patches.
+        delay = (
+            self.pupil_delay_nm(ota, positions)
+            if response is None
+            else response.reference.pupil_delay_nm
+        )
         modes = None if ota.modes is None else ota.modes.coeffs
         params = (
             jnp.zeros(2),
@@ -229,7 +182,8 @@ class NIRSpec(eqx.Module):
             self.camera.geometry.wheel_rad,
             self.camera.relay.slice_piston_nm,
         )
-        return positions, counts, bins, plan, params, delay
+        build = eqx.Partial(_build, self.camera, ota)
+        return cc.SlicerFit(build, params, positions, delay), counts
 
     def response(
         self,
@@ -251,53 +205,9 @@ class NIRSpec(eqx.Module):
         and reflected pistons (nm). max_bytes limits the stored arrays,
         excluding temporary work. Only patches may use float32 storage.
         """
-        positions, counts, bins, plan, params, delay = self._fit(
-            optics, sources, rule, pointing_arcsec, lines, plan
-        )
-        if storage not in ("float32", "float64"):
-            raise ValueError("store patches in float32 or float64")
-        s = self.camera.sampling
-        n = len(self.camera.geometry.apertures_m)
-        factor = counts.shape[1] * (1 + 2 * len(directions))
-        start = size = 0
-        for which, stop, _ in plan:
-            patch = n * (8 + np.prod(s.box) * np.dtype(storage).itemsize)
-            size += (stop - start) * (40 + len(which) * patch)
-            start = stop
-        admit(int(size * factor), max_bytes, "spectral response")
-        sections = []
-        for which, ix, stencil in _plans(self.camera, bins, plan, delay):
-            for xy in positions:
-                build = eqx.Partial(_build, self.camera, optics[1], xy)
-
-                def tables(p, build=build, which=which, ix=ix, stencil=stencil):
-                    model, fields = build(p)
-                    return _integrate(
-                        model, which, fields, counts[ix, :1], *stencil, store=True
-                    )
-
-                derivatives = []
-                for direction in directions:
-                    d = jax.tree.map(as_float64, direction)
-
-                    def first(p, d=d, tables=tables):
-                        return jax.jvp(tables, (p,), (d,))
-
-                    (base, slope), (_, curvature) = jax.jvp(first, (params,), (d,))
-                    derivatives.extend((slope, curvature))
-                if not directions:
-                    base = tables(params)
-                parts = []
-                for frames, book in (base, *derivatives):
-                    patches = tuple(
-                        _Patches(start, canonical(value, precision=storage))
-                        for (start, _), (_, value) in zip(base[0], frames, strict=True)
-                    )
-                    parts.append((patches, book))
-                sections.append(tuple(parts))
-        return SlicerResponse(
-            (self, optics[1], positions), HostTable(bins), plan, tuple(sections)
-        )
+        fit, counts = self._fit(optics, sources, pointing_arcsec)
+        options = dict(directions=directions, storage=storage, max_bytes=max_bytes)
+        return fit.response(rule, counts, lines=lines, plan=plan, **options)
 
     def value_and_grad(
         self,
@@ -316,44 +226,18 @@ class NIRSpec(eqx.Module):
         nm, wheel radians, reflected piston nm and incident electrons
         (bins, sources). Use None for the mode slope without modes.
         """
-        positions, counts, bins, plan, params, delay = self._fit(
-            optics, sources, rule, pointing_arcsec, lines, plan
+        fit, counts = self._fit(optics, sources, pointing_arcsec)
+        (value, frames, budget), (slopes, spectrum) = fit.value_and_grad(
+            lambda frames: loss(_chips(frames)), rule, counts, lines=lines, plan=plan
         )
-        fields = eqx.Partial(_incident, self.camera, optics[1], positions)
-        plans = tuple(_plans(self.camera, bins, plan, delay))
-        signed, sums = self.camera._signed(fields, counts, plans)
-
-        def objective(frames):
-            finished, budget = _finish(
-                frames, counts.sum(), sums, self.camera.sampling.power_tolerance
-            )
-            images = dict(zip(("NRS1", "NRS2"), finished, strict=True))
-            return loss(images), (images, budget)
-
-        (value, (images, budget)), adj = jax.value_and_grad(objective, has_aux=True)(
-            signed
-        )
-        total = jax.tree.map(jnp.zeros_like, params)
-        spectrum = jnp.zeros_like(counts)
-        for which, ix, stencil in plans:
-            for j, xy in enumerate(positions):
-                build = eqx.Partial(_build, self.camera, optics[1], xy)
-                update, wheel, flux = _pullback(
-                    build,
-                    params,
-                    which,
-                    counts[ix, j : j + 1],
-                    stencil,
-                    tuple(adj[i] for i in which),
-                )
-                dp, dm, dw, dz = update
-                total = jax.tree.map(jnp.add, total, (dp, dm, dw + wheel, dz))
-                spectrum = spectrum.at[ix, j : j + 1].set(flux)
-        return (value, images, budget), (*total, spectrum)
+        return (value, _chips(frames), budget), (*slopes, spectrum)
 
 
-def _build(camera, optics, xy, params):
-    """Vary one source's optics at fixed wavelengths and chip assignments."""
+def _chips(frames):
+    return dict(zip(("NRS1", "NRS2"), frames, strict=True))
+
+
+def _build(camera, optics, params):
     shift, modes, wheel, pistons = params
     model = eqx.tree_at(
         lambda m: (m.geometry.wheel_rad, m.relay.slice_piston_nm),
@@ -362,83 +246,9 @@ def _build(camera, optics, xy, params):
     )
     if modes is not None:
         optics = eqx.tree_at(lambda o: o.modes.coeffs, optics, modes)
-    return model, eqx.Partial(_incident, model, optics, (xy - shift)[None])
+    return model, eqx.Partial(_incident, model, optics, shift)
 
 
-def _reuse(camera, response, counts, steps):
-    """Accumulate signed patches before applying the single exposure clip."""
-    chips = camera.geometry.chips
-    frames = [jnp.zeros(c.shape) for c in chips]
-    totals = jnp.zeros(7)
-    terms = (len(response.sections[0]) - 1) // 2
-    if steps is not None:
-        steps = as_float64(steps)
-        if steps.shape != (terms,) or not terms:
-            raise ValueError("give a coefficient per response direction")
-        errors = [jnp.zeros_like(a) for a in frames]
-    start = part = 0
-    for which, stop, _ in response.plan:
-        for j in range(counts.shape[1]):
-            flux = counts[start:stop, j : j + 1]
-            series = response.sections[part]
-            part += 1
-            for k, (patches, book) in enumerate(series):
-                if k and steps is None:
-                    break
-                scale = 1 if not k else steps[(k - 1) // 2]
-                curvature = k > 0 and k % 2 == 0
-                if not curvature:
-                    totals = totals.at[:5].add(
-                        scale * jnp.einsum("bs,bsj->j", flux, book)
-                    )
-                for i, patch in zip(which, patches, strict=True):
-                    image, window, beside = _apply(patch, flux, chips[i].shape)
-                    if curvature:
-                        errors[i] += 0.5 * scale**2 * abs(image)
-                    else:
-                        frames[i] += scale * image
-                        totals = totals.at[5:].add(scale * jnp.stack([window, beside]))
-        start = stop
-    frames, budget = _finish(
-        tuple(frames), counts.sum(), totals, camera.sampling.power_tolerance
-    )
-    if steps is not None:
-        budget["trial_sigma"] = jnp.stack(
-            [
-                (e / jnp.sqrt(jnp.maximum(a, 1))).max()
-                for e, a in zip(errors, frames, strict=True)
-            ]
-        ).max()
-    return dict(zip(("NRS1", "NRS2"), frames, strict=True)), budget
-
-
-def _incident(camera, optics, positions, nm):
-    """Measure the finite-grid loss from a separate pupil propagation."""
-    grid = camera.cells()
-    wide = PixelGrid.regular(
-        tuple(n + 2 for n in grid.shape),
-        grid.step,
-        "arcsec",
-        center=(grid.center_x + 1, grid.center_y + 1),
-    )
-
-    def point(position):
-        xy = camera.sky_to_slicer(position, nm)
-        light = optics.focal_field(xy, None, nm, grid)
-        pupil, focus, _ = optics._exit_field(
-            optics.path, optics._incident()[0], xy, nm, wide, optics._opd_nm(), None
-        )
-        reference = focus.evaluate(pupil, nm).data[1:-1, 1:-1]
-        return light, pupil.energy() - (abs(reference) ** 2).sum() * grid.pixel_area
-
-    fields, tail = eqx.filter_vmap(point)(positions)
-    if fields.data.shape[1] != 1:
-        raise ValueError("supply a scalar telescope path per point")
-    field = FocalField(
-        fields.data[:, 0],
-        fields.weights[:, 0],
-        jnp.bitwise_or.reduce(fields.status, 0),
-        grid,
-        fields.cutoff,
-    )
-    return field, tail
+def _incident(camera, optics, shift_arcsec, position_arcsec, nm):
+    xy = camera.sky_to_slicer(position_arcsec - shift_arcsec, nm)
+    return optics.slicer_field(xy, nm, camera.cells())

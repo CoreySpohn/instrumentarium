@@ -192,6 +192,14 @@ in a hundred million of the incident charge is refused.
 
 ## Fitting the detector images
 
+`NIRSpec` supplies the pupil orientation, source positions and fit
+coordinates to `coronachrome.SlicerFit`. At each color it calls
+`LiveOptics.slicer_field` for the wave and the light beyond the grid.
+The fit integrates all sources before applying the loss. It differentiates
+both the field and its projection onto the moving pixel windows. For a
+different instrument, see the coronachrome tutorial *Fit an image slicer*.
+The methods below name the two frames `NRS1` and `NRS2`.
+
 Use a fixed spectral grid and a fixed plan for one optimization. Allow
 for the largest pupil delay over the intended offsets and path range.
 The plan check still runs at each new optical state. An error about
@@ -257,11 +265,12 @@ def spectral_loss(e):
 value, gradient = jax.value_and_grad(spectral_loss)(counts)
 ```
 
-The response stores signed patches per incident electron after pixel
-integration. A new spectrum weights those patches, accumulates the
-light on both chips and checks the same losses as a fresh propagation.
+The returned `coronachrome.SlicerResponse` stores signed patches per
+incident electron after pixel integration. A new spectrum weights those
+patches, accumulates the light on both chips and checks the same losses
+as a fresh propagation.
 The instrument, aligned optics, relative positions in source order,
-wavelengths and plan must agree. A changed pointing with fixed sources
+spectral rule and plan must agree. A changed pointing with fixed sources
 therefore requires a new response. Keep the response immutable and pass
 the current model and sources on each call.
 
@@ -291,7 +300,8 @@ trial, diagnostics = instrument.expose(
 print(diagnostics["trial_sigma"])
 ```
 
-Use the base optics and base pointing here. Each coefficient multiplies
+Use the base optics and base pointing here. The order of
+`local.directions` fixes the order of the coefficients. Each coefficient multiplies
 a direction. You can change the spectra at the same time. Each direction
 adds two sets of patches, the first and second directional derivatives.
 The trial uses the first derivative. The reported `trial_sigma` sums the

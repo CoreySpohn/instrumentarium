@@ -18,7 +18,7 @@ import pytest
 from hwoutils.testing import ulps
 from physicaloptix import PointSource
 
-from instrumentarium.nirspec import NIRSpec, _incident
+from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files
 
 
@@ -76,7 +76,7 @@ def test_public_rays(instrument):
 
     # A three percent field error was once mistaken for finite coverage.
     def dim(nm):
-        field, tail = _incident(c, ota, jnp.asarray([sky]), nm)
+        field, tail = ota.slicer_field(c.sky_to_slicer(sky, nm), nm, c.cells())
         return eqx.tree_at(lambda f: f.data, field, field.data * 0.97), tail
 
     with pytest.raises(eqx.EquinoxRuntimeError, match="unit power"):
@@ -139,17 +139,29 @@ def test_spectral_response(instrument):
     moved = eqx.tree_at(
         lambda m: m.camera.relay.slice_piston_nm, instrument, jnp.ones(30)
     )
-    for model, shift, bins in [
-        (instrument, (0.001, 0.0), nm),
-        (moved, (0.0, 0.0), nm),
-        (instrument, (0.0, 0.0), nm + 0.01),
+    angle, ota = optics
+    dim = eqx.tree_at(lambda o: o.entrance.data, ota, 0.99 * ota.entrance.data)
+    for model, telescope, shift, bins in [
+        (instrument, optics, (0.001, 0.0), nm),
+        (moved, optics, (0.0, 0.0), nm),
+        (instrument, optics, (0.0, 0.0), nm + 0.01),
+        (instrument, (angle, dim), (0.0, 0.0), nm),
     ]:
         with pytest.raises(ValueError, match="stale"):
             model.expose(
-                optics,
+                telescope,
                 source(flux),
                 bins,
                 lines=True,
                 response=response,
                 pointing_arcsec=shift,
             )
+    with pytest.raises(ValueError, match="stale"):
+        instrument.expose(
+            optics,
+            source(flux),
+            nm,
+            lines=True,
+            response=response,
+            plan=(((0,), len(nm), 6),),
+        )
