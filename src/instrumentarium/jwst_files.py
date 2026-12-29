@@ -68,7 +68,11 @@ _METERS_PER = {"m": 1.0, "meter": 1.0, "um": um2m, "micron": um2m, "nm": nm2m}
 
 # Mean focus of the telescope over the field of each camera, which was set at its best
 # focus (STPSF 2.1.0, ``OTE_Linear_Model_WSS``). In the sign of the field tables.
-_FOCUS_NM = {"nircam": -11.399957391866572, "niriss": -31.412664805859624}
+_FOCUS_NM = {
+    "nircam": -11.399957391866572,
+    "niriss": -31.412664805859624,
+    "nirspec": -31.469227175636576,
+}
 _PUPIL_SCALE_RTOL = 1e-10  # tol: algorithm, rounding in PUPLSCAL times NAXIS1
 
 
@@ -210,9 +214,8 @@ def read_wss_wavefront(
             point, the target phase map that STPSF ships, in the unit of its
             ``BUNIT``. There is one for each sensing point, and it has to name its own
             in ``APERNAME``.
-        field_table: The HDU list of ``field_dep_table_nircam.fits`` of STPSF, the
-            dependence of the telescope on the field point. For NIRISS that of
-            ``field_dep_table_niriss.fits``.
+        field_table: STPSF field dependence table of the science instrument
+            (NIRCam, NIRISS or NIRSpec). A single unlabeled table means NIRCam.
         v2v3_arcsec: Field point of the observation: V2Ref and V3Ref of its aperture
             in the SIAF.
         n_pupil: Side of the pupil grid of the camera's inputs.
@@ -244,6 +247,11 @@ def read_wss_wavefront(
         )
     if seen_at != aperture:
         raise ValueError(f"the camera's error is that at {seen_at}, not at {aperture}")
+    between = sensing_field_table is not None
+    sensing = sensing_field_table if between else field_table
+    default = "" if between else "nircam"
+    if sensing[0].header.get("INSTR", default).lower() != "nircam":
+        raise ValueError("NIRCam senses the wavefront. Supply its sensing_field_table.")
     unit = camera_at_sensing[0].header.get("BUNIT")
     if unit not in _METERS_PER:
         raise ValueError(f"the map of the camera's error has the unit {unit!r}")
@@ -263,10 +271,6 @@ def read_wss_wavefront(
     camera = (
         _sample(camera, x, _camera_middle(len(camera), aperture)) * _METERS_PER[unit]
     )
-    between = sensing_field_table is not None
-    sensing = sensing_field_table if between else field_table
-    if between and sensing[0].header["INSTR"].lower() != "nircam":
-        raise ValueError("NIRCam senses the wavefront, so its table is needed for that")
     field = _field_term_m(
         field_table, v2v3_arcsec, xx, yy, refocus=between
     ) - _field_term_m(sensing, _SENSING_V2V3[aperture], xx, yy, refocus=between)

@@ -175,10 +175,14 @@ def test_the_files_of_the_telescope():
     np.testing.assert_allclose(read_pupil(file), 0.5)
 
 
-def test_a_wavefront_moves_from_nircam_to_niriss():
+@pytest.mark.parametrize(
+    ("instrument", "focus_nm"),
+    [("NIRISS", -31.412664805859624), ("NIRSpec", -31.469227175636576)],
+)
+def test_wavefront_transfer_from_nircam(instrument, focus_nm):
     """Fails if a camera is given the focus of the other one, or the wrong table."""
     sensing, science = _field_table((0.0, 0.0)), _field_table((0.0, 0.0))
-    sensing[0].header["INSTR"], science[0].header["INSTR"] = "nircam", "niriss"
+    sensing[0].header["INSTR"], science[0].header["INSTR"] = "nircam", instrument
     science[2].data.field(3)[0] = 7.0
     n = 32
 
@@ -194,10 +198,12 @@ def test_a_wavefront_moves_from_nircam_to_niriss():
         ).opd_nm
 
     focus = np.sqrt(3.0) * (4 / n**2 - 1.0)
-    expected = -1000.0 - (7.0 + 31.412664805859624 - 11.399957391866572) * focus
+    expected = -1000.0 - (7.0 - focus_nm - 11.399957391866572) * focus
     assert read(sensing)[n // 2, n // 2] == pytest.approx(expected)
     with pytest.raises(ValueError, match="NIRCam senses"):
         read(science)
+    with pytest.raises(ValueError, match="NIRCam senses"):
+        read(None)
 
 
 def test_a_ramp_has_the_noise_of_its_reads_and_the_dark_of_its_time():

@@ -25,6 +25,14 @@ the entrance pupil moves the image in the same direction as the
 source. The pupil follows the slit direction. The sky projection
 also includes the small shear between the two rectified axes.
 
+To use a measured mirror map, follow the [NIRISS example](niriss.md)
+with `field_dep_table_nirspec.fits` as `field_table` and the IFU
+reference in `v2v3_arcsec`. Keep the NIRCam `sensing_field_table`.
+The reader subtracts each instrument's mean field focus in the
+[STPSF convention](https://stpsf.readthedocs.io/en/latest/_modules/stpsf/opds.html)
+(-31.469 nm for NIRSpec and -11.400 nm for NIRCam). Pass
+`wavefront.opd_nm` to `instrument.telescope` on the same pupil grid.
+
 The slit plane uses the collimated beam direction, measured in
 sky-equivalent arcsec. Subtract the mean incident tangent and divide
 by the mean change in tangent per rectified arcsec on each axis.
