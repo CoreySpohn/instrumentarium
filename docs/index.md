@@ -42,6 +42,7 @@ inputs = NIRCamInputs(
     pupil_amplitude=jnp.asarray(radius <= 0.5, dtype=float),
     pupil_diameter_m=6.5,
     v3_idl_y_angle_deg=0.0,  # aligned axes for this synthetic pupil
+    # A synthetic mask. A real one takes its sigma from the analytic record of a bundle.
     focal_mask=BandLimitedRoundMask(sigma_per_arcsec=11.7),
     lyot_amplitude=jnp.asarray(radius <= 0.42, dtype=float),
 )
@@ -79,8 +80,8 @@ stages = roman.propagate(825.0, 0.0, 0.0, output_dim=33)
 print(sorted(stages))
 ```
 
-A camera of optixstuff reads the NIRCam optic directly, as described on the
-[instruments](instruments.md) page.
+An `Instrument` of `coronagraphoto.observatory` takes the NIRCam optic as it is, with a
+band rule and a gain, as on the [instruments](instruments.md) page.
 
 ```{toctree}
 :maxdepth: 1

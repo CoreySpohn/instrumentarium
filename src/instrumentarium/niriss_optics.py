@@ -309,7 +309,8 @@ def niriss_optics(
 ) -> LiveOptics:
     """Build the optic of NIRISS over one band.
 
-    The stages of its path, each there if ``inputs`` has it:
+    The stages of its path. A stage is there if ``inputs`` has its array.
+    ``inversion`` is always there, and ``si_modes`` unless ``n_si_modes`` is 3 or less:
 
     ===============  =========================================================
     ``ote_opd``      the telescope's path
@@ -341,7 +342,8 @@ def niriss_optics(
         n_si_modes: The same for the camera.
         si_prefix: Start of the names of the camera's modes.
         point_star_arcsec: Largest star that is drawn as one point, by its diameter in
-            arcsec, and not as a disk. None for the disk of every star.
+            arcsec, and not as a disk. A larger one is refused. None for the disk of
+            every star.
         mirror: Outline of the mirror in place of ``inputs.pupil_amplitude``, as
             :func:`~instrumentarium.mirror_outline` gives it.
 

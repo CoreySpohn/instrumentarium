@@ -492,9 +492,9 @@ class RomanCompact(eqx.Module):
 
         Returns:
             Dict of stage arrays in prescription units and orientation: ``entrance``,
-            ``dm1``, ``dm2``, ``back_to_dm1``, ``pupil_mask`` (shaped pupil only),
-            ``fpm`` (field at the mask plane before the mask), ``fpm_exit``,
-            ``lyot``, ``image``.
+            ``dm1``, ``dm2``, ``back_to_dm1``, ``pupil_mask`` (when a pupil mask is
+            given), ``fpm`` (when a focal mask is given: the field at the mask plane
+            before the mask), ``fpm_exit``, ``lyot``, ``image``.
         """
         if output_dim % 2 == 0:
             raise ValueError(

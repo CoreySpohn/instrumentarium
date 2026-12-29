@@ -5,8 +5,8 @@ runs everywhere: closed-form statements of the prescription's transforms,
 property tests of the DM map and voltage conversion, working-precision closure
 of the public propagation paths, and the construction-time rules of the
 containers. The benchmark compares the NIRCam camera with STPSF references
-and needs external data. The propagation core they share is validated in
-physicaloptix.
+and needs external data. There is no such benchmark for NIRISS. The
+propagation core the cameras share is validated in physicaloptix.
 
 ## The NIRCam benchmark
 
@@ -47,8 +47,8 @@ As built, the camera differs from STPSF by up to 0.2 percent of the total and 0.
 percent of the peak of the leaked light, against 0.02 percent with the raster as the
 stop: the difference is that of the outline drawn from the stop raster.
 
-The bounds come from refinement studies and are not frozen; a band case with the
-OTE and SI wavefront errors is reserved and never compared here.
+The bounds come from refinement studies and are not frozen. No band case with the
+OTE and SI wavefront errors is compared.
 
 Environment variables:
 
@@ -63,15 +63,13 @@ executed and lists them, so a green run that compared nothing is visible.
 **Scope of the gate:** `INSTRUMENTARIUM_REQUIRE_REFERENCES` is implemented in
 `tests/conftest.py` and governs only tests collected under `tests/benchmark/`.
 
-## What is not yet validated
-
-Honesty about the boundary:
+## Limits of the validation
 
 - The NIRCam benchmark is a cross-code comparison of ideal optical products,
   not a comparison with measured JWST images: detector effects, the
   field-dependent OTE term and the measured wavefront are outside it.
-- The [Roman compact train](instruments.md) and its DM model are anchored
-  only at Tier A (`tests/test_roman.py`): NumPy statements of the
+- The [Roman compact train](instruments.md) and its DM model are checked in
+  this suite only by data-free tests (`tests/test_roman.py`): NumPy statements of the
   prescription's transforms, and property tests of the DM map and voltage
   conversion. Their comparison with PROPER and the compact prescription runs
   outside this suite.

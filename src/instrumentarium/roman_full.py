@@ -259,9 +259,10 @@ def detector_image(field, *, dx_m, lam_m, defocus_c, output_dim, mag=None):
     """Detector-frame image field from the last-plane field.
 
     Applies the prescription's phase term for a pupil not at the lens front focus
-    (``defocus_c`` in inverse meters), the CGI orientation (left-right flip, three
-    quarter turns, a one-pixel roll), and either a crop to ``output_dim`` or a
-    damped-sinc zoom by ``mag`` that conserves amplitude.
+    (``defocus_c`` in inverse meters), a constant factor exp(-0.1 i), the CGI
+    orientation (left-right flip, three quarter turns, a one-pixel roll), and
+    either a crop to ``output_dim`` (``mag=None``) or a damped-sinc zoom by ``mag``
+    that conserves amplitude.
 
     Args:
         field: Centered field at the last plane.

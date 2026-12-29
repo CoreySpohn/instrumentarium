@@ -58,11 +58,21 @@ charge = detector.gather(light).data[0] * (10000 * plan.live_time_s)
 electrons, variance = detector.read_out(charge, plan), detector.variance(charge, plan)
 ```
 
+`FramePlan` takes the time of one frame in seconds and the number of frames. A frame of
+this detector is one ramp, which lasts `read_time_s` times `frames_per_ramp`. Its reading
+is the slope of the ramp times the time from the middle of the first group to that of the
+last, in electrons.
+
+The stamp is the 21 by 21 pixels around the star. The star stands at `NIS_AMI1.crpix`,
+(46, 41) as (column, row) from one, in SUB80, the read window of `NIS_AMI1`. A stamp has
+to lie on pixels with light. The first four rows of SUB80 are reference pixels, and a
+stamp that reaches them is refused.
+
 The spectrum of the star times `response` gives the weight of each wavelength. The table
 of a filter holds the telescope, the camera and the detector, and not the mask in the
 wheel. That share is `optic.passed_share(optic.path.stage("pupil_wheel").placement)`.
-A camera of optixstuff applies it by itself, because the image is normalized to the light
-on the mirror.
+The image already holds that share, because it is normalized to the light on the mirror.
+Do not multiply the image by it again.
 
 ## The wheel
 
@@ -93,6 +103,14 @@ wavefront = read_wss_wavefront(
     pixel_m=6.603464 / 1024,
 )
 ```
+
+`wss_path` is the wavefront file of MAST nearest to the date, such as
+`R<date>-NRCA3_FP1-<n>.fits`.
+`target_phase_path` is the target phase map that STPSF ships for the sensing point that
+this file names in `APERNAME`. The maps cover a square of 6.603464 m, the circle around
+the primary mirror, on 1024 samples, as the pupil of `read_niriss_inputs` does. The
+wavefront goes into the optic as `read_niriss_inputs(..., ote_opd_nm=wavefront.opd_nm)`,
+in place of `telescope` above.
 
 Each camera is taken as set at the mean focus of its own field. How well that is true is
 not known from these files, so leave the focus free (`ote_z4`).

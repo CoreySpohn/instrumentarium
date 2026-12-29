@@ -1,4 +1,4 @@
-"""Wavefront-prior content of the JWST NIRCam coronagraph fits.
+"""Wavefront priors for fits of JWST NIRCam coronagraph images.
 
 The telescope (OTE) prior is centered on the measured Wavefront Sensing Subsystem (WSS)
 map of the observation epoch, moved to the field point of the observation by
@@ -6,7 +6,7 @@ map of the observation epoch, moved to the field point of the observation by
 
 - ``AlignmentTerm``: the calibration error between the WSS map and the coronagraph, low
   order, in the telescope plane before the mask. Independent Gaussian leaves on Zernike
-  Noll 4 to 11, mean zero. The adopted width is 5 nm rms per mode.
+  Noll 4 to 11, mean zero. The width is 5 nm rms per mode by default.
 - ``SiModePrior`` and ``build_si_mode_prior`` define the science-instrument (SI)
   calibration prior. Leaves on Zernike Noll 4 to 21 over the exit-pupil disk have
   sd ``max(spread over STPSF's field points, floor)``, and a stiff per-pixel remainder.
@@ -34,7 +34,7 @@ from physicaloptix.elements.modes import zernike_basis
 from instrumentarium.jwst_files import _stpsf_disk_diameter
 
 ALIGNMENT_NOLL = tuple(range(4, 12))
-# Adopted alignment width in nm rms per mode.
+# Default alignment width in nm rms per mode.
 ALIGNMENT_SIGMA_NM = 5.0
 # Alignment width in nm rms per mode for the wide arm.
 ALIGNMENT_SIGMA_WIDE_NM = 10.0

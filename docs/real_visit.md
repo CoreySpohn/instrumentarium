@@ -41,7 +41,7 @@ wavefront = nircam.read_wss_wavefront(
     fits.open(wss_path),
     camera_at_sensing=fits.open(target_phase_path),
     field_table=fits.open(field_table_path),
-    v2v3_arcsec=(107.370063, -405.069029),
+    v2v3_arcsec=(107.370063, -405.069029),  # V2Ref, V3Ref of NRCA5_MASK335R, SIAF
     n_pupil=side,
     pixel_m=inputs.pupil_diameter_m / side,
 )
@@ -67,8 +67,9 @@ optic = nircam_optics(
     inputs,
     band,
     detector.grid.basis,
+    si_map=si_map,  # or None if the bundle's WAVELEN lies in the band
     response=response,
-    si_tilt_reference_nm=None,  # or the wavelength of the wedge of the bundle
+    si_tilt_reference_nm=None,  # for maps without the tilt; 3350.0 for maps of STPSF
 )
 # Unknowns of the pupil amplitude, without unit, on the grid of the entrance pupil.
 optic = eqx.tree_at(
@@ -82,7 +83,7 @@ rule = BandRule.from_band(band, order=3)
 drawn = optic.path.stage("lyot_stop").placement
 gain = nircam_zero_point(calibration, detector, response, stop_at_calibration=drawn)
 observatory = Observatory(
-    Telescope(25.4),
+    Telescope(25.4),  # collecting area of JWST, in m^2
     {"array": detector},
     {
         "F444W": Instrument(
@@ -142,8 +143,16 @@ scored, _ = visit.law(sky, observatory, exposures, state).given(frames)
 
 What the caller still has to say, because no public file says it:
 
+- `paths`, `bundle`, `wss_path`, `target_phase_path`, `field_table_path`: the paths of
+  the files named at the top.
+- `tables`, `band`: the three throughput tables, as a mapping from a name to
+  (wavelengths in nm, throughput), as `nircam_response` takes them, and the edges of the
+  filter as an `optixstuff.spectral.Band`.
 - `flat`, `origin_yx`: the flat field reference file of the header and where the window of
   80 pixels lies in the subarray.
+- `si_map`: the path of the instrument at wavelengths that span the band, as
+  `(wavelengths_nm, maps_nm)`. It can be None when the `WAVELEN` of the bundle's
+  instrument path lies in the band. Otherwise `nircam_optics` refuses the bundle.
 - `source_mask`: pixels with a source, left out of the read noise.
 - `sky_e_per_s`: the light that the scene `sky` has in an empty pixel, zodiacal light and
   thermal background together. The read noise is what the variance of the frames leaves
@@ -154,6 +163,11 @@ What the caller still has to say, because no public file says it:
 - The scene `sky`, and the widths `amplitude_sd` and `stop_sd_m` with the other
   unknowns: pointing, pose, wavefront modes and the flux of the star. Modes of single
   segments are named modes like any other, with maps of the caller.
+- Widths of the wavefront modes, in nm. The package has priors for them: `AlignmentTerm`
+  for the error of the wavefront map on the telescope modes (Noll 4 to 11, 5 nm rms each
+  by default), `build_si_mode_prior` for the instrument path (from STPSF's
+  `si_zernikes_coron_wfe.fits`), and `LagModelRecord` for the drift of the telescope from
+  the nearest map. Their mean is the map of the date, `WssWavefrontPrior`.
 - Start values of the stop, if it is known not to sit where the prescription has it, go in
   with `eqx.tree_at` on `optic.path.stage("lyot_stop").placement`.
 

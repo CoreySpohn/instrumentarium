@@ -10,10 +10,11 @@ match the Roman preflight PROPER prescription.
 ## The NIRCam camera
 
 {func}`~instrumentarium.nircam_optics.nircam_optics` takes a
-{class}`~instrumentarium.NIRCamInputs` (the prescription arrays and aperture angle),
-the band, and the pixel axes of the detector, and returns the optic of the channel
+{class}`~instrumentarium.NIRCamInputs` (the prescription arrays and the aperture angle
+`v3_idl_y_angle_deg`, which "Frames and the y inversion" below explains), the band, and
+the pixel axes of the detector, and returns the optic of the channel
 ({ref}`nircam-live-optic`). The stages of its path, each there if the inputs or
-`si_map` have its array:
+`si_map` have its array, with the exceptions below the table:
 
 | Stage | Plane | What it applies |
 |-------|-------|-----------------|
@@ -25,8 +26,10 @@ the band, and the pixel axes of the detector, and returns the optic of the chann
 | `si_opd` | pupil | instrument (SI) OPD, after the Lyot stop |
 | `si_modes` | pupil | changes of that OPD, as named modes |
 
-The presence of an array in the inputs is the stage toggle. To drop a stage, build
-the inputs without its array (`dataclasses.replace(inputs, focal_mask=None)`).
+A stage is there when its array is in the inputs, with these exceptions. `inversion` is
+always there. `si_modes` is there unless `n_si_modes` is 3 or less. `lyot_stop` is also
+there when `stop` is given, and `si_opd` when `si_map` is given. To drop an array stage,
+build the inputs without its array (`dataclasses.replace(inputs, focal_mask=None)`).
 
 The OTE OPD acts before the focal mask and the SI wavefront error after the
 Lyot stop. They are separate optics: folding them into one entrance screen
@@ -49,10 +52,12 @@ from optixstuff.spectral import Band
 inputs = NIRCamInputs.from_bundle(
     "path/to/bundle", v3_idl_y_angle_deg=SUB320A335R.v3_idl_y_angle_deg
 )
-square_pixels = ((0.062424185, 0.0), (0.0, 0.062424185))
 # The wavelength of the bundle's instrument path has to lie in the band.
 optic = nircam_optics(
-    inputs, Band(3000.0, 3700.0), square_pixels, si_tilt_reference_nm=None
+    inputs,
+    Band(3000.0, 3700.0),
+    SUB320A335R.pixel_basis_arcsec,  # the published pixel behind the mask 335R
+    si_tilt_reference_nm=None,
 )
 grid = PixelGrid.regular((64, 64), 0.0312, "arcsec")
 images = optic.columns(jnp.array([1.0, 0.5]), None, jnp.array([3350.0]), grid)
@@ -64,7 +69,11 @@ images = optic.columns(jnp.array([1.0, 0.5]), None, jnp.array([3350.0]), grid)
 electrons, with the detector that a camera reads and the noise that a fit needs.
 
 ```python notest
-from instrumentarium import NRCALONG_F444W_MASK335R_HEADER, SUB320A335R
+from instrumentarium import (
+    NRCALONG_F444W_MASK335R_HEADER,
+    SUB320A335R,
+    nircam_dither_offset,
+)
 from instrumentarium.nircam_frames import (
     nircam_detector,
     nircam_pixel_basis,
@@ -93,13 +102,28 @@ exposure, frame = read_nircam_frame(
     target="science star",
     instrument="F444W",
     noise_calibration=read_noise,  # from estimate_read_offsets, or "file"
+    pointing_offset_mas=nircam_dither_offset(header),  # (x, y) of the star, in mas
 )
 grid_noise = exposure.noise(detector, charge_e, exposure.plan)
 ```
 
+`flat` is the flat of the pipeline on the subarray, from the flat field reference file
+that the header names. `read_noise` is the calibration that `estimate_read_offsets`
+measures from dark differences of the files, with the arguments shown on the page
+[A whole visit](real_visit.md).
 `charge_e` is the light at which the photon noise is held, for example that of the last
 fit: electrons per pixel before the coupling, as `detector.gather` returns them. The gain,
-the flat and the dark current are not in the file. The caller gives them.
+the flat and the dark current are not in the file. The caller gives them. A file whose
+XOFFSET or YOFFSET is not zero, a dither, is refused unless `pointing_offset_mas` is given.
+
+A file has to be one of the detector and its subarray, or it is refused. Its SUBARRAY,
+DETECTOR, SUBSTRT1 and SUBSTRT2, where it has them, are those of the subarray. Its
+NFRAMES and GROUPGAP are those of its READPATT, and its TFRAME and TGROUP are those of the
+subarray to 0.1 percent. Its CRPIX1 and CRPIX2 lie within 0.01 pixel of the detector's.
+It has at least two groups and VPARITY -1. A file that was not divided by a flat needs a
+detector with a flat. A measured `noise_calibration` has to be of the same READPATT,
+NGROUPS, subarray and detector, and then FASTAXIS is +1 or -1. Only `SUB320A335R` is
+defined. For another subarray, build a `NIRCamSubarray`.
 
 ### Where the mask is
 
@@ -114,13 +138,14 @@ the pixel of that version, `dataclasses.replace(subarray, mask_crpix=...,
 pixel_basis_arcsec=...)`.
 
 The published geometry has two places for the reference point that do not agree: the
-`XSciRef` and `YSciRef` of an aperture, and its `V2Ref` and `V3Ref` carried back through
-the distortion. They differ by 0.45 pixels in y for the masks 335R and 430R and the wide
-bar, and by 0.7 for 210R. CRPIX is the first. Neither is a measurement of the mask to
+`XSciRef` and `YSciRef` of an aperture, its place in pixels of the science frame, and its
+`V2Ref` and `V3Ref`, its place on the axes V2 and V3 of the telescope in arcsec, carried
+back through the distortion. They differ by 0.45 pixels in y for the masks 335R and 430R
+and the wide bar, and by 0.7 for 210R. CRPIX is the first. Neither is a measurement of the mask to
 better than that, so a fit leaves the place of the star free.
 
 The pipeline writes CRPIX from the
-[science instrument aperture file](https://pysiaf.readthedocs.io/) (the
+[science instrument aperture file](https://pysiaf.readthedocs.io/) (SIAF; the
 [keyword dictionary](https://archive.stsci.edu/jwst/keyword/build9.2/meta_wcsinfo_crpix1.html)
 and `set_telescope_pointing` of the
 [pipeline](https://jwst-pipeline.readthedocs.io/en/latest/_modules/jwst/lib/set_telescope_pointing.html)).
@@ -132,7 +157,7 @@ It is the reference point of the aperture and not a measurement of the exposure.
 | [target acquisition](https://jwst-docs.stsci.edu/jwst-near-infrared-camera/nircam-operations/nircam-target-acquisition/nircam-coronagraphic-target-acquisition), its [commanded offset](https://jwst-docs.stsci.edu/jppom/nircam-templates/nircam-coronagraphic-imaging-template-parameters) and its error of some mas | stays | the star, over the mask | `Pointing.offset_mas` |
 | update of the geometry, or a [measurement of the mask](https://spaceklip.readthedocs.io/en/latest/tutorials/tutorial_NIRCam_reductions.html) that differs from it by some tenths of a pixel | changes in files that are processed again | the mask and all that comes through it | `Pose`, small |
 
-The width of the charge diffusion can be raised by a fit to 1.5 times that of the header.
+The width of the charge diffusion can be raised by a fit to 1.5 times that of the calibration.
 That takes a margin of 4 pixels of light around a window where 3 did.
 
 The long-wavelength bar puts a target at
@@ -147,7 +172,7 @@ A filter moves where the mask appears on the detector, and CRPIX does not hold t
 `nircam_filter_pose` gives the shift as the `pose` of the instrument of that filter:
 
 ```python notest
-from coronagraphoto import Instrument
+from coronagraphoto.observatory import Instrument
 from instrumentarium.nircam_frames import nircam_filter_pose
 
 pose = nircam_filter_pose("F444W", SUB320A335R)
@@ -157,8 +182,9 @@ instrument = Instrument(optic, "long", rule, gain, pose=pose)
 
 A pose moves the finished image, the star, the mask and the sky together. The star keeps
 its place on the mask, so the light that leaks past the mask is the same. The detector is
-that of CRPIX for every filter. For F444W the shift is (0.177, -0.205) pixels in (column,
-row), 17 mas, and for F480M (0.226, -0.899).
+that of CRPIX for every filter. The shifts are from the place in F335M, or in F210M in the
+short channel. For F444W the shift is (0.177, -0.205) pixels in (column, row), 17 mas,
+and for F480M (0.226, -0.899).
 
 The numbers have one source, a table of
 [spaceKLIP](https://github.com/spacetelescope/spaceKLIP), which adds them to the reference
@@ -178,14 +204,18 @@ with `detector.grid.basis`.
 `nircam_pixel_basis` reads the two sides and the angle from the `CD` matrix, or from
 `PC` and `CDELT`, of a file whose distortion was fitted. Before that, in `rateints`, the
 pipeline writes a rotation as `PC` and the scales of the two pixel axes as `CDELT`. Such a
-header gives None, and the detector takes the published matrix. A file or a `basis_arcsec`
-that differs from the published pixel by more than a thousandth in a side is refused.
+header gives None, and the detector takes the published matrix. A `basis_arcsec` that
+differs from the published pixel, or a file that differs from the pixel of the detector,
+is refused if a side differs by more than a thousandth or the cosine of the angle between
+the axes by more than 5e-4 (0.03 degrees).
 
 The rotation of the file has to be the roll that ROLL_REF and V3I_YANG give, to half a
 degree, with east left of north. An image that another tool has turned or mirrored often
 keeps these keywords, and is refused.
 
-The second pixel axis gives ideal y. The first is 0.06 to 0.43 degrees from ideal x.
+The ideal frame of the SIAF is that of an aperture without its distortion, in arcsec
+about its reference point. The second pixel axis gives ideal y. The first is 0.06 to
+0.43 degrees from ideal x.
 The mask follows the instrument axes. The telescope turns relative to them.
 
 The matrix is that of one point. The distortion that is left out moves a source by less
@@ -215,7 +245,7 @@ Each factor enters once, and in one place.
 | counts/s, flat-fielded | counts/s as recorded | flat, or without one the area of a pixel over PIXAR_SR, if the file was divided by a flat | `read_nircam_frame` |
 | counts/s as recorded | electrons/s | gain | `read_nircam_frame` |
 | electrons/s | electrons in the frame | time | `read_nircam_frame` |
-| Jy of a star | electrons/s, all pixels | gain / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_frames.nircam_zero_point` |
+| Jy of a star | electrons/s, all pixels | gain of the detector / (PHOTMJSR 1e6 PIXAR_SR) | `nircam_frames.nircam_zero_point` |
 | Jy of a star | photons/s/m^2/nm | 1 / (h wavelength) | `hwoutils.conversions` |
 
 - The time is that from the reset to the last read, summed over the integrations. So the
@@ -274,7 +304,8 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   names (`sky_e_per_s`), because the model of the fit adds that noise again.
 - **Near pixels of a row share more than far ones.** Slow noise of the amplifier changes
   along a row, so each 16 pixels of a row have one more offset (`offsets.part_rms`),
-  measured from products of pixels 2 to 8 columns apart. It makes a law slower, because
+  measured from products of pixels 2 to 8 columns apart. It makes the law of a fit
+  (`visit.law` of coronagraphoto, see [A whole visit](real_visit.md)) slower, because
   80 by 80 pixels then have 562 offsets in place of 162. Without it the quoted error of a
   planet is 4 to 6 percent too small: its image is wide. To leave it out, replace
   `part_rms` by zero.
@@ -282,7 +313,7 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   header values, the read noise passes the coupling as charge does, and next pixels share
   1.2 percent of it. That was measured on the long-wavelength detector in F444W, with two
   stars, and is set in `NRCALONG_F444W_MASK335R_HEADER`. Anywhere else the read noise is
-  independent from pixel to pixel, until somebody measures it.
+  taken as independent from pixel to pixel, because it was not measured there.
 - **A frame has a level of its own.** Each integration has its own offset of all pixels
   beyond rows and columns, and the calibration carries its width (`level_rms`), measured
   from differences of integrations. The pipeline divides this offset by the flat, like
@@ -294,6 +325,10 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
 - **Flags.** {data}`~instrumentarium.nircam_flags.NIRCAM_UNKNOWN_FLAGS` lists those that make a
   value unknown. The meaning of each is in the
   [documentation of the pipeline](https://jwst-pipeline.readthedocs.io/en/latest/jwst/references_general/references_general.html).
+  Every other flag of an integration that is used marks the pixel `SUSPECT`, except the
+  four that lose groups (`SATURATED`, `JUMP_DET`, `AD_FLOOR`, `CHARGELOSS`). A pixel that
+  lost groups or an integration is marked `GROUPS_LEFT_OUT`, and one without a slope in
+  any integration `REJECTED`.
 
 ## Frames and the y inversion
 
@@ -377,7 +412,9 @@ narrower window is offered.
 
 ## The prescription bundle
 
-`NIRCamInputs.from_bundle(path)` reads a self-describing directory:
+`NIRCamInputs.from_bundle(path)` reads a self-describing directory. The package reads a
+bundle and does not write one. A bundle holds the arrays of an STPSF model of NIRCam,
+written by the user in this layout:
 
 | File | Content |
 |------|---------|
@@ -388,11 +425,15 @@ narrower window is offered.
 | `si_wfe_opd.fits` | SI OPD in meters, exit frame, at header `WAVELEN`; extension `SUPPORT` holds its amplitude support |
 | `focal_mask.fits` | the mask as STPSF sampled it, checked against the analytic record |
 
-Pupil-grid files carry `BUNIT`, `PIXSCALE` in m/pix, `NPIX`, the optical axis
+Every file carries `CONTENT`, `BUNIT`, `PIXUNIT` and `NPIX`. Pupil-grid files
+carry `PIXSCALE` in m/pix (`PIXUNIT = 'm/pix'`), the optical axis
 at `CENTERX = CENTERY = (NPIX - 1) / 2` and `PHASECNV` (the STPSF phasor).
 Every file is checked against its manifest hash before use, and a unit, grid,
 convention or checksum mismatch raises. The full layout is in the
 `from_bundle` docstrings.
+
+Only round masks are read. A focal-mask record whose kind is not `nircamcircular`,
+or that has a rotation, is refused, so there is no optic for a bar mask.
 
 ## Band integration
 
@@ -406,7 +447,9 @@ on the grid of the detector.
 integral of spectrum and curve over all wavelengths, with any number of nodes. So the
 knots of the response need no breaks. A path that bends sharply in wavelength does:
 give the wavelengths of the maps of `si_map` as `breaks_nm` of `BandRule.from_band`
-where they differ by much.
+where they differ by much. A rule is made as `BandRule.from_band(band, order=3)`, as on
+the page [A whole visit](real_visit.md). How it places its nodes, and what `breaks_nm`
+does there, is defined in optixstuff.
 
 ## Detector pixels
 
@@ -417,7 +460,10 @@ rule, and STPSF's `DET_SAMP` rule. Its error falls as `oversample**-2`; no
 further pixel kernel may be applied afterwards. It returns a block sum of
 energies, whereas {func}`physicaloptix.ifs.pixel_integrate` returns the window
 mean of an intensity: on aligned windows the first is `oversample**2` times
-the second.
+the second. The detector of the camera,
+{func}`~instrumentarium.nircam_detector`, does not call it. It is an
+`IntegratingDetector` of chargedup, which also applies charge diffusion and
+inter-pixel coupling.
 
 (nircam-live-optic)=
 ## NIRCam as a live optic
@@ -449,22 +495,41 @@ star = optic.columns(
 )
 ```
 
+`optic.columns` takes, in order: the place of the source in arcsec on the axes of the
+detector, the diameter of a star in arcsec or None for a point, the wavelengths in nm,
+the grid of the image, and, if given, a `Wavefront` of named modes and the `Pose` of the
+detector. A star of up to `point_star_arcsec`, 1 mas by default, is drawn as a point. A
+larger one is refused: build the optic with a larger value, or with None to draw the disk
+of every star. Here `inputs` and
+`detector` are those of the sections above, `response` is that of `nircam_response`, and
+`nodes_nm` are the nodes of a `BandRule`. The package does not make `si_map`. The caller
+gives the path of the instrument as `(wavelengths_nm, maps_nm)`, at wavelengths that span
+the band, in nm on the pupil grid of `inputs` and positive where the light is late.
+
 | What moves by a positive amount | The image | The star on the mask | The same as |
 |---------------------------------|-----------|----------------------|-------------|
 | pointing, `offset_arcsec` | moves with it | moves, and leaks another amount of light | a tilt of the path in front of the mask |
 | detector, `Pose` | moves with it | stays | a tilt of the path behind the mask |
+
+The pointing `offset_arcsec` is the place of the source that the optic takes, in arcsec.
+An exposure holds the pointing in mas, as `Pointing.offset_mas` of optixstuff, which
+`read_nircam_frame` sets from `pointing_offset_mas`.
 
 A path that rises toward +x or +y of the detector moves the image that way. The maps of
 the telescope are in the frame of V2 and V3, which the relay turns over in y. The path of
 the instrument is measured at some wavelengths and linear between them. It is not
 extended beyond them.
 
-The substrate of the coronagraph is a wedge, which tilts the path of the instrument by an
-amount that depends on wavelength. The maps are referred to the mean of the band with the
+The substrate of the coronagraph's Lyot stop is a wedge, which tilts the path of the
+instrument by an amount that depends on wavelength. The maps are referred to the mean of the band with the
 curve of STPSF for the long channel (reference 3350 nm, 2500 to 5000 nm, fitted up to
 4500 nm) or the short one (reference 2100 nm, 1700 to 2300 nm). A mean outside these is
-refused, and an optic without a mask gets no such tilt. `si_tilt_reference_nm` has no default: a table whose
+refused, and an optic without a stop gets no such tilt. The mean is that of `response`,
+which is then required. `si_tilt_reference_nm` has no default: a table whose
 mean tilt was taken out and one that still has it look alike, so the caller says which.
+For the maps of STPSF, and so for those of a bundle, it is 3350 nm in the long channel
+and 2100 nm in the short one: there the wedge leaves no tilt in them. A wrong choice
+moves the image by the tilt of the wedge, and nothing reports it.
 
 The pixel basis needs a positive determinant. On which side of north the detector shows
 east is the parity of the pointing.
@@ -477,23 +542,27 @@ same.
 ## The camera
 
 The pieces of one NIRCam configuration are all built from public files and the
-values of an exposure header. [A whole visit](real_visit.md) puts them together.
+calibration values of one exposure ({class}`~instrumentarium.NIRCamHeader`).
+[A whole visit](real_visit.md) puts them together.
 
 | Piece | Built from |
 |-------|------------|
 | optic | {func}`~instrumentarium.nircam_optics.nircam_optics`: the prescription over a band, with the wavefronts as named modes |
-| stop outline | the level-one-half contour of the shipped Lyot raster ({func}`~instrumentarium.lyot_outline`), a declared reconstruction that reproduces the raster to sub-sample accuracy; its place and the offset of its edge can be free in a fit |
+| stop outline | the level-one-half contour of the Lyot raster of the bundle ({func}`~instrumentarium.lyot_outline`), a declared reconstruction: its edge is within a small fraction of a sample for a graded raster and within half a sample for a binary one; its place and the offset of its edge can be free in a fit |
 | mirror outline | optional: the segments, gaps and struts of a pupil raster as straight edges ({func}`~instrumentarium.mirror_outline`), with an offset each for gaps, struts and rim that a fit can free |
 | wavefront modes | Noll Zernike modes made tilt free under the entrance amplitude (telescope) and under the stop and SI support (instrument) |
-| detector | {func}`~instrumentarium.nircam_detector`: pixel box, charge diffusion, inter-pixel coupling from the header `ALPHA` and `BETA`, gain |
-| zero point | {func}`~instrumentarium.nircam_zero_point`: `PHOTMJSR`, `PIXAR_SR` and the gain of the header, on the infinite aperture |
+| detector | {func}`~instrumentarium.nircam_detector`: pixel box, charge diffusion, inter-pixel coupling from `ALPHA` and `BETA` of the IPC reference file, gain |
+| zero point | {func}`~instrumentarium.nircam_zero_point`: `PHOTMJSR` and `PIXAR_SR` of the calibration and the gain of the detector, on the infinite aperture. With a flat, that gain is the calibration gain times the mean of the flat, over the area of a pixel divided by `PIXAR_SR` |
 | frames | {func}`~instrumentarium.read_nircam_frame`: a slope image in electrons, with its noise |
 
-The charge-diffusion width, read noise and dark current are fields of
+The charge-diffusion width is a field of
 {class}`~instrumentarium.NIRCamHeader`; the width of
 `NRCALONG_F444W_MASK335R_HEADER` is the STPSF default, a heuristic prior and not a
 measured sensor constant. Its `PHOTMJSR` was measured behind the mask 335R and its
-Lyot stop, and is not that of the clear pupil.
+Lyot stop, and is not that of the clear pupil. The fields `read_noise_e_rms`,
+`dark_current_e_per_pixel_s` and `bunit` are not used. The read noise comes from
+VAR_RNOISE of the file and `noise_calibration`, the dark current from `dark_e_per_s` of
+`read_nircam_frame`, and the unit from BUNIT of the file.
 
 ## Validation
 
@@ -512,7 +581,9 @@ prescription distributed with the Roman preflight PROPER models, on the
 prescription's own grids. It holds the arrays read from that prescription
 (entrance pupil, shaped-pupil mask, focal-plane mask, Lyot stop, and optional
 DM surface maps) and the grid sizes that go with them;
-`RomanCompact.propagate` returns every stage as an array.
+`RomanCompact.propagate` returns every stage as an array. Three lengths have defaults, in
+meters: `primary_diameter_m=2.4`, the circumscribed primary that sets lambda/D,
+`beam_diameter_m=0.0463`, the beam at DM1, and `dm_separation_m=1.0`, from DM1 to DM2.
 
 | Stage | Plane | What it applies |
 |-------|-------|-----------------|
@@ -521,10 +592,10 @@ DM surface maps) and the grid sizes that go with them;
 | `dm2` | pupil | Fresnel relay to DM2, DM2 surface |
 | `back_to_dm1` | pupil | Fresnel relay back to DM1, trimmed to `n_big` |
 | `pupil_mask` | pupil | shaped-pupil mask (when present) |
-| `fpm` | focal | field at the focal-plane mask, before the mask |
+| `fpm` | focal | field at the focal-plane mask, before the mask (when present) |
 | `fpm_exit` | pupil | field after the mask, trimmed to `n_small` |
 | `lyot` | pupil | Lyot-stop amplitude |
-| `image` | focal | Fraunhofer transform to `output_dim` samples, transposed |
+| `image` | focal | Fraunhofer transform to `output_dim` samples (an odd number, `pupil_diam_pix / n_small` lambda/D apart, with D the `primary_diameter_m`), transposed |
 
 Two mask forms are supported. A shaped-pupil design (`kind="spc"`) applies a
 real mask directly between a forward and a backward matrix Fourier transform,
@@ -626,7 +697,8 @@ the test suite; see the [validation](validation.md) page.
 
 {class}`~instrumentarium.RomanFull` runs a PROPER-style optical train
 given as an ordered list of steps: propagations, thin lenses, element
-multiplications, wavefront terms, DM surfaces, and the two focal-mask blocks (see
+multiplications, wavefront terms, normalizations of the field to unit total
+intensity (`("normalize",)`), DM surfaces, and the two focal-mask blocks (see
 {mod}`instrumentarium.roman_full`). It was built to run the full Roman
 Coronagraph preflight train (telescope, relay optics, both DMs, masks and
 imaging lens) on the propagation grids of the PROPER library. The Roman step list
@@ -655,6 +727,11 @@ model = RomanFull(
 fields = model(taps=("FPM", "LYOT STOP"))  # fields["end"] is the last plane
 ```
 
+In `compile_train`, `lam_m` is the wavelength in meters, `n` the size of the grid (even),
+`beam_diameter_m` the diameter of the entrance beam in meters and `pupil_diam_pix` that
+diameter in samples. The numbers above stand for those of the prescription whose steps
+are transcribed.
+
 Propagation follows PROPER (Krist 2007). A Gaussian pilot beam travels with the
 field. A propagation whose ends both lie within one Rayleigh distance of the
 pilot waist uses the paraxial Fresnel transfer function on a fixed grid. Any
@@ -666,8 +743,10 @@ leg length. A lens moves the pilot waist and applies only the part of its phase
 that the change of reference surface does not absorb. None of this reads the
 field, so `compile_train` resolves the whole schedule (every plane's sample
 spacing and every propagation's operations) in NumPy when the model is built,
-and JAX runs only FFTs, quadratic phases and element multiplications. Fields are
-held in PROPER's layout internally and returned integer-centered at `n // 2`.
+and JAX runs only FFTs, the matrix Fourier transforms at the focal masks, quadratic
+phases, element multiplications, the normalizations and the DM surfaces (a convolution
+with the influence function and a cubic interpolation). Fields are held in PROPER's
+layout internally and returned integer-centered at `n // 2`.
 
 Arrays that depend on a plane's sample spacing are built by the caller from the
 beam `compile_train` reports for their step:
@@ -688,8 +767,9 @@ beam `compile_train` reports for their step:
 
 {func}`~instrumentarium.roman_full.detector_image` applies the
 prescription's last steps: the residual quadratic phase of a pupil not at the
-lens front focus, the detector orientation, and a damped-sinc zoom to the
-detector sampling that conserves amplitude.
+lens front focus, a constant factor $\exp(-0.1 i)$, the detector orientation, and
+either a crop to `output_dim` (the default, `mag=None`) or a damped-sinc zoom by
+`mag` to the detector sampling that conserves amplitude.
 {func}`~instrumentarium.roman_full.polarization_maps` builds the
 primary-plane amplitude and phase for one polarization condition from the
 tabulated Zernike coefficients, as scalar maps (one run per condition), where
@@ -701,8 +781,8 @@ intensities, stack the four maps in `POLARIZATION_PAIRS` order
 them to the model grid, and pass the stacked arrays to
 {func}`~instrumentarium.roman_full.unpolarized_intensity`. By default each pair
 receives weight `1/4`, which assumes each pair run is normalized to unit beam
-energy. Passing `weights=(0.0, 0.5, 0.5, 0.0)` or
-`weights=(0.5, 0.0, 0.0, 0.5)` selects a single output polarization channel by
+energy, for example by a `("normalize",)` step. Passing
+`weights=(0.0, 0.5, 0.5, 0.0)` or `weights=(0.5, 0.0, 0.0, 0.5)` selects a single output polarization channel by
 combining the two matching input pairs for that output direction.
 
 The schedule is fixed per wavelength, so the model is differentiable with

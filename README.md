@@ -40,16 +40,21 @@ pip install instrumentarium
 
 The package ships no prescription data. The NIRCam camera reads an exported
 prescription bundle that you supply, and the Roman models take the masks, maps
-and DM data of the public preflight prescription as arrays. The STPSF benchmark
-in `tests/benchmark/` reads two directories named by
+and DM data of the public preflight prescription as arrays. NIRISS reads the
+public data folder of STPSF (`jwst_pupil_RevW_npix<n>.fits.gz`,
+`si_zernikes_isim_cv3.fits` and the filter tables in `NIRISS/filters`). The
+wavefront of a date (`read_wss_wavefront`) needs a wavefront file of MAST and
+two data files of STPSF, or three for a camera other than NIRCam. The STPSF
+benchmark in `tests/benchmark/` reads two directories named by
 `INSTRUMENTARIUM_NIRCAM_BUNDLE` and `INSTRUMENTARIUM_NIRCAM_REFERENCE`; without
 them each case skips with a reason, and `INSTRUMENTARIUM_REQUIRE_REFERENCES=1`
 turns an absent reference into a failure.
 
 ## Documentation
 
-The `docs/` tree builds with Sphinx (`pip install "instrumentarium[docs]"`,
-then `sphinx-build docs docs/_build/html`). Start with `docs/index.md`.
+The `docs/` tree builds with Sphinx (`pip install -e ".[docs]"` in the checkout,
+then `sphinx-build docs docs/_build/html`). The build runs the code cells of
+`docs/layout.md` against the installed package. Start with `docs/index.md`.
 
 ## License
 

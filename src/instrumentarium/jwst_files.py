@@ -6,7 +6,8 @@ whole pupil, seen at one field point of NIRCam, and it holds the error of the ca
 and of the telescope there. STPSF turns it into the telescope at another field point:
 take off the camera's error at the sensing point and the telescope's own dependence on
 the field between the two points. :func:`read_wss_wavefront` does the same and needs no
-STPSF, only three of its data files.
+STPSF, only two of its data files: the target phase map of the sensing point and the
+field table of NIRCam. For another camera it also needs the field table of that camera.
 
 The measurement has the sign of STPSF's OPD, where a positive value is a wavefront that
 runs ahead. This library counts path, so the sign is turned over here, as for the maps
@@ -199,9 +200,7 @@ def read_wss_wavefront(
     """Read a measured wavefront and move it to the field point of an observation.
 
     The path of the mirror steps from one segment to the next. Every sample is
-    interpolated within the segment that it lies on, so the steps stay sharp. Readers
-    before version 3 smoothed them, and their maps differ from this one by a few nm rms,
-    nearly all of it in the samples beside the gaps.
+    interpolated within the segment that it lies on, so the steps stay sharp.
 
     Args:
         wss: The HDU list of a wavefront file of MAST
