@@ -15,20 +15,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.testing import ulps
 from physicaloptix import PointSource
 
-from instrumentarium.nirspec import NIRSpec, _incident
+from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files
 
 
-@pytest.mark.medium(reason="read eleven reference files and image both chips")
-@pytest.mark.float64_only(reason="subpixel optical geometry")
-def test_public_rays():
-    """Fails for a pixel translation, a second flip or ignored chromatic offset.
-
-    The jwst 3.0.0 IFU rays on both chips allow 0.01 pixel in projection.
-    The sky origin moves more than ten milliarcseconds across this band.
-    """
+@pytest.fixture(scope="module")
+def instrument():
+    """Calibrate once from the public reference files."""
     if not os.environ.get("NIRSPEC_CRDS_DIR"):
         pytest.skip("requires the open G395H reference files")
     dm = pytest.importorskip("stdatamodels.jwst.datamodels")
@@ -38,7 +34,17 @@ def test_public_rays():
             n: stack.enter_context(dm.open(str(directory / n)))
             for n in nirspec_files().values()
         }
-        instrument = NIRSpec.from_calibration(files)
+        return NIRSpec.from_calibration(files)
+
+
+@pytest.mark.medium(reason="read eleven reference files and image both chips")
+@pytest.mark.float64_only(reason="subpixel optical geometry")
+def test_public_rays(instrument):
+    """Fails for a pixel translation, a second flip or ignored chromatic offset.
+
+    The jwst 3.0.0 IFU rays on both chips allow 0.01 pixel in projection.
+    The sky origin moves more than ten milliarcseconds across this band.
+    """
     c = instrument.camera
     g = c.geometry
     rays = [
@@ -70,7 +76,7 @@ def test_public_rays():
 
     # A three percent field error was once mistaken for finite coverage.
     def dim(nm):
-        field, tail = _incident(c, ota, jnp.asarray([sky]), nm)
+        field, tail = ota.slicer_field(c.sky_to_slicer(sky, nm), nm, c.cells())
         return eqx.tree_at(lambda f: f.data, field, field.data * 0.97), tail
 
     with pytest.raises(eqx.EquinoxRuntimeError, match="unit power"):
@@ -95,3 +101,67 @@ def test_public_rays():
     for name in frames:
         np.testing.assert_allclose(frames[name], same[name], atol=1.0e-10, rtol=0)
     assert abs(budget["balance"]) < 0.002 and 0 < budget["entrance_grid"] < 0.1
+
+
+@pytest.mark.slow(reason="compile the calibrated response and its count transpose")
+@pytest.mark.float64_only(reason="coherent optical calibration")
+def test_spectral_response(instrument):
+    """Fails if patches retain the old flux or survive a pupil or pointing change."""
+    optics = instrument.telescope(np.ones((64, 64)), 6.5)
+    nm = np.array([3440.0, 3441.0])
+    xy = jnp.array([0.04, -0.06])
+
+    def source(counts):
+        return [PointSource(xy, spectral_weights=counts)]
+
+    response = instrument.response(
+        optics, source(jnp.array([1.0, 0.0])), nm, lines=True
+    )
+
+    def image(counts):
+        frames, _ = instrument.expose(
+            optics, source(counts), nm, lines=True, response=response
+        )
+        return frames["NRS1"]
+
+    flux = jnp.array([0.2, 1.0])
+    fresh, _ = instrument.expose(optics, source(flux), nm, lines=True)
+    cached, back = jax.vjp(image, flux)
+    light = fresh["NRS1"]
+    assert float(abs(cached - light).max()) < ulps(2048, float(light.max()))
+    weight = jnp.sin(jnp.arange(light.shape[1]) * 0.7)
+    expected = jnp.sum(light * weight)
+    slope = back(jnp.broadcast_to(weight, light.shape))[0]
+    np.testing.assert_allclose(
+        jnp.vdot(slope, flux), expected, atol=ulps(2048, 1.0), rtol=0
+    )
+
+    moved = eqx.tree_at(
+        lambda m: m.camera.relay.slice_piston_nm, instrument, jnp.ones(30)
+    )
+    angle, ota = optics
+    dim = eqx.tree_at(lambda o: o.entrance.data, ota, 0.99 * ota.entrance.data)
+    for model, telescope, shift, bins in [
+        (instrument, optics, (0.001, 0.0), nm),
+        (moved, optics, (0.0, 0.0), nm),
+        (instrument, optics, (0.0, 0.0), nm + 0.01),
+        (instrument, (angle, dim), (0.0, 0.0), nm),
+    ]:
+        with pytest.raises(ValueError, match="stale"):
+            model.expose(
+                telescope,
+                source(flux),
+                bins,
+                lines=True,
+                response=response,
+                pointing_arcsec=shift,
+            )
+    with pytest.raises(ValueError, match="stale"):
+        instrument.expose(
+            optics,
+            source(flux),
+            nm,
+            lines=True,
+            response=response,
+            plan=(((0,), len(nm), 6),),
+        )
