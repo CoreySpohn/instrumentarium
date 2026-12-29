@@ -422,11 +422,13 @@ def open_slope_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Read the arrays and the header values of a slope image.
 
     Args:
-        path: A ``rateints`` or ``calints`` file.
+        path: A ``rate``, ``rateints`` or ``calints`` file.
 
     Returns:
         The planes and the header. The keywords of the SCI extension are added to those
         of the primary header. ``var_flat`` is among the planes if the file has it.
+        For NIRISS, nonpositive or nonfinite photon variances become infinity
+        and the affected pixels acquire DO_NOT_USE. The slopes are preserved.
     """
     from astropy.io import fits
 
@@ -437,6 +439,12 @@ def open_slope_file(path) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
             for name in ("SCI", "DQ", "VAR_POISSON", "VAR_RNOISE", "VAR_FLAT")
             if name != "VAR_FLAT" or name in file
         }
+    if header.get("INSTRUME") == "NIRISS" or header.get("DETECTOR") == "NIS":
+        # A negative median rate is recorded with exactly zero photon variance.
+        photons = planes["var_poisson"]
+        invalid = ~np.isfinite(photons) | (photons <= 0)
+        planes["dq"][invalid] |= 1  # DO_NOT_USE
+        planes["var_poisson"] = np.where(invalid, np.inf, photons)
     return planes, header
 
 

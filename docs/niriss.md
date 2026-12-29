@@ -74,6 +74,54 @@ wheel. That share is `optic.passed_share(optic.path.stage("pupil_wheel").placeme
 The image already holds that share, because it is normalized to the light on the mirror.
 Do not multiply the image by it again.
 
+## Pipeline slopes or individual reads?
+
+For pipeline slopes, use `planes, header = open_slope_file(path)` from
+`instrumentarium.jwst_files`. In a faint pixel the median of the group
+differences can be negative. [The ramp fitter](https://stcal.readthedocs.io/en/1.17.x/stcal/ramp_fitting/description.html)
+then writes **exactly zero** to `VAR_POISSON`. The source, sky and dark still
+contribute shot noise. Weighting by read noise alone can give that pixel
+too much influence, especially on a long ramp.
+
+For NIRISS the reader sets DO_NOT_USE in `planes["dq"]` and returns infinite
+`var_poisson` wherever the photon variance is nonpositive or nonfinite.
+The recorded slope stays in `sci`. Always exclude DO_NOT_USE. Cutting on
+the estimated variance can bias faint measurements, so use the individual
+reads when those pixels matter.
+
+For one NISRAPID integration use a detector with the same group count as
+the file. Use double precision and an array of calibrated
+electrons in (group, row, column) order. Correct bias, reference levels,
+nonlinearity and dark first. Exclude ramps with jumps, saturation or missing
+reads. Supply the expected charge per group including sky and dark, even
+when their means have been subtracted. Subtract column offsets before
+dividing by the flat.
+
+```python notest
+from instrumentarium.niriss_slopes import column_offsets, rapid_slopes
+
+slope, variance = rapid_slopes(
+    detector.hardware.readout,
+    reads_e,
+    group_time_s=header["TGROUP"],
+    expected_e_per_group=expected_e_per_group,
+    read_noise_e_rms=read_noise_e_rms,
+)
+side = slope[sky_rows] - sky_e_per_s[sky_rows]
+precision = jnp.where(good[sky_rows], 1 / variance[sky_rows], 0.0)
+offset, offset_variance = column_offsets(side, precision, width_e_per_s=column_rms)
+corrected = slope[source_rows] - offset
+```
+
+`rapid_slopes` applies the detector's fixed weights to read differences.
+It returns electrons/s and an independent variance in (electrons/s)$^2$.
+Choose disjoint sky and source rows and supply the prior rms of a column
+offset in electrons/s from independent calibration. A column without usable
+sky retains that prior and a zero mean. Each remaining offset error is
+common to all source rows in its column, so add its variance to **every**
+entry of that column's covariance block. Do not also fit the same offset
+with `priorities.ReadOffsets`.
+
 ## The wheel
 
 {func}`~instrumentarium.niriss_optics.wheel_outline` gives the open part as an outline, on
