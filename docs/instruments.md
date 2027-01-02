@@ -332,6 +332,31 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   lost groups or an integration is marked `GROUPS_LEFT_OUT`, and one without a slope in
   any integration `REJECTED`.
 
+## Bad pixels over several exposures
+
+A pixel with a cosmic ray is bad in one exposure. A dead or hot one is bad in all of them,
+and can leave charge in good pixels beside it that no flag names. Put the exposures of one
+detector on one window, by their detector addresses, with NaN where one of them saw
+nothing. Any mix of stars, rolls and dithers will do.
+
+```python notest
+from instrumentarium.bad_pixels import lasting_bad_pixels, spoiled_neighbors
+
+# (exposure, row, column): unusable pixels, data less the model, and its error
+lasting = lasting_bad_pixels(bad, seen)
+spoiled = spoiled_neighbors(leftover, sigma, bad, lasting, false_rate=1e-3)
+good = seen & ~(bad | lasting | spoiled)
+```
+
+`spoiled_neighbors` takes the four sides of a bad pixel together, and its four corners. It
+asks whether their mean leftover stands out from the pixels around in the average of all
+exposures, and still does without any one of them. The same number around the pixels that
+have no bad one near says how far clean ones scatter, so an error of the model that is
+alike everywhere moves the line and is not called a spoiled pixel. Put an error of the
+model that grows with the light into `sigma`. Otherwise the brightest pixels set the line
+for all. A pixel that leaks to one side only is diluted by the three others, and a mean of
+the four that stands out masks all four.
+
 ## Frames and the y inversion
 
 For a visit use `NIRCamInputs.from_bundle(bundle, header=header)` with the header
