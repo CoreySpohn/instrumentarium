@@ -82,6 +82,35 @@ Set `reject_bits` to your own [JWST pixel mask](https://jwst-pipeline.readthedoc
 DO_NOT_USE always applies. To exclude saturation too, pass
 `reject_bits=RATE_REJECT | 2`.
 
+### The error of a row mean
+
+NIRSpec reads its pixels along the columns of these images, one after the other, and the
+level of the amplifier drifts meanwhile. So the read noise of neighboring rows is partly
+the same. Measure how much on pixels without light, such as those between the slices, in
+the difference of two exposures. Then get the covariance of the mean over some columns in
+each row of a slice:
+
+```python notest
+from instrumentarium.row_noise import row_mean_covariance, shared_read_noise
+
+# (pair of exposures, row, column), with variance 0 where a pixel is lit or bad
+shared = shared_read_noise(first - second, variance_of_both, reach=(16, 63))
+# (row, column) of one slice: weights of the mean, and VAR_RNOISE
+weights = good / good.sum(axis=1, keepdims=True)
+covariance = row_mean_covariance(weights, read, shared)
+covariance += np.diag((weights**2 * photons).sum(axis=1))
+```
+
+A gap between two slices may be narrower than a slice. The distances in rows then end at
+the height of the gap, and `shared_read_noise` refuses a longer `reach`. Take a wider dark
+part of the detector for the rest. A level that a whole exposure shares makes all rows
+alike. Leave it in for a fit that has no free level. One that has is not hurt by it.
+
+`shared[0, 63]` is the variance of a dark pixel over the one in the files. It has the
+photon noise of the sky and the dark current in it. The table is a mean of products, with
+noise of its own, so use enough pixels that its far entries are not larger than what they
+measure: the scatter of an entry is about one over the root of the number of pairs.
+
 ## A star and a line companion
 
 Set `NIRSPEC_CRDS_DIR` to a directory containing the eleven public

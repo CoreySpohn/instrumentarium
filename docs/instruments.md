@@ -186,10 +186,12 @@ that of CRPIX for every filter. The shifts are from the place in F335M, or in F2
 short channel. For F444W the shift is (0.177, -0.205) pixels in (column, row), 17 mas,
 and for F480M (0.226, -0.899).
 
-The numbers have one source, a table of
-[spaceKLIP](https://github.com/spacetelescope/spaceKLIP), which adds them to the reference
-position of the SIAF. Nothing confirms their sign or their size, and that the sky moves with
-the mask is how this library reads them. Leave the pose free in a fit, or leave it out.
+The numbers stand in the HISTORY of the in-flight PSFMASK files of
+[CRDS](https://jwst-crds.stsci.edu), such as `jwst_nircam_psfmask_0211.fits`, and with the
+same digits in a table of [spaceKLIP](https://github.com/spacetelescope/spaceKLIP). That is
+one measurement, without errors. Its sign is the one of the mask in those files: the hole
+of F250M lies 2.038 rows below that of F335M. That the sky moves with the mask is how this
+library reads them. Leave the pose free in a fit, or leave it out.
 
 ### The pixel
 
@@ -329,6 +331,33 @@ two sets of pieces, as 5 and 5 groups or 6, 3 and 2 of 11, or none with up to th
   four that lose groups (`SATURATED`, `JUMP_DET`, `AD_FLOOR`, `CHARGELOSS`). A pixel that
   lost groups or an integration is marked `GROUPS_LEFT_OUT`, and one without a slope in
   any integration `REJECTED`.
+
+## Bad pixels over several exposures
+
+A pixel with a cosmic ray is bad in one exposure. A dead or hot one is bad in all of them,
+and can leave charge in good pixels beside it that no flag names. Put the exposures of one
+detector on one window, by their detector addresses, with NaN where one of them saw
+nothing. Any mix of stars, rolls and dithers will do.
+
+```python notest
+from instrumentarium.bad_pixels import lasting_bad_pixels, spoiled_neighbors
+
+# (exposure, row, column): unusable pixels, data less the model, and its error
+lasting = lasting_bad_pixels(bad, seen)
+spoiled = spoiled_neighbors(leftover, sigma, bad, lasting, false_rate=1e-3)
+good = seen & ~(bad | lasting | spoiled)
+```
+
+`spoiled_neighbors` takes the four sides of a bad pixel together, and its four corners. It
+asks whether their mean leftover stands out from the pixels around in the average of all
+exposures, and still does without any one of them. The same number around the pixels that
+have no bad one near says how far clean ones scatter, so an error of the model that is
+alike everywhere moves the line and is not called a spoiled pixel. Put an error of the
+model that grows with the light into `sigma`. Otherwise the brightest pixels set the line
+for all. If the model was fitted to some of these stars, name the star of each exposure in
+`source`, because the same pixel can then be left too bright in one and too faint in the
+next. A pixel that leaks to one side only is diluted by the three others, and a mean of
+the four that stands out masks all four.
 
 ## Frames and the y inversion
 

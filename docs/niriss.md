@@ -122,6 +122,43 @@ common to all source rows in its column, so add its variance to **every**
 entry of that column's covariance block. Do not also fit the same offset
 with `priorities.ReadOffsets`.
 
+## From counts to Jy
+
+The pipeline multiplies counts/s by `PHOTMJSR` and by the solid angle `PIXAR_SR` to get Jy.
+{func}`~instrumentarium.niriss_readout.niriss_zero_point` turns the same two numbers into
+the gain of an `Instrument`, so a star in Jy becomes electrons in an exposure:
+
+```python notest
+from coronagraphoto.observatory import Instrument
+from instrumentarium.niriss_readout import niriss_zero_point
+from optixstuff.light import BandRule
+
+gain = niriss_zero_point(
+    header["PHOTMJSR"],
+    header["PIXAR_SR"],
+    detector,
+    response,
+    stop_at_calibration=0.15,  # NRM
+)
+rule = BandRule.from_band(Band(response.low_nm, response.high_nm), order=5)
+instrument = Instrument(optic, "niriss", rule, gain)
+```
+
+The rate belongs to all the light of the star, on any number of pixels. For the light in
+an aperture, add up the pixels of the drawn star in there: the image already has the share.
+The standard stars were seen through the wheel, and the optics count that loss too, so
+`stop_at_calibration` takes it out of the rate once:
+
+| `PUPIL` | `stop_at_calibration` |
+|---|---|
+| `"CLEARP"` | `optic.path.stage("pupil_wheel").placement` of a new optic |
+| `"NRM"` | 0.15 |
+| the name of a filter | None |
+
+The calibration behind the seven holes was not measured. The reference file scales that of
+`"CLEARP"` by 0.84 / 0.15, the shares of the light that the two let through, so 0.15 is the
+number that undoes it, whatever the drawn holes pass.
+
 ## The wheel
 
 {func}`~instrumentarium.niriss_optics.wheel_outline` gives the open part as an outline, on

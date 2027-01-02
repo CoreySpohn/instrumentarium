@@ -3,6 +3,8 @@
 from chargedup import DetectorHardware, InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from chargedup.response import ChargeResponse
+from coronagraphoto.observatory import ZeroPoint
+from hwoutils.conversions import mjy_per_sr_to_jy
 
 PIXEL_PITCH_UM = 18.0  # of the sensor chip, whatever the camera
 
@@ -81,3 +83,17 @@ def h2rg_detector(
         axis_xy=(crpix[0] - 1, crpix[1] - 1),
         basis_arcsec=basis_arcsec,
     )
+
+
+def h2rg_zero_point(photmjsr, pixar_sr, detector, relative_response, stop) -> ZeroPoint:
+    """Return the electrons per second of 1 Jy from the keywords of the pipeline.
+
+    Args:
+        photmjsr: MJy per steradian for one count per second.
+        pixar_sr: Solid angle that goes with it, in steradians.
+        detector: What holds the gain.
+        relative_response: Relative electrons per photon against wavelength.
+        stop: ``stop_at_calibration`` of the zero point.
+    """
+    rate = detector.hardware.gain_e_per_dn / mjy_per_sr_to_jy(photmjsr, pixar_sr)
+    return ZeroPoint(rate, relative_response, stop)

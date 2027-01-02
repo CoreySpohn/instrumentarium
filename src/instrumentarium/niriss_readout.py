@@ -7,9 +7,12 @@ from pathlib import Path
 import numpy as np
 from chargedup import RampReadout
 from chargedup.integration import IntegratingDetector
+from coronagraphoto.observatory import ZeroPoint
 from jaxtyping import ArrayLike
+from optixstuff import Placement
+from optixstuff.spectral import Transmission
 
-from instrumentarium.h2rg import PIXEL_PITCH_UM, h2rg_detector
+from instrumentarium.h2rg import PIXEL_PITCH_UM, h2rg_detector, h2rg_zero_point
 
 __all__ = [
     "NIS_AMI1",
@@ -17,6 +20,7 @@ __all__ = [
     "NIRISSAperture",
     "niriss_detector",
     "niriss_ipc_kernel",
+    "niriss_zero_point",
 ]
 
 _REFERENCE_PIXELS = 4  # rows and columns at every edge of the array without light
@@ -199,4 +203,35 @@ def niriss_detector(
         full_well_e=full_well_e,
         read_noise_e_rms=read_noise_e_rms,
         dark_current_e_per_pixel_s=dark_e_per_read / aperture.frame_time_s,
+    )
+
+
+def niriss_zero_point(
+    photmjsr: float,
+    pixar_sr: float,
+    detector: IntegratingDetector,
+    relative_response: Transmission,
+    *,
+    stop_at_calibration: Placement | ArrayLike | None,
+) -> ZeroPoint:
+    """Return the electrons per second of a source of 1 Jy, all pixels together.
+
+    Args:
+        photmjsr: PHOTMJSR of a calibrated file, or of the filter and PUPIL in the
+            PHOTOM reference file, in MJy per steradian for one count per second.
+        pixar_sr: PIXAR_SR of the same file, in steradians.
+        detector: From :func:`niriss_detector`. It holds the gain.
+        relative_response: From ``niriss_optics.niriss_response``.
+        stop_at_calibration: What the pupil wheel let through of the standard stars.
+            With CLEARP that is ``optic.path.stage("pupil_wheel").placement`` of a new
+            ``niriss_optics``. None for a filter in the pupil wheel, where nothing
+            stands in the light. The PHOTMJSR of NRM was not measured: the PHOTOM file
+            takes that of CLEARP times 0.84 / 0.15, the shares of the light that both
+            let through. So 0.15 belongs with it, and not the share of the drawn holes.
+
+    Returns:
+        The gain of a ``coronagraphoto.observatory.Instrument``.
+    """
+    return h2rg_zero_point(
+        photmjsr, pixar_sr, detector, relative_response, stop_at_calibration
     )

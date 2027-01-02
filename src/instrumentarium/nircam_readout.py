@@ -87,10 +87,14 @@ NIRCAM_FILTER_SHIFTS_PX = {
 }
 """How far a filter moves the mask on the detector from ``CRPIX``, by channel: (column,
 row) in pixels of the subarray, against F210M in the short channel and F335M in the long
-one. The table ``filter_shifts_jarron`` of spaceKLIP
-(https://github.com/spacetelescope/spaceKLIP), which adds it to the reference position
-of the SIAF in ``update_nircam_centers``. It is the only source, and nothing confirms
-its sign or its values. ``nircam_frames.nircam_filter_pose`` makes a pose of it."""
+one. The HISTORY of the PSFMASK reference files in CRDS with the pedigree INFLIGHT, such
+as ``jwst_nircam_psfmask_0211.fits``, lists them as found in data of commissioning and
+cycle 1. The table ``filter_shifts_jarron`` of spaceKLIP
+(https://github.com/spacetelescope/spaceKLIP) has the same numbers to the last digit, so
+the two are one measurement. The sign is that of the files: in those of F250M, F444W and
+F480M behind MASK335R (0229, 0211, 0236) the hole lies this far from its place in that
+of F335M (0253), to 0.001 pixels. The list also gives F277W a shift of zero.
+``nircam_frames.nircam_filter_pose`` makes a pose of it."""
 
 
 NIRCAM_FULL_WELL_E = {"short": 105_750.0, "long": 83_300.0}
