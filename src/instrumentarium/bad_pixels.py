@@ -57,6 +57,7 @@ def spoiled_neighbors(
     bad: ArrayLike,
     lasting: ArrayLike,
     *,
+    source: ArrayLike | None = None,
     false_rate: float = 1e-3,
 ) -> np.ndarray:
     """Return the good pixels beside a bad one that hold charge which is not their own.
@@ -76,6 +77,11 @@ def spoiled_neighbors(
         sigma: Standard deviation of each, with what the model may be wrong by.
         bad: Whether a pixel is unusable in an exposure, by any of its flags.
         lasting: The pixels that are bad for good, from ``lasting_bad_pixels``.
+        source: One label for each exposure, such as the star. Every source then has an
+            average of its own, over two exposures or more, and their strengths are added
+            in squares. Give it if the model was fitted to some of these sources: a
+            leftover can then have one sign in one of them and the other in the next,
+            and a common average would cancel. None for one average of all.
         false_rate: Share of the clean sides, and of the clean corners, that are called
             spoiled by chance.
 
@@ -95,6 +101,10 @@ def spoiled_neighbors(
     if len(leftover) < 2:
         raise ValueError("one exposure cannot tell a spoiled pixel from a hit")
     require_range("false_rate", false_rate, 0.0, 1.0, open_low=True, open_high=True)
+    source = np.zeros(len(leftover)) if source is None else np.asarray(source)
+    if source.shape != (len(leftover),):
+        raise ValueError(f"expected {len(leftover)} labels, got {source.shape}")
+    sets = [source == label for label in np.unique(source)]
     used = ~_planes("bad", bad, bool, shape) & ~lasting
     used &= np.isfinite(leftover) & np.isfinite(sigma) & (sigma > 0)
     value = _framed(np.where(used, leftover, np.nan), np.nan)
@@ -110,7 +120,7 @@ def spoiled_neighbors(
     judged = np.argwhere(dead)
     spoiled = np.zeros_like(dead)
     for group in (_SIDES, _CORNERS):
-        usual = _strength(value, variance, clean, group)
+        usual = _together(value, variance, sets, clean, group)
         usual = usual[np.isfinite(usual)]
         if false_rate * usual.size < 1:
             raise ValueError(
@@ -118,11 +128,18 @@ def spoiled_neighbors(
             )
         line = np.quantile(usual, 1 - false_rate)
         # Without good pixels the strength is NaN, which is not above the line.
-        found = judged[_strength(value, variance, judged, group) > line]
+        found = judged[_together(value, variance, sets, judged, group) > line]
         for y, x in group:
             spoiled[found[:, 0] + y, found[:, 1] + x] = True
     middle = slice(_MARGIN, -_MARGIN)
     return spoiled[middle, middle] & ~lasting
+
+
+def _together(value, variance, sets, places, group):
+    """Add the strengths of the sources in squares, NaN where none has one."""
+    each = np.stack([_strength(value[i], variance[i], places, group) for i in sets])
+    total = np.sqrt(np.nansum(each**2, axis=0))
+    return np.where(np.isfinite(each).any(axis=0), total, np.nan)
 
 
 def _strength(value, variance, places, group):

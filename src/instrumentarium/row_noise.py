@@ -21,7 +21,8 @@ def shared_read_noise(
 
     Args:
         dark: Noise of pixels without light, mean zero, (frame, row, column). The
-            difference of two exposures has no fixed pattern in it.
+            difference of two exposures has no fixed pattern in it. A level that
+            the whole frame shares stays in the answer, as a floor at every distance.
         variance: Variance that the files give each value, and 0 for a pixel to leave
             out. For a difference, the sum of both.
         reach: Largest distance in rows and in columns.
@@ -53,7 +54,8 @@ def shared_read_noise(
 
     pairs = jnp.round(products(good * 1.0))
     shared = products(value) / jnp.where(pairs > 0, pairs, 1.0)
-    return refuse_if(pairs == 0, shared, "no two dark pixels are that far apart")
+    why = "no two dark pixels are that far apart: shorten reach, or take a wider gap"
+    return refuse_if(pairs == 0, shared, why)
 
 
 def row_mean_covariance(

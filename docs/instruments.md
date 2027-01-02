@@ -354,7 +354,9 @@ exposures, and still does without any one of them. The same number around the pi
 have no bad one near says how far clean ones scatter, so an error of the model that is
 alike everywhere moves the line and is not called a spoiled pixel. Put an error of the
 model that grows with the light into `sigma`. Otherwise the brightest pixels set the line
-for all. A pixel that leaks to one side only is diluted by the three others, and a mean of
+for all. If the model was fitted to some of these stars, name the star of each exposure in
+`source`, because the same pixel can then be left too bright in one and too faint in the
+next. A pixel that leaks to one side only is diluted by the three others, and a mean of
 the four that stands out masks all four.
 
 ## Frames and the y inversion

@@ -101,6 +101,11 @@ covariance = row_mean_covariance(weights, read, shared)
 covariance += np.diag((weights**2 * photons).sum(axis=1))
 ```
 
+A gap between two slices may be narrower than a slice. The distances in rows then end at
+the height of the gap, and `shared_read_noise` refuses a longer `reach`. Take a wider dark
+part of the detector for the rest. A level that a whole exposure shares makes all rows
+alike. Leave it in for a fit that has no free level. One that has is not hurt by it.
+
 `shared[0, 63]` is the variance of a dark pixel over the one in the files. It has the
 photon noise of the sky and the dark current in it. The table is a mean of products, with
 noise of its own, so use enough pixels that its far entries are not larger than what they

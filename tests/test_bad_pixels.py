@@ -64,6 +64,12 @@ def test_spoiled_neighbors_stand_out_from_clean_ones():
     bad = np.broadcast_to(lasting, data.shape)
     spoiled = spoiled_neighbors(data, np.full(data.shape, 1 / 3), bad, lasting)
     assert spoiled[expected].all()
+    # A second star in which everything has the other sign: 1.5 * 2 * sqrt(3) = 5.2
+    # sigma in each, 7.3 together.
+    data[4:] *= -1
+    options = dict(source=["a"] * 4 + ["b"] * 4)
+    apart = spoiled_neighbors(data, np.full(data.shape, 1 / 3), bad, lasting, **options)
+    assert apart[expected].all()
     false = {
         tuple(np.round((at - 5) / 13).astype(int))
         for at in np.argwhere(spoiled & ~expected)
