@@ -78,7 +78,7 @@ def spoiled_neighbors(
         bad: Whether a pixel is unusable in an exposure, by any of its flags.
         lasting: The pixels that are bad for good, from ``lasting_bad_pixels``.
         source: One label for each exposure, such as the star. Every source then has an
-            average of its own, over two exposures or more, and their strengths are added
+            average of its own, over two exposures or more, and the strengths are added
             in squares. Give it if the model was fitted to some of these sources: a
             leftover can then have one sign in one of them and the other in the next,
             and a common average would cancel. None for one average of all.
