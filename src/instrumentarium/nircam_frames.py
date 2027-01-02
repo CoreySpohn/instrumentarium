@@ -287,8 +287,8 @@ def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:
     filter together, the mask with the star on it and the sky, so the star keeps its
     place on the mask. Give it as the ``pose`` of the ``Instrument`` of this filter.
 
-    The shifts are those of one source, spaceKLIP, for the mask alone. Nothing confirms
-    their sign or their size, so a fit should leave the pose free.
+    The shifts are one measurement in flight, of the mask alone, without errors. Their
+    sign is that of the PSFMASK files in CRDS. A fit should leave the pose free.
 
     Args:
         filter_name: Name in ``NIRCAM_FILTER_SHIFTS_PX``.

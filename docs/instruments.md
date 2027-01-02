@@ -186,10 +186,12 @@ that of CRPIX for every filter. The shifts are from the place in F335M, or in F2
 short channel. For F444W the shift is (0.177, -0.205) pixels in (column, row), 17 mas,
 and for F480M (0.226, -0.899).
 
-The numbers have one source, a table of
-[spaceKLIP](https://github.com/spacetelescope/spaceKLIP), which adds them to the reference
-position of the SIAF. Nothing confirms their sign or their size, and that the sky moves with
-the mask is how this library reads them. Leave the pose free in a fit, or leave it out.
+The numbers stand in the HISTORY of the in-flight PSFMASK files of
+[CRDS](https://jwst-crds.stsci.edu), such as `jwst_nircam_psfmask_0211.fits`, and with the
+same digits in a table of [spaceKLIP](https://github.com/spacetelescope/spaceKLIP). That is
+one measurement, without errors. Its sign is the one of the mask in those files: the hole
+of F250M lies 2.038 rows below that of F335M. That the sky moves with the mask is how this
+library reads them. Leave the pose free in a fit, or leave it out.
 
 ### The pixel
 
