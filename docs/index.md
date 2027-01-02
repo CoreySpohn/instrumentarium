@@ -9,7 +9,7 @@ share.
 | Model | Entry points | Reference |
 |-------|--------------|-----------|
 | JWST NIRCam imaging and round-mask coronagraphy | {func}`~instrumentarium.nircam_optics.nircam_optics` | STPSF |
-| JWST NIRSpec G395H IFU | {class}`~instrumentarium.nirspec.NIRSpec` | CRDS |
+| JWST NIRSpec IFU, G235H and G395H | {class}`~instrumentarium.nirspec.NIRSpec` | CRDS |
 | JWST NIRISS imaging and aperture masking | {func}`~instrumentarium.niriss_optics.niriss_optics` | STPSF |
 | Roman Coronagraph compact train | {class}`~instrumentarium.RomanCompact` | Roman preflight PROPER, compact prescription |
 | Roman Coronagraph full train | {class}`~instrumentarium.RomanFull`, {func}`~instrumentarium.compile_train` | Roman preflight PROPER |

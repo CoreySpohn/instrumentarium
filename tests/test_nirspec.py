@@ -27,8 +27,8 @@ from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files, read_nirspec_geometry
 
 
-def _references():
-    names = nirspec_files()
+def _references(grating="G395H", blocking="F290LP", band_m=(2.87e-6, 5.27e-6)):
+    names = nirspec_files(grating)
     table = dict(
         NO=np.arange(30),
         XC=np.arange(30) * 0.1,
@@ -47,7 +47,7 @@ def _references():
         xpoly_distortion=blank,
         ypoly_distortion=blank,
     )
-    meta = SimpleNamespace(instrument=SimpleNamespace(filter="F290LP", grating="G395H"))
+    meta = SimpleNamespace(instrument=SimpleNamespace(filter=blocking, grating=grating))
     refs = dict(
         camera=SimpleNamespace(model=identity),
         collimator=SimpleNamespace(model=identity),
@@ -71,9 +71,9 @@ def _references():
         ifufore=SimpleNamespace(model=passthrough),
         ote=SimpleNamespace(model=identity),
         wavelengthrange=SimpleNamespace(
-            waverange_selector=["F290LP_G395H"],
+            waverange_selector=[f"{blocking}_{grating}"],
             order=[-1],
-            wavelengthrange=[[2.87e-6, 5.27e-6]],
+            wavelengthrange=[list(band_m)],
         ),
     )
     return {names[k]: value for k, value in refs.items()}
@@ -151,6 +151,44 @@ def test_tilt_at_the_slicer():
     np.testing.assert_allclose(
         image((0.0, 0.0), path), source, rtol=0, atol=0.01 * source.max()
     )
+
+
+@pytest.mark.float64_only(reason="double precision optical reader")
+@pytest.mark.medium(reason="fit the IFU rays and propagate one pupil field")
+def test_part_of_a_grating():
+    """Fails if the sampling still serves the blue end of the whole grating.
+
+    The 0.025 arcsec samples of the entrance hold the image of the padded
+    pupil only at the wavelengths of the band. Files of another grating and a
+    band beyond the calibrated range are refused.
+    """
+    files = _references("G235H", "F170LP", (1.66e-6, 3.17e-6))
+    files[nirspec_files("G235H")["ifuslicer"]].data["XC"] -= 1.45
+    files[nirspec_files("G235H")["ote"]].model = models.AffineTransformation2D(
+        matrix=[[-0.8, -0.6], [-0.6, 0.8]]
+    )
+    band = Band(2950.0, 3100.0)
+    pupil = np.ones((64, 64))
+
+    def light(instrument, nm):
+        _, ota = instrument.telescope(pupil, 6.5)
+        field, tail = ota.slicer_field(jnp.zeros(2), nm, instrument.camera.cells())
+        return (abs(field.data) ** 2).sum() * field.grid.pixel_area + tail
+
+    path = np.ones((30, 2, 2))
+    path[:, 0, 0] = 0
+    part = NIRSpec.from_calibration(
+        files, grating="G235H", band=band, slice_path_nm=path
+    )
+    assert part.camera.geometry.band == band
+    np.testing.assert_array_equal(part.camera.relay.slice_path_nm, path)
+    np.testing.assert_allclose(light(part, band.low_nm), 1.0, rtol=0, atol=1e-6)
+    with pytest.raises(ValueError, match="1660 nm"):
+        light(NIRSpec.from_calibration(files, grating="G235H"), 3000.0)
+    with pytest.raises(ValueError, match="calibrated"):
+        read_nirspec_geometry(files, grating="G235H", band=Band(2950.0, 3200.0))
+    with pytest.raises(KeyError):
+        read_nirspec_geometry(files)
 
 
 @pytest.mark.float64_only(reason="double precision optical reader")

@@ -1,4 +1,4 @@
-"""Open NIRSpec G395H and F290LP reference models for the IFU.
+"""Open NIRSpec reference models for the IFU, G235H or G395H.
 
 The science selection from 2023 July 24 in CRDS jwst_1584.pmap.
 Open the basenames under https://jwst-crds.stsci.edu/unchecked_get/references/jwst/
@@ -14,9 +14,18 @@ from coronachrome.places import fit_plane
 from hwoutils.constants import arcsec2rad, deg2rad, m2nm, nm2m
 from optixstuff.spectral import Band
 
+# Filter and the versions of the disperser and fore optics per grating.
+_GRATINGS = {"G235H": ("F170LP", 86, 70), "G395H": ("F290LP", 83, 65)}
 
-def nirspec_files() -> dict[str, str]:
-    """Return the eleven full-frame G395H science reference basenames."""
+
+def nirspec_files(grating: str = "G395H") -> dict[str, str]:
+    """Return the eleven full-frame science reference basenames of a grating.
+
+    G395H goes with F290LP and G235H with F170LP. Nine files serve both.
+    """
+    if grating not in _GRATINGS:
+        raise ValueError(f"expected a grating of {sorted(_GRATINGS)}")
+    _, disperser, fore = _GRATINGS[grating]
     codes = dict(
         camera=10,
         collimator=10,
@@ -26,8 +35,8 @@ def nirspec_files() -> dict[str, str]:
         ifuslicer=19,
         ote=13,
         wavelengthrange=8,
-        disperser=83,
-        fore=65,
+        disperser=disperser,
+        fore=fore,
         chromcorr=3,
     )
     return {k: f"jwst_nirspec_{k}_{v:04}.asdf" for k, v in codes.items()}
@@ -119,20 +128,28 @@ def read_nirspec_geometry(
     files: Mapping[str, Any],
     grating_width_m: tuple[float, float] = (16.6, 7.9),
     *,
+    grating: str = "G395H",
+    band: Band | None = None,
     gwa_tilts: tuple[float, float] | None = None,
 ) -> TraceGeometry:
     """Fit both chips from open models keyed by basename.
 
+    Give a ``band`` to draw only part of the grating's range. The sampling
+    then serves its blue end and not that of the grating. The angles and the
+    sky reference are fitted at its middle, so two gratings read over one band
+    share their source offsets.
+
     Pass the exposure's (GWA_XTIL, GWA_YTIL) as ``gwa_tilts`` to correct the
     grating angles. Omit the pair for the reference position.
     """
-    models = {key: files[name] for key, name in nirspec_files().items()}
+    models = {key: files[name] for key, name in nirspec_files(grating).items()}
+    blocking = _GRATINGS[grating][0]
     d = models["disperser"]
     if (
-        d.meta.instrument.grating != "G395H"
-        or models["fore"].meta.instrument.filter != "F290LP"
+        d.meta.instrument.grating != grating
+        or models["fore"].meta.instrument.filter != blocking
     ):
-        raise ValueError("expected G395H and F290LP")
+        raise ValueError(f"expected {grating} and {blocking}")
     wheel = np.array([d.theta_x, d.theta_y, d.theta_z, d.tilt_y]) * deg2rad
     if gwa_tilts is not None:
         readings = np.asarray(gwa_tilts, dtype=float)
@@ -145,25 +162,30 @@ def read_nirspec_geometry(
             change = angle(readings[1 - axis]) - angle(sensor.zeroreadings[0])
             wheel[axis] += 0.5 * change * arcsec2rad
     ranges = models["wavelengthrange"]
-    k = ranges.waverange_selector.index("F290LP_G395H")
-    band = np.asarray(ranges.wavelengthrange[k], dtype=np.float64)
+    k = ranges.waverange_selector.index(f"{blocking}_{grating}")
+    full = Band(*(np.asarray(ranges.wavelengthrange[k], dtype=np.float64) * m2nm))
+    band = full if band is None else band
+    if not full.low_nm <= band.low_nm < band.high_nm <= full.high_nm:
+        raise ValueError(
+            f"{grating} is calibrated from {full.low_nm} nm to {full.high_nm}"
+        )
+    band_m = np.array([band.low_nm, band.high_nm]) * nm2m
     table = models["ifuslicer"].data
     if not np.array_equal(table["NO"], np.arange(30)):
         raise ValueError("expected 30 ordered IFU slices")
     apertures = np.column_stack(
         [table[key] for key in ("XC", "YC", "SIZEX", "SIZEY")]
     ).astype(np.float64)
-    direction, drift = _sky_map(models, apertures, band)
-    full = Band(*(band * m2nm))
+    direction, drift = _sky_map(models, apertures, band_m)
     chips = (
         Chip(_camera(models, "NRS1"), 0.1, (2048, 2048)),
         Chip(_camera(models, "NRS2"), 0.1, (2048, 2048)),
     )
     return TraceGeometry(
         apertures,
-        full,
+        band,
         wheel,
-        _incident(models, apertures, band),
+        _incident(models, apertures, band_m),
         direction,
         drift,
         d.groovedensity * nm2m,
