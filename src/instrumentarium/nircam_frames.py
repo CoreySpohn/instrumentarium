@@ -18,7 +18,6 @@ from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.observatory import ZeroPoint
 from hwoutils.constants import rad2arcsec
-from hwoutils.conversions import mjy_per_sr_to_jy
 from hwoutils.leaves import as_float_leaf
 from hwoutils.status import GROUPS_LEFT_OUT, REJECTED, SUSPECT
 from jaxtyping import ArrayLike
@@ -27,7 +26,7 @@ from optixstuff.light import Pose
 from optixstuff.spectral import Transmission
 from packaging.version import Version
 
-from instrumentarium.h2rg import PIXEL_PITCH_UM, h2rg_detector
+from instrumentarium.h2rg import PIXEL_PITCH_UM, h2rg_detector, h2rg_zero_point
 from instrumentarium.jwst_files import _NO_SHEAR, _sides, _sky_matrix
 from instrumentarium.jwst_files import open_slope_file as open_nircam_file
 from instrumentarium.jwst_files import pixel_basis as nircam_pixel_basis
@@ -275,9 +274,13 @@ def nircam_zero_point(
     Returns:
         The gain of a ``coronagraphoto.observatory.Instrument``.
     """
-    jy_per_dn = mjy_per_sr_to_jy(calibration.photmjsr, calibration.pixar_sr)
-    rate = detector.hardware.gain_e_per_dn / jy_per_dn
-    return ZeroPoint(rate, relative_response, stop_at_calibration)
+    return h2rg_zero_point(
+        calibration.photmjsr,
+        calibration.pixar_sr,
+        detector,
+        relative_response,
+        stop_at_calibration,
+    )
 
 
 def nircam_filter_pose(filter_name: str, subarray: NIRCamSubarray) -> Pose:

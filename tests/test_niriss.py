@@ -6,8 +6,16 @@ import numpy as np
 import pytest
 from astropy.io import fits
 from astropy.table import Table
+from coronagraphoto.exposure import Exposure
+from coronagraphoto.observation import expected
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from hwoutils.constants import arcmin2arcsec, arcsec2rad, nm2m, two_pi
-from optixstuff import Band, FramePlan, PixelGrid
+from optixstuff import Band, FramePlan, Outline, PixelGrid, Pointing, Segment
+from optixstuff.light import BandRule
+from optixstuff.spectral import Transmission
+from scipy.special import erf
+from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
 from test_nircam_files import _camera, _field_table, _wss
 
 from instrumentarium import (
@@ -24,6 +32,7 @@ from instrumentarium.niriss_optics import (
     si_coefficients_m,
     wheel_outline,
 )
+from instrumentarium.niriss_readout import niriss_zero_point
 
 pytestmark = pytest.mark.float64_only(reason="exact areas and Fourier sums")
 WIDTH_M = 6.603464
@@ -231,3 +240,107 @@ def test_a_ramp_has_the_noise_of_its_reads_and_the_dark_of_its_time():
     for wrong in (dict(origin_yx=(0, 0)), dict(shape=(77, 80)), dict(pattern="FAST")):
         with pytest.raises(ValueError, match=r"light|FAST"):
             niriss_detector(NIS_AMI1, n_groups=2, **wrong)
+
+
+def test_a_star_of_one_jansky_comes_back_as_one():
+    """Fails if gain, ramp time, wheel or PHOTMJSR enters twice or not at all.
+
+    The star has as many photons in every nm, and its mean flux density over the counted
+    photons is 1 Jy, with h written out. It goes through a square hole in the wheel, and
+    the pixels of a ramp are summed in a box up to 6.5 pixels from it. The share of the
+    light in there is the product of two integrals of sinc^2, over a box that diffusion
+    and coupling have softened. The pipeline's keywords then turn counts/s into Jy. The
+    drawn hole is off by 3e-4 at this step, and by a quarter of that at half of it.
+    """
+    photmjsr, pixar_sr = 1.378929, 1.00918458786252e-13
+    low, high, n = 4200.0, 4400.0, 64
+    hole_m = 32.5 / n * WIDTH_M
+    corners = hole_m / 2 * np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)])
+    hole = Outline.from_loops(
+        [
+            [
+                Segment(a, b)
+                for a, b in zip(corners, np.roll(corners, -1, 0), strict=True)
+            ]
+        ],
+        unit="m",
+        frame="niriss_exit",
+    )
+    detector = niriss_detector(
+        NIS_AMI1,
+        n_groups=4,
+        origin_yx=(28, 33),
+        shape=(25, 25),
+        dark_e_per_read=0.0,
+        full_well_e=None,
+    )
+    band, curve = Band(low, high), Transmission([low, high], [0.4, 0.8])
+    optic = niriss_optics(
+        NIRISSInputs(np.ones((n, n)), 0.0, hole),
+        band,
+        detector.grid.basis,
+        wheel_shift_m=(0.0, 0.0),
+    )
+    gain = niriss_zero_point(
+        photmjsr,
+        pixar_sr,
+        detector,
+        curve,
+        stop_at_calibration=optic.path.stage("pupil_wheel").placement,
+    )
+    nm = np.linspace(low, high, 201)
+    counted = np.interp(nm, [low, high], [0.4, 0.8])
+    counted /= counted.sum()
+    photons_per_s_m2_nm = 1e-26 / 6.62607015e-34 * np.sum(counted / nm)
+
+    table = [4100.0, 4300.0, 4500.0], [0.0, 90.0, 180.0]
+    dark = GridPhysicalModel(
+        *map(jnp.array, table), jnp.zeros((1, 3, 3)), held="linear"
+    )
+    still = dict.fromkeys(("e", "i_rad", "W_rad", "w_rad", "M0_rad"), 0.0)
+    scene = Scene.from_classical(
+        FlatStar(photons_per_s_m2_nm),
+        Planet(jnp.ones(1), dark),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=0.0,
+        dist_pc=10.0,
+        a_AU=jnp.array([5.0]),
+        dust_free=True,
+        **still,
+    )
+    camera = Instrument(optic, "array", BandRule.from_band(band, order=4), gain)
+    read_s = NIS_AMI1.frame_time_s
+    exposure = Exposure(
+        "one",
+        target="star",
+        instrument="F430M",
+        start_s=0.0,
+        pointing=Pointing(0.0, [0.0, 0.0]),
+        plan=FramePlan(4 * read_s, 1),
+    )
+    observatory = Observatory(Telescope(25.4), {"array": detector}, {"F430M": camera})
+    image = np.asarray(expected({"star": scene}, observatory, exposure)[0].data)
+    y, x = round(detector.grid.center_y), round(detector.grid.center_x)
+    box = image[y - 6 : y + 7, x - 6 : x + 7]
+    assert box.argmax() == box.size // 2
+
+    sigma, beside = 0.0202 / 0.065657, 0.0044  # pixels, and the share of a neighbor
+    at, step = (9 * v for v in np.polynomial.legendre.leggauss(200))
+
+    def soft_box(px):
+        return (
+            erf((6.5 + px) / np.sqrt(2) / sigma) + erf((6.5 - px) / np.sqrt(2) / sigma)
+        ) / 2
+
+    weight = (1 - 2 * beside) * soft_box(at)
+    weight += beside * (soft_box(at - 1) + soft_box(at + 1))
+    inside = np.ones(len(nm))
+    for pixel_arcsec in np.diag(detector.grid.basis):
+        per_pixel = hole_m * pixel_arcsec * arcsec2rad / (nm[:, None] * nm2m)
+        inside *= np.sinc(at * per_pixel) ** 2 * per_pixel @ (weight * step)
+    share = counted @ inside
+    assert 0.8 < share < 0.95
+    # The slope spans the three steps from the first group to the last.
+    counts_per_s = box.sum() / 1.61 / (3 * read_s)
+    jy = counts_per_s * photmjsr * 1e6 * pixar_sr / share
+    assert abs(jy - 1) < 1e-3
