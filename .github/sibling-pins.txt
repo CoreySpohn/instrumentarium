@@ -1,14 +1,14 @@
 # Unreleased sibling libraries, applied as uv overrides in the same resolve.
 # Each pins the sibling's release head; delete a pin once PyPI carries that version.
-hwoutils @ git+https://github.com/CoreySpohn/hwoutils@be4076a9c99d750f351e1dfe32e98c9ab5036545
+hwoutils @ git+https://github.com/CoreySpohn/hwoutils@d054b0fa893fdb0eb41c74a670c55d07e1c3355b
 orbix @ git+https://github.com/CoreySpohn/orbix@83c76cc98d3e9e59d3c5a5c3f03e3a585eacc993
-optixstuff @ git+https://github.com/CoreySpohn/optixstuff@887dbf97de5eed39c3d3d7f19dd54d9917ff92cd
-yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@9126fba255eec1f3a1e83b709878da61c32702e8
-skyscapes @ git+https://github.com/CoreySpohn/skyscapes@74358d297ef9398c5147058fb6acd9d2c867cf4c
-jaxedith @ git+https://github.com/CoreySpohn/jaxEDITH@af48c6e921ef420231cb8b790c5165159bd738b6
-physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@43a508291e49b1f874ecd52dff0c5829cc8e9617
-chargedup @ git+https://github.com/CoreySpohn/chargedup@d2df905c5d200069c4c1294d2fb676aacf901aff
-coronachrome @ git+https://github.com/CoreySpohn/coronachrome@2fb954aa53c434dd48826ee5a1ccf4c3aa9e3413
-coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@5a40db1353877a93b300d064916661b93f6a91d4
-sinchole @ git+https://github.com/CoreySpohn/sinchole@702d92bed80211e1b7d55d5974f86a90b575465a
-priorities @ git+https://github.com/CoreySpohn/priorities@739b6284e962f1a3b50efa3b994abfe3e3ec5a8b
+optixstuff @ git+https://github.com/CoreySpohn/optixstuff@392585da6d65b6d8fe1bcc86605f99dcc28dbdaf
+yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@6d0699c4fb7cdb16c51dc6601afa9a144e49f986
+skyscapes @ git+https://github.com/CoreySpohn/skyscapes@a106830334ddcee391de936b2c3e89498ad1adb4
+jaxedith @ git+https://github.com/CoreySpohn/jaxEDITH@983689a1e04a47d54019b39cbeb2fc6667b45a57
+physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@605510fc76437ff004a5d195eabb2cbab9cb5a97
+chargedup @ git+https://github.com/CoreySpohn/chargedup@02b73406b026124c6dcb184dba633c5031521bbf
+coronachrome @ git+https://github.com/CoreySpohn/coronachrome@8d6dab707549509e8e42284f54d3fe411f2bedb9
+coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@f3b80ded7a09b1b7731bda8fb2f1c67cb897f378
+sinchole @ git+https://github.com/CoreySpohn/sinchole@edd7d2058b631a7c32cf306891e3fc01bc413ce9
+priorities @ git+https://github.com/CoreySpohn/priorities@ddc44a6aed8d245323168fa36c7457a22e3321a7
