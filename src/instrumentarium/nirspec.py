@@ -1,4 +1,4 @@
-"""G395H image slicer with two science detectors.
+"""Image slicer of G235H or G395H with two science detectors.
 
 Frames and signs
 ----------------
@@ -28,6 +28,7 @@ from hwoutils.transforms import ccw_rotation_matrix
 from jaxtyping import Array
 from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule
+from optixstuff.spectral import Band
 from physicaloptix import LiveOptics, PointSource, SlicerRelay
 from physicaloptix.core import Field
 from physicaloptix.elements import (
@@ -45,7 +46,7 @@ from instrumentarium.nirspec_files import read_nirspec_geometry
 
 
 class NIRSpec(eqx.Module):
-    """G395H IFU with equal initial slice paths and clear geometric slits.
+    """G235H or G395H IFU with clear geometric slits.
 
     The rectangular mirror widths are projected onto the primary. Both
     the mirror and grating widths are assumptions. Both can be fitted.
@@ -58,24 +59,45 @@ class NIRSpec(eqx.Module):
         cls,
         files: Mapping[str, Any],
         *,
+        grating: str = "G395H",
+        band: Band | None = None,
         gwa_tilts: tuple[float, float] | None = None,
-        **sampling,
+        **options,
     ):
-        """Build both chips from open models and optional (GWA_XTIL, GWA_YTIL)."""
-        geometry = read_nirspec_geometry(files, gwa_tilts=gwa_tilts)
-        return cls.from_geometry(geometry, **sampling)
+        """Build both chips from open models and optional (GWA_XTIL, GWA_YTIL).
+
+        ``band`` is the part of the grating's range to draw, by default all of
+        it. The default sampling needs at least 2870 nm, so G235H needs a band.
+        Other keywords go to ``from_geometry``.
+        """
+        geometry = read_nirspec_geometry(
+            files, grating=grating, band=band, gwa_tilts=gwa_tilts
+        )
+        return cls.from_geometry(geometry, **options)
 
     @classmethod
     def from_geometry(
-        cls, geometry: cc.TraceGeometry, *, mirror_width_m=(16.6, 7.9), **sampling
+        cls,
+        geometry: cc.TraceGeometry,
+        *,
+        mirror_width_m=(16.6, 7.9),
+        slice_path_nm=None,
+        **sampling,
     ):
-        """Use a fitted geometry. Override any sampling choice by keyword."""
+        """Use a fitted geometry. Override any sampling choice by keyword.
+
+        ``slice_path_nm`` holds the Legendre terms of the path behind each
+        slice, as in ``physicaloptix.SlicerRelay``, in the order of the
+        reference table. Both gratings take the same array. None is a path of zero.
+        """
         zero = np.zeros((30, 2))
+        if slice_path_nm is None:
+            slice_path_nm = np.zeros((30, 1, 1))
         relay = SlicerRelay(
             mirror_width_m=np.broadcast_to(mirror_width_m, zero.shape),
             mirror_center_m=zero,
             walk_m=zero,
-            slice_ramp_nm=zero[..., None],
+            slice_path_nm=slice_path_nm,
             slice_piston_nm=np.zeros(30),
         )
         settings = dict(
@@ -208,6 +230,30 @@ class NIRSpec(eqx.Module):
             rule, counts, lines=lines, plan=plan, response=response, steps=steps
         )
         return _chips(frames), budget
+
+    def line_moments(
+        self,
+        optics: tuple[float, LiveOptics],
+        position_arcsec,
+        nm,
+        half_width_px: float,
+        *,
+        pointing_arcsec=(0.0, 0.0),
+    ) -> dict[str, tuple[Array, Array, Array]]:
+        """Return light, middle and variance of a point's line in every slice.
+
+        One triple per detector, each value of shape (slices,) in the order of
+        the reference table. The middle counts in columns from the middle of
+        the slit, as in ``coronachrome.SlicerSpectrograph.line_moments``. A
+        slice whose line misses a detector is still listed there.
+        """
+        _, ota = optics
+        shift = jnp.asarray(pointing_arcsec)
+        place = jnp.asarray(position_arcsec)
+        field, _ = _incident(self.camera, ota, shift, place, nm)
+        return _chips(
+            [self.camera.on(i).line_moments(field, nm, half_width_px) for i in (0, 1)]
+        )
 
     def _fit(self, optics, sources, pointing_arcsec, response=None):
         angle, ota = optics

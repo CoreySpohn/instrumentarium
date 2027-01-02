@@ -1,7 +1,7 @@
 """Check public reference files with the two optical libraries installed.
 
 Set NIRSPEC_CRDS_DIR to a directory of the ASDF basenames returned by
-nirspec_files and install stdatamodels with its ASDF extensions. These
+nirspec_files for both gratings and install stdatamodels with its ASDF extensions. These
 are calibration files only. No exposure, archive query or download is
 needed. This cross-package validation is separate from the unit suite.
 """
@@ -16,25 +16,70 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.testing import ulps
+from optixstuff.spectral import Band
 from physicaloptix import PointSource
 
 from instrumentarium.nirspec import NIRSpec
 from instrumentarium.nirspec_files import nirspec_files
 
 
-@pytest.fixture(scope="module")
-def instrument():
-    """Calibrate once from the public reference files."""
+def _calibrate(grating, band=None):
+    """Read one grating from the public reference files."""
     if not os.environ.get("NIRSPEC_CRDS_DIR"):
-        pytest.skip("requires the open G395H reference files")
+        pytest.skip("requires the open reference files")
     dm = pytest.importorskip("stdatamodels.jwst.datamodels")
     directory = Path(os.environ["NIRSPEC_CRDS_DIR"])
     with ExitStack() as stack:
         files = {
             n: stack.enter_context(dm.open(str(directory / n)))
-            for n in nirspec_files().values()
+            for n in nirspec_files(grating).values()
         }
-        return NIRSpec.from_calibration(files)
+        return NIRSpec.from_calibration(
+            files, grating=grating, band=band, work_bytes=245 << 20
+        )
+
+
+@pytest.fixture(scope="module")
+def instrument():
+    """Calibrate once from the public reference files."""
+    return _calibrate("G395H")
+
+
+@pytest.mark.medium(reason="read eleven reference files and draw two lines")
+@pytest.mark.float64_only(reason="subpixel optical geometry")
+def test_g235h_line_places():
+    """Fails for the files of another grating or a line on the wrong side of its slit.
+
+    The jwst 3.0.0 IFU rays on NRS2 allow 0.01 pixel. At the edges of a slice
+    the slit cuts the image of the point, so its line stays nearer to the
+    middle than the edge itself, by the same amount on both sides.
+    """
+    instrument = _calibrate("G235H", Band(2950.0, 3100.0))
+    c = instrument.camera
+    g = c.geometry
+    for s, v, nm, x, y in [
+        (0, -0.45, 2960.0, 1244.53853769, 814.67750713),
+        (14, 0.225, 3090.0, 1540.43285806, 451.56679120),
+    ]:
+        np.testing.assert_allclose(
+            g.slit_to_pixel(g.chips[1], s, 0.0, v, nm), [x, y], atol=0.01, rtol=0
+        )
+    nm = jnp.asarray(3025.0)
+    optics = instrument.telescope(np.ones((128, 128)), 6.5)
+    centers, size, _ = g._layout()
+    origin = c.sky_to_slicer(jnp.zeros(2), nm)
+    slope = jax.jacfwd(lambda xy: c.sky_to_slicer(xy, nm))(jnp.zeros(2))
+    i = int(jnp.argmin(abs(centers[:, 0])))
+    draw = eqx.filter_jit(lambda xy: instrument.line_moments(optics, xy, nm, 5.0))
+    middles = []
+    for u in (-0.5, 0.5):
+        at = centers[i] + jnp.array([u * size[i, 0], -0.1]) - origin
+        middles.append(float(draw(jnp.linalg.solve(slope, at))["NRS2"][1][i]))
+    left, right = (
+        float(g.slit_to_pixel(g.chips[1], i, u, 0.0, nm)[0]) for u in (-0.5, 0.5)
+    )
+    assert 0 < middles[0] < (left - right) / 2
+    np.testing.assert_allclose(sum(middles), 0.0, rtol=0, atol=0.01)
 
 
 @pytest.mark.medium(reason="read eleven reference files and image both chips")

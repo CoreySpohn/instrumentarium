@@ -86,7 +86,7 @@ DO_NOT_USE always applies. To exclude saturation too, pass
 
 Set `NIRSPEC_CRDS_DIR` to a directory containing the eleven public
 [CRDS reference files](https://jwst-crds.stsci.edu/unchecked_get/references/jwst/)
-listed by `nirspec_files()`. The selection is G395H and F290LP in
+listed by `nirspec_files()`. The default selection is G395H and F290LP in
 `jwst_1584.pmap`, science branch from July 24, 2023. This example
 requires those files and the JWST extensions of ASDF.
 
@@ -95,6 +95,11 @@ to `NIRSpec.from_calibration` or `read_nirspec_geometry`. As in the
 [JWST pipeline](https://jwst-pipeline.readthedocs.io/en/stable/_modules/jwst/assign_wcs/nirspec.html#correct_tilt),
 the calibrated X reading sets the rotation about Y and vice versa.
 Omit the pair to use the reference angles on both chips.
+
+G235H with F170LP needs `nirspec_files("G235H")`, `grating="G235H"` and a
+`band` from 2870 nm up, since the default sampling does not resolve shorter
+waves. Source offsets count from the sky reference at the middle of the
+band, so both gratings share them when they read the same band.
 
 ```python notest
 import os
@@ -135,6 +140,40 @@ print({name: float(image.sum()) for name, image in images.items()}, budget)
 ```
 
 ![Detector cutouts around the two lines. The companion emits on NRS2 only.](_static/nirspec.png)
+
+## Where a point's line falls
+
+A line from a point off the middle of a slice is not centered on the slit.
+`line_moments` gives the light, the middle in columns from the middle of
+the slit and the variance in square columns, for every slice and detector.
+It uses the slices, mirrors and grating that draw the images. This example
+compares the two gratings at 3 um, where they overlap:
+
+```python notest
+from optixstuff.spectral import Band
+
+band = Band(2950.0, 3100.0)
+for grating, chip in (("G395H", "NRS1"), ("G235H", "NRS2")):
+    with ExitStack() as stack:
+        files = {
+            name: stack.enter_context(datamodels.open(str(root / name)))
+            for name in nirspec_files(grating).values()
+        }
+        part = NIRSpec.from_calibration(files, grating=grating, band=band)
+    optics = part.telescope(pupil, 6.5)
+    lines = part.line_moments(optics, [0.02, 0.0], 3025.0, half_width_px=5.0)
+    light, middle_px, variance_px2 = lines[chip]
+```
+
+The wings of a diffracted line make the variance grow with
+`half_width_px`. Compare only values of the same width, and add 1/12 for
+the pixels. For nm divide by the slope of `geometry.slit_to_pixel` in
+wavelength, 1.47 columns per nm for G395H and 2.54 for G235H here.
+
+Behind each slice the path can bend the wave over both pupil axes. Pass
+`slice_path_nm`, Legendre terms in nm of shape (30, terms in x, terms in y),
+to `from_calibration`. The path belongs to the mirrors, so both gratings
+take the same array. Entry `[i, 1, 1]` couples the two axes behind slice i.
 
 ## Sampling and losses
 
@@ -206,7 +245,7 @@ the photon noise.
 The pupil contribution uses the illuminated support in the directions
 of the field corners relative to the source, including chromatic motion.
 The mirror contributes its full width times the possible distance between
-input and output, plus the effects of off-center pupils, walk, path ramps
+input and output, plus the effects of off-center pupils, walk, slice paths
 and relative pistons. The grating sees the whole curved slit. At fixed
 pixel offset from the moving trace, a beam displacement $p(\lambda)$
 contributes $p-\lambda\,dp/d\lambda$ to the phase slope, projected
